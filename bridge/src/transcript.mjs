@@ -26,34 +26,67 @@ export function transcriptPathFor(claudeDir, session) {
   return null;
 }
 
-function textOf(content) {
+function resultText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  const parts = [];
+  return content.map((x) => (typeof x === 'string' ? x : x?.text ?? '')).join('');
+}
+
+function toolSummary(input) {
+  if (!input || typeof input !== 'object') return '';
+  for (const key of ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt']) {
+    const value = input[key];
+    if (typeof value === 'string' && value) return value.slice(0, 300);
+  }
+  try {
+    return JSON.stringify(input).slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
+/** Turn a message's content into typed blocks the app can render like the Code tab. */
+function blocksOf(content) {
+  if (typeof content === 'string') {
+    return content ? [{ type: 'text', name: null, text: content.slice(0, MAX_TEXT) }] : [];
+  }
+  if (!Array.isArray(content)) return [];
+  const blocks = [];
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
-    if (block.type === 'text' && block.text) parts.push(block.text);
-    else if (block.type === 'tool_use') parts.push(`[tool: ${block.name ?? 'unknown'}]`);
-    else if (block.type === 'tool_result') {
-      const c = block.content;
-      const s = typeof c === 'string' ? c : Array.isArray(c) ? c.map((x) => x?.text ?? '').join('') : '';
-      parts.push(`[result] ${s.slice(0, 400)}`);
-    } else if (block.type === 'image') parts.push('[image]');
+    if (block.type === 'text' && block.text) {
+      blocks.push({ type: 'text', name: null, text: block.text.slice(0, MAX_TEXT) });
+    } else if (block.type === 'tool_use') {
+      blocks.push({
+        type: 'tool_use',
+        name: block.name ?? 'tool',
+        text: toolSummary(block.input),
+      });
+    } else if (block.type === 'tool_result') {
+      blocks.push({ type: 'tool_result', name: null, text: resultText(block.content).slice(0, MAX_TEXT) });
+    } else if (block.type === 'image') {
+      blocks.push({ type: 'text', name: null, text: '[image]' });
+    }
   }
-  return parts.join('\n');
+  return blocks;
 }
 
 function compact(o) {
   if (!o || typeof o !== 'object') return null;
   if (o.type !== 'user' && o.type !== 'assistant' && o.type !== 'system') return null;
   if (o.isMeta && o.type === 'system') return null;
-  const text = textOf(o.message?.content).slice(0, MAX_TEXT);
+  const blocks = blocksOf(o.message?.content);
+  const text = blocks
+    .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : `[result] ${b.text}`))
+    .join('\n')
+    .slice(0, MAX_TEXT);
   if (!text) return null;
   return {
     uuid: o.uuid ?? null,
     type: o.type,
     role: o.type === 'assistant' ? 'assistant' : o.type === 'user' ? 'user' : 'system',
     text,
+    blocks,
     ts: o.timestamp ?? null,
     isMeta: Boolean(o.isMeta),
   };

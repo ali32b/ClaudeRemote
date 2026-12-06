@@ -48,9 +48,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
 
+    private val _sendNotice = MutableStateFlow<String?>(null)
+    val sendNotice: StateFlow<String?> = _sendNotice.asStateFlow()
+
     private var client: BridgeClient? = null
     private var pollJob: Job? = null
     private var chatJob: Job? = null
+    private var noticeJob: Job? = null
     private var offset = 0L
     private var openSessionId: String? = null
 
@@ -120,6 +124,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // at the live end instead of replaying from the first message.
         offset = -1
         _sendError.value = null
+        _sendNotice.value = null
         chatJob?.cancel()
         chatJob = viewModelScope.launch {
             while (true) {
@@ -152,8 +157,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val sessionId = openSessionId ?: return
         if (text.isBlank()) return
         _sendError.value = null
+        _sendNotice.value = null
         viewModelScope.launch {
             runCatching { c.send(sessionId, text.trim()) }
+                .onSuccess {
+                    _sendNotice.value =
+                        "Sent to the session inbox. If Claude Desktop shows " +
+                            "\"Held message from another session\", press Deliver."
+                    noticeJob?.cancel()
+                    noticeJob = viewModelScope.launch {
+                        delay(12_000)
+                        _sendNotice.value = null
+                    }
+                }
                 .onFailure { _sendError.value = it.message ?: "Send failed" }
         }
     }
