@@ -6,9 +6,11 @@ A small bridge on your PC + a native Android app. Works on your home Wi-Fi with
 **zero internet**, or remotely through an outbound-only tunnel — no server, no
 account, no cloud in the middle.
 
-> **Status:** M0 complete — the session inbox protocol is verified end-to-end
-> (see [`docs/protocol.md`](docs/protocol.md)). The bridge and the Android app
-> are next.
+> **Status:** M1 complete — the inbox protocol is verified end-to-end
+> ([`docs/protocol.md`](docs/protocol.md)) and the **bridge** is implemented
+> ([`bridge/`](bridge)): live session list, incremental transcripts, message
+> delivery and an SSE event stream, with bearer auth and zero dependencies.
+> The Android app is next.
 
 ---
 
@@ -80,7 +82,7 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 | Milestone | Deliverable |
 |---|---|
 | **M0 — protocol spike** ✅ | auth + delivery proven, wire format documented |
-| **M1 — bridge** | session list, transcript streaming, send, notifications over LAN WebSocket |
+| **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
 | **M2 — Android app** | Kotlin + Jetpack Compose, Material 3, beautiful dark/light UI, foreground service |
 | **M3 — remote** | Cloudflare Tunnel + Access, QR pairing, X25519 + XChaCha20-Poly1305 E2E |
 | **M4 — hardening** | APK, autostart, docs, security review |

@@ -1,0 +1,17 @@
+{
+  "name": "claude-remote-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local bridge between Claude Desktop Code sessions and the ClaudeRemote Android app",
+  "bin": {
+    "claude-remote-bridge": "./bin/claude-remote-bridge.mjs"
+  },
+  "scripts": {
+    "start": "node bin/claude-remote-bridge.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "license": "MIT"
+}
