@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
-import { transcriptPathFor, readFrom } from './transcript.mjs';
+import { transcriptPathFor, readFrom, readTail } from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
 
 const CORS = {
@@ -154,6 +154,12 @@ export function startServer(config, log = console) {
         }
         const offset = Number(url.searchParams.get('offset') ?? '0');
         const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
+        if (Number.isFinite(offset) && offset < 0) {
+          // Negative offset = "open at the live end": return the newest entries.
+          const tail = readTail(file, limit);
+          sendJson(res, 200, tail);
+          return;
+        }
         const { entries, nextOffset, size } = readFrom(file, Number.isFinite(offset) ? offset : 0);
         const sliced = entries.length > limit ? entries.slice(-limit) : entries;
         sendJson(res, 200, { entries: sliced, nextOffset, size });

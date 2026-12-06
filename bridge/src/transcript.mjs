@@ -60,6 +60,55 @@ function compact(o) {
 }
 
 /**
+ * Read the newest `limit` entries by scanning backwards from the end of the
+ * file. `nextOffset` is the file size, so the next call can use readFrom() to
+ * pick up only what was appended since. Used when a client opens a long
+ * transcript and wants the current conversation, not its first page.
+ */
+export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
+  const stat = fs.statSync(file);
+  const size = stat.size;
+  if (size <= 0) return { entries: [], nextOffset: 0, size };
+
+  const chunk = 256 * 1024;
+  let start = Math.max(0, size - chunk);
+  let buf = null;
+  const fd = fs.openSync(file, 'r');
+  try {
+    for (;;) {
+      const len = size - start;
+      buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, start);
+      const newlines = buf.toString('utf8').split('\n').length - 1;
+      if (start === 0 || newlines > limit || size - start >= maxBytes) break;
+      start = Math.max(0, start - chunk * 2);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let text = buf.toString('utf8');
+  if (start > 0) {
+    const firstNl = text.indexOf('\n');
+    text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
+  }
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+  const entries = [];
+  for (const line of lines.slice(-limit)) {
+    if (!line.trim()) continue;
+    try {
+      const e = compact(JSON.parse(line));
+      if (e) entries.push(e);
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return { entries, nextOffset: size, size };
+}
+
+/**
  * Incremental read. Returns entries from `offset` and `nextOffset` pointing at
  * the first byte of the next unread line (a trailing partial line is left for
  * the next call). `size` lets clients detect truncation/reset.

@@ -38,6 +38,11 @@ Transcript reads are incremental: pass the returned `nextOffset` back as
 `offset` to get only new entries. If `size` shrinks, the file was replaced —
 restart from `offset=0`.
 
+To open a long session at the live end, request `offset=-1`: the newest
+`limit` entries are returned (scanned backwards from the end of the file) and
+`nextOffset` is the current file size, so the next call continues with
+`readFrom`.
+
 ## Notes
 
 - A session's peer token is read from `~/.claude/sessions/<pid>.<hash>.key` at

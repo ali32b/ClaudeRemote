@@ -10,7 +10,9 @@ account, no cloud in the middle.
 > ([`docs/protocol.md`](docs/protocol.md)) and the **bridge** is implemented
 > ([`bridge/`](bridge)): live session list, incremental transcripts, message
 > delivery and an SSE event stream, with bearer auth and zero dependencies.
-> The Android app is next.
+> **M2 in progress** — the Android app lives in [`android/`](android): connect,
+> live session list and a chat view with send, in a dark Material 3 UI. It
+> builds a debug APK; testing on a real phone is next.
 
 ---
 
@@ -60,6 +62,7 @@ running process, and no Claude configuration is modified.
 | Where the correct token lives | ✅ per-session `peerToken` in `~/.claude/sessions/<pid>.<hash>.key` |
 | Injection appears as a real user turn | ✅ (`isMeta:true`, “Another Claude session sent a message: …”) |
 | Live session list + busy/idle | ✅ from session records |
+| Android app: connect, sessions, live chat | ✅ on a Galaxy A73 over LAN (read-only; send not exercised on a real session) |
 | Reference scripts | ✅ [`scripts/`](scripts) |
 
 Try it (read-only handshake against the session that owns your shell):
@@ -83,7 +86,7 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 |---|---|
 | **M0 — protocol spike** ✅ | auth + delivery proven, wire format documented |
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
-| **M2 — Android app** | Kotlin + Jetpack Compose, Material 3, beautiful dark/light UI, foreground service |
+| **M2 — Android app** 🚧 | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); APK builds; on-device test pending |
 | **M3 — remote** | Cloudflare Tunnel + Access, QR pairing, X25519 + XChaCha20-Poly1305 E2E |
 | **M4 — hardening** | APK, autostart, docs, security review |
 
@@ -98,6 +101,35 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 
 See [`docs/protocol.md`](docs/protocol.md) for the protocol and the rules any
 implementation should follow.
+
+## Android app
+
+[`android/`](android) is a Kotlin + Jetpack Compose app (Material 3, dark
+"midnight" theme): a connect screen, a live session list and a chat view that
+polls new transcript entries and sends messages through the bridge.
+
+Build a debug APK (Gradle 8.7+, JDK 17, Android SDK 34):
+
+```powershell
+cd android
+gradle assembleDebug
+```
+
+The APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`.
+`local.properties` points at the SDK (`sdk.dir=C:/Android/Sdk`), or set
+`ANDROID_HOME`.
+
+On networks where Google Maven is unreachable (e.g. Iran), `settings.gradle.kts`
+falls back to the Aliyun mirror of the same repositories. If you have an HTTP
+proxy that reaches Google directly, pass it to Gradle instead (or as well):
+
+```powershell
+gradle assembleDebug -Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=3066
+```
+
+Start the bridge with `--lan`, then enter its URL and pairing token in the app.
+The token is printed by the bridge on first run and stored in
+`~/.claude-remote/token`.
 
 ## Requirements
 
@@ -126,8 +158,9 @@ it can be repaired quickly.
 اینترنت** کار می‌کند، و برای حالت ریموت از یک تونل خروجی‌محور استفاده می‌کند؛
 بدون سرور و بدون حساب ابری.
 
-**وضعیت:** فاز صفر تمام شد — پروتکل سوکت سشن‌ها تأیید و مستند شد
-([`docs/protocol.md`](docs/protocol.md)). قدم بعدی: بریج و اپ اندروید.
+**وضعیت:** بریج آماده و آزمایش شده است ([`bridge/`](bridge)) و اپ اندروید در
+[`android/`](android) پیاده شده: صفحهٔ اتصال، لیست زندهٔ سشن‌ها و چت با ارسال
+پیام، با رابط تیرهٔ Material 3. APK دیباگ ساخته می‌شود؛ تست روی گوشی قدم بعدی است.
 
 **امنیت:** هیچ پورت ورودی باز نمی‌شود، جفت‌سازی با QR، رمزنگاری سرتاسری،
 پیش‌فرض فقط-خواندنی، و هیچ‌وقت مجوزها به‌صورت خودکار تأیید نمی‌شوند.
