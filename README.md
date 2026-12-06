@@ -6,13 +6,14 @@ A small bridge on your PC + a native Android app. Works on your home Wi-Fi with
 **zero internet**, or remotely through an outbound-only tunnel — no server, no
 account, no cloud in the middle.
 
-> **Status:** M1 complete — the inbox protocol is verified end-to-end
-> ([`docs/protocol.md`](docs/protocol.md)) and the **bridge** is implemented
-> ([`bridge/`](bridge)): live session list, incremental transcripts, message
-> delivery and an SSE event stream, with bearer auth and zero dependencies.
-> **M2 in progress** — the Android app lives in [`android/`](android): connect,
-> live session list and a chat view with send, in a dark Material 3 UI. It
-> builds a debug APK; testing on a real phone is next.
+> **Status:** M1 and M2 complete — the inbox protocol is verified end-to-end
+> ([`docs/protocol.md`](docs/protocol.md)), the **bridge** ([`bridge/`](bridge))
+> serves live sessions, incremental transcripts, message delivery and SSE, and
+> the **Android app** ([`android/`](android)) connects over LAN or a public
+> tunnel with a chat view in a dark Material 3 UI. **M3 in progress** — remote
+> access works through a Cloudflare quick tunnel over WARP with an
+> end-to-end-encrypted transport ([`docs/remote-access.md`](docs/remote-access.md));
+> QR pairing and notifications are next.
 
 ---
 
@@ -32,7 +33,7 @@ ClaudeRemote is an open-source alternative for people who want to:
 ## How it works
 
 ```
-┌──────────────┐   LAN / WSS (E2E-encrypted)   ┌────────────────────────────┐
+┌──────────────┐   LAN / HTTPS + E2E crypto   ┌────────────────────────────┐
 │ Android app  │ ────────────────────────────► │  Bridge (Windows / macOS)  │
 │ Kotlin/Compose│                              │  Node service              │
 └──────────────┘                               └────────────┬───────────────┘
@@ -63,6 +64,7 @@ running process, and no Claude configuration is modified.
 | Injection appears as a real user turn | ✅ (`isMeta:true`, “Another Claude session sent a message: …”) |
 | Live session list + busy/idle | ✅ from session records |
 | Android app: connect, sessions, live chat | ✅ on a Galaxy A73 over LAN (read-only; send not exercised on a real session) |
+| Remote access through a filtered network | ✅ Cloudflare quick tunnel over WARP, signed + AES-256-GCM (Galaxy A73) |
 | Reference scripts | ✅ [`scripts/`](scripts) |
 
 Try it (read-only handshake against the session that owns your shell):
@@ -86,14 +88,16 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 |---|---|
 | **M0 — protocol spike** ✅ | auth + delivery proven, wire format documented |
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
-| **M2 — Android app** 🚧 | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); APK builds; on-device test pending |
-| **M3 — remote** | Cloudflare Tunnel + Access, QR pairing, X25519 + XChaCha20-Poly1305 E2E |
-| **M4 — hardening** | APK, autostart, docs, security review |
+| **M2 — Android app** ✅ | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); verified on a Galaxy A73 over LAN and remote |
+| **M3 — remote** 🚧 | Cloudflare quick tunnel over WARP ✅, signed + AES-256-GCM transport ✅; QR pairing and a stable hostname pending |
+| **M4 — hardening** | APK, autostart, notifications, docs, security review |
 
 ## Security model
 
 - **No inbound ports.** The bridge dials out; nothing listens on a public address.
-- **Pairing by QR**, then long-lived per-device tokens; revocable individually.
+- **Pairing without an account.** The bridge URL plus a 256-bit token today
+  (QR pairing is planned). In tunnel mode the token never travels: it derives
+  an HMAC key and an AES-256-GCM key instead.
 - **End-to-end encryption** so a tunnel edge only ever sees ciphertext.
 - **Read-only by default.** Sending a message requires an explicit target.
 - **Never** `bypassPermissions`; permission prompts are answered by a human.
@@ -131,11 +135,32 @@ Start the bridge with `--lan`, then enter its URL and pairing token in the app.
 The token is printed by the bridge on first run and stored in
 `~/.claude-remote/token`.
 
+## Remote access
+
+```powershell
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp
+```
+
+This starts a **Cloudflare quick tunnel** (free, no account, no time limit,
+outbound only) and reaches its edge through the open-source
+[Aether](https://github.com/CluvexStudio/Aether) WARP sidecar — the combination
+that works on networks where direct tunnel-edge connections are dropped, such
+as Iran. Any HTTP CONNECT proxy that can reach the edge can be used instead
+with `--tunnel-proxy`. The bridge prints a `https://<random>.trycloudflare.com`
+URL; enter it and the pairing token in the app.
+
+Tunnel mode refuses plain bearer auth: requests are HMAC-signed and bodies are
+AES-256-GCM envelopes, so the tunnel edge only sees ciphertext. The URL changes
+on every restart; a stable hostname would need a named Cloudflare tunnel and an
+account. Details and troubleshooting: [`docs/remote-access.md`](docs/remote-access.md).
+
 ## Requirements
 
 - Claude Desktop with a Code tab session (Claude Code ≥ 2.1.234 on Windows).
 - Node.js 20+ for the bridge and scripts.
 - Android 10+ for the app (APK sideload).
+- Remote only: `cloudflared` and an HTTP CONNECT proxy or the Aether sidecar
+  (AliVPN Desktop bundles one; otherwise download it from its repository).
 
 ## Independence
 
@@ -158,9 +183,11 @@ it can be repaired quickly.
 اینترنت** کار می‌کند، و برای حالت ریموت از یک تونل خروجی‌محور استفاده می‌کند؛
 بدون سرور و بدون حساب ابری.
 
-**وضعیت:** بریج آماده و آزمایش شده است ([`bridge/`](bridge)) و اپ اندروید در
-[`android/`](android) پیاده شده: صفحهٔ اتصال، لیست زندهٔ سشن‌ها و چت با ارسال
-پیام، با رابط تیرهٔ Material 3. APK دیباگ ساخته می‌شود؛ تست روی گوشی قدم بعدی است.
+**وضعیت:** بریج و اپ اندروید کامل شده‌اند و روی گوشی آزمایش شده‌اند. حالت
+ریموت با تونل Cloudflare و رمزنگاری سرتاسری کار می‌کند
+([`docs/remote-access.md`](docs/remote-access.md)). جفت‌سازی با QR و
+نوتیفیکیشن‌ها قدم بعدی‌اند.
 
-**امنیت:** هیچ پورت ورودی باز نمی‌شود، جفت‌سازی با QR، رمزنگاری سرتاسری،
-پیش‌فرض فقط-خواندنی، و هیچ‌وقت مجوزها به‌صورت خودکار تأیید نمی‌شوند.
+**امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و
+بدنه‌ها با AES-256-GCM رمز می‌شوند، پیش‌فرض فقط-خواندنی است، و هیچ‌وقت
+مجوزها به‌صورت خودکار تأیید نمی‌شوند.

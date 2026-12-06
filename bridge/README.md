@@ -23,6 +23,23 @@ once. Send it on every request:
 curl -H "Authorization: Bearer <token>" http://127.0.0.1:8787/api/sessions
 ```
 
+## Remote (outbound tunnel)
+
+```bash
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp
+```
+
+Starts a Cloudflare quick tunnel and reaches its edge through the bundled
+Aether WARP sidecar — the path that works on networks where the edge port is
+blocked. An existing HTTP CONNECT proxy works too:
+`--tunnel --tunnel-proxy 127.0.0.1:1820`. See
+[`docs/remote-access.md`](../docs/remote-access.md) for the architecture,
+security details and limitations.
+
+Tunnel mode implies `--require-signed`: plain bearer auth is refused, requests
+are HMAC-signed and bodies are AES-256-GCM envelopes keyed from the pairing
+token. The public URL changes on every restart.
+
 ## API
 
 | Method | Path | Description |

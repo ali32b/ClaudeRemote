@@ -3,11 +3,12 @@ import crypto from 'node:crypto';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
 import { transcriptPathFor, readFrom, readTail } from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
+import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'authorization, content-type',
+  'access-control-allow-headers': 'authorization, content-type, x-cr-auth, x-cr-enc',
 };
 
 const MAX_BODY = 200_000;
@@ -22,7 +23,10 @@ function safeEqual(a, b) {
 }
 
 function sendJson(res, code, obj) {
-  const body = JSON.stringify(obj);
+  let body = JSON.stringify(obj);
+  if (res.crEnc) {
+    body = JSON.stringify({ enc: seal(res.crEnc.key, res.crEnc.aad, body) });
+  }
   res.writeHead(code, {
     ...CORS,
     'content-type': 'application/json; charset=utf-8',
@@ -59,6 +63,7 @@ function tokenFrom(req, url) {
 
 export function startServer(config, log = console) {
   const sseClients = new Set();
+  const keys = deriveKeys(config.token);
   let lastSnapshot = '';
   let closed = false;
 
@@ -66,11 +71,15 @@ export function startServer(config, log = console) {
     return JSON.stringify({ sessions: listSessions(config.claudeDir) });
   }
 
+  function sseData(res, data) {
+    const json = JSON.stringify(data);
+    return res.crEnc ? JSON.stringify({ enc: seal(res.crEnc.key, res.crEnc.aad, json) }) : json;
+  }
+
   function broadcast(event, data) {
-    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
     for (const res of sseClients) {
       try {
-        res.write(payload);
+        res.write(`event: ${event}\ndata: ${sseData(res, data)}\n\n`);
       } catch {
         sseClients.delete(res);
       }
@@ -92,11 +101,18 @@ export function startServer(config, log = console) {
       return;
     }
 
-    const token = tokenFrom(req, url);
-    if (!token || !safeEqual(token, config.token)) {
+    const signed = verifyAuthHeader(req, keys.authKey);
+    const bearer = tokenFrom(req, url);
+    const bearerOk = !config.requireSigned && Boolean(bearer) && safeEqual(bearer, config.token);
+    if (!signed && !bearerOk) {
       sendJson(res, 401, { error: 'unauthorized' });
       return;
     }
+    // Encrypted responses are opt-in per request; the app enables them for
+    // https URLs (the tunnel). The AAD ties each envelope to its route.
+    res.crEnc = req.headers['x-cr-enc'] === 'v1'
+      ? { key: keys.encKey, aad: aadFor(req) }
+      : null;
 
     try {
       if (req.method === 'GET' && path === '/api/sessions') {
@@ -112,7 +128,7 @@ export function startServer(config, log = console) {
           connection: 'keep-alive',
         });
         res.write('retry: 3000\n\n');
-        res.write(`event: sessions\ndata: ${snapshot()}\n\n`);
+        res.write(`event: sessions\ndata: ${sseData(res, JSON.parse(snapshot()))}\n\n`);
         sseClients.add(res);
         const heartbeat = setInterval(() => {
           try {
@@ -167,7 +183,17 @@ export function startServer(config, log = console) {
       }
 
       if (req.method === 'POST' && action === 'message') {
-        const raw = await readBody(req);
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
         let parsed;
         try {
           parsed = JSON.parse(raw || '{}');

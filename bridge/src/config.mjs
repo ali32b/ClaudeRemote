@@ -16,10 +16,25 @@ export function parseArgs(argv) {
     else if (a === '--token') opts.token = next();
     else if (a === '--claude-dir') opts.claudeDir = next();
     else if (a === '--state-dir') opts.stateDir = next();
+    else if (a === '--tunnel') opts.tunnel = true;
+    else if (a === '--tunnel-proxy') opts.tunnelProxy = next();
+    else if (a === '--warp') opts.warp = true;
+    else if (a === '--aether') opts.aether = next();
+    else if (a === '--cloudflared') opts.cloudflared = next();
+    else if (a === '--require-signed') opts.requireSigned = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`unknown argument: ${a}`);
   }
   return opts;
+}
+
+/** Prefer an explicit path, then $CLOUDFLARED, then ~/bin, then $PATH. */
+export function findCloudflared(explicit) {
+  if (explicit) return explicit;
+  if (process.env.CLOUDFLARED) return process.env.CLOUDFLARED;
+  const name = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+  const local = path.join(os.homedir(), 'bin', name);
+  return fs.existsSync(local) ? local : 'cloudflared';
 }
 
 export function printUsage() {
@@ -33,6 +48,12 @@ Usage: claude-remote-bridge [options]
   --token <value>    bearer token (default: stored in ~/.claude-remote/token)
   --claude-dir <p>   Claude data directory (default $CLAUDE_CONFIG_DIR or ~/.claude)
   --state-dir <p>    where the bridge keeps its token (default ~/.claude-remote)
+  --tunnel           start a Cloudflare quick tunnel and print its public URL
+  --tunnel-proxy <p> HTTP CONNECT proxy for the tunnel edge (host:port or URL)
+  --warp             start the Aether WARP sidecar and reach the edge through it
+  --aether <p>       Aether executable (default: $AETHER_BIN, AliVPN's sidecar, PATH)
+  --cloudflared <p>  cloudflared executable (default: $CLOUDFLARED, ~/bin, PATH)
+  --require-signed   reject plain bearer auth; require the encrypted transport
 
 The bridge is read-only until you POST a message; it never writes to Claude's
 configuration and never starts or stops sessions.`);
@@ -65,6 +86,16 @@ export function loadConfig(argv = process.argv.slice(2)) {
     }
   }
 
+  const tunnel = Boolean(args.tunnel);
+  const tunnelProxy = args.tunnelProxy || process.env.TUNNEL_PROXY || null;
+  const warp = Boolean(args.warp || args.aether || process.env.CR_WARP === '1');
+  if (!tunnel && (tunnelProxy || warp)) {
+    throw new Error('--tunnel-proxy and --warp only apply together with --tunnel');
+  }
+  if (tunnelProxy && warp) {
+    throw new Error('use either --tunnel-proxy or --warp, not both');
+  }
+
   return {
     host: args.host,
     port: args.port || 8787,
@@ -73,5 +104,12 @@ export function loadConfig(argv = process.argv.slice(2)) {
     token,
     tokenFile,
     tokenCreated,
+    tunnel,
+    tunnelProxy,
+    warp,
+    aether: args.aether || null,
+    cloudflared: findCloudflared(args.cloudflared),
+    // A public tunnel must never accept plaintext bearer credentials.
+    requireSigned: Boolean(tunnel || args.requireSigned),
   };
 }
