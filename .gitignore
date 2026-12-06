@@ -1,0 +1,38 @@
+# ── secrets & credentials — never commit ──────────────────────────
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.keystore
+secrets/
+tokens/
+*.token
+credentials*.json
+
+# ── private notes (machine-specific setup, not for publication) ──
+/feasibility-fa.md
+
+# ── node ─────────────────────────────────────────────────────────
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ── android / gradle ─────────────────────────────────────────────
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+.idea/
+*.iml
+captures/
+
+# ── misc ─────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.log
+/tmp/
+/out/
