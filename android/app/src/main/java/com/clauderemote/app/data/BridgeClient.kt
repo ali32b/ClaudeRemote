@@ -45,35 +45,28 @@ class BridgeClient(baseUrl: String, private val token: String) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     /**
-     * https means the request leaves the LAN through the tunnel, so use the
-     * token as a pre-shared key: signed headers + encrypted bodies. Plain http
-     * on the LAN keeps the cheaper bearer token.
+     * The token is a pre-shared key: every authenticated request is HMAC-signed
+     * and its body sealed with AES-256-GCM, on the LAN as well as through the
+     * tunnel. A bridge started with --tunnel refuses plain bearer auth even on
+     * the LAN, so signing everywhere keeps one client for both paths.
      */
-    private val transport: Transport? =
-        if (root.startsWith("https://", ignoreCase = true)) Transport(token) else null
+    private val transport = Transport(token)
 
     private suspend fun call(method: String, path: String, bodyJson: String? = null): String =
         withContext(Dispatchers.IO) {
             val aad = "$method $path"
-            val builder = Request.Builder().url("$root$path")
-            if (transport != null) {
-                builder.header("X-CR-Enc", "v1")
-                builder.header("X-CR-Auth", transport.authHeader(method, path))
-            } else {
-                builder.header("Authorization", "Bearer $token")
-            }
+            val builder = Request.Builder()
+                .url("$root$path")
+                .header("X-CR-Enc", "v1")
+                .header("X-CR-Auth", transport.authHeader(method, path))
             val body: RequestBody? = bodyJson?.let { json ->
-                val payload = if (transport != null) {
-                    JSONObject().put("enc", transport.seal(aad, json)).toString()
-                } else {
-                    json
-                }
-                payload.toRequestBody(jsonMedia)
+                JSONObject().put("enc", transport.seal(aad, json)).toString()
+                    .toRequestBody(jsonMedia)
             }
             builder.method(method, body)
             http.newCall(builder.build()).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                val text = if (transport != null) decryptIfNeeded(raw, aad) else raw
+                val text = decryptIfNeeded(raw, aad)
                 if (!resp.isSuccessful) {
                     val detail = runCatching { JSONObject(text).optString("error") }.getOrNull()
                     throw IllegalStateException(detail?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}")
@@ -87,7 +80,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
         val envelope = runCatching { JSONObject(raw) }.getOrNull() ?: return raw
         val enc = envelope.optString("enc")
         if (enc.isBlank()) return raw
-        return transport!!.open(aad, enc)
+        return transport.open(aad, enc)
     }
 
     suspend fun ping(): Boolean = withContext(Dispatchers.IO) {

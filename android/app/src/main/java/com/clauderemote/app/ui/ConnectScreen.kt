@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -114,12 +116,56 @@ fun ConnectScreen(vm: AppViewModel) {
                         value = state.url,
                         onValueChange = vm::updateUrl,
                         label = { Text("Bridge URL") },
-                        placeholder = { Text("http://192.168.1.10:8787") },
+                        placeholder = { Text("http://192.168.2.6:8787 or empty") },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Spacer(Modifier.height(16.dp))
+                    Text(
+                        "Discovery",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = TextLo,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("off" to "Off", "duckdns" to "DuckDNS", "ntfy" to "ntfy")
+                            .forEach { (mode, label) ->
+                                FilterChip(
+                                    selected = state.discovery == mode,
+                                    onClick = { vm.updateDiscovery(mode) },
+                                    label = { Text(label) },
+                                )
+                            }
+                    }
+                    when (state.discovery) {
+                        "duckdns" -> {
+                            Spacer(Modifier.height(12.dp))
+                            OutlinedTextField(
+                                value = state.duckName,
+                                onValueChange = vm::updateDuckName,
+                                label = { Text("DuckDNS name") },
+                                placeholder = { Text("cr-ali.duckdns.org") },
+                                supportingText = {
+                                    Text("Finds the new tunnel URL automatically when you're away.")
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        "ntfy" -> {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Uses a private ntfy.sh topic derived from the pairing token. " +
+                                    "No account needed.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = TextLo,
+                            )
+                        }
+                    }
                     Spacer(Modifier.height(12.dp))
                     OutlinedTextField(
                         value = state.token,
@@ -163,7 +209,11 @@ fun ConnectScreen(vm: AppViewModel) {
 
             Spacer(Modifier.height(18.dp))
             Text(
-                "Start the bridge on your PC:\nnode bridge/bin/claude-remote-bridge.mjs --lan",
+                "Start the bridge on your PC:\n" +
+                    "node bridge/bin/claude-remote-bridge.mjs --lan\n\n" +
+                    "Remote (pick one):\n" +
+                    "… --tunnel --warp --ntfy\n" +
+                    "… --tunnel --warp --duckdns <name>",
                 style = MaterialTheme.typography.bodyMedium,
                 fontFamily = FontFamily.Monospace,
                 color = TextLo.copy(alpha = 0.8f),

@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import {
+  duckDnsTokenFile,
+  normalizeDuckDnsName,
+  readDuckDnsToken,
+} from './rendezvous.mjs';
 
 const DEFAULT_STATE_DIR = path.join(os.homedir(), '.claude-remote');
 
@@ -21,6 +26,8 @@ export function parseArgs(argv) {
     else if (a === '--warp') opts.warp = true;
     else if (a === '--aether') opts.aether = next();
     else if (a === '--cloudflared') opts.cloudflared = next();
+    else if (a === '--duckdns') opts.duckdns = next();
+    else if (a === '--ntfy') opts.ntfy = true;
     else if (a === '--require-signed') opts.requireSigned = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`unknown argument: ${a}`);
@@ -53,7 +60,16 @@ Usage: claude-remote-bridge [options]
   --warp             start the Aether WARP sidecar and reach the edge through it
   --aether <p>       Aether executable (default: $AETHER_BIN, AliVPN's sidecar, PATH)
   --cloudflared <p>  cloudflared executable (default: $CLOUDFLARED, ~/bin, PATH)
+  --duckdns <name>   publish the tunnel URL at <name>.duckdns.org (needs --tunnel)
+  --ntfy             publish the tunnel URL to ntfy.sh (needs --tunnel, no account)
   --require-signed   reject plain bearer auth; require the encrypted transport
+
+With --duckdns, save your DuckDNS account token in
+~/.claude-remote/duckdns-token (or set DUCKDNS_TOKEN). The published TXT
+record is encrypted with the pairing token, so only the app can read it.
+With --ntfy, the topic is derived from the pairing token; the message is
+encrypted the same way. Both flags may be used together, and the app picks
+the method in its Discovery setting.
 
 The bridge is read-only until you POST a message; it never writes to Claude's
 configuration and never starts or stops sessions.`);
@@ -96,6 +112,22 @@ export function loadConfig(argv = process.argv.slice(2)) {
     throw new Error('use either --tunnel-proxy or --warp, not both');
   }
 
+  const duckdns = args.duckdns ? normalizeDuckDnsName(args.duckdns) : null;
+  if (duckdns && !tunnel) {
+    throw new Error('--duckdns only applies together with --tunnel');
+  }
+  let duckdnsToken = null;
+  if (duckdns) {
+    duckdnsToken = readDuckDnsToken(stateDir);
+    if (!duckdnsToken) {
+      throw new Error(`DuckDNS token not found; save it to ${duckDnsTokenFile(stateDir)} or set DUCKDNS_TOKEN`);
+    }
+  }
+  const ntfy = !!args.ntfy;
+  if (ntfy && !tunnel) {
+    throw new Error('--ntfy only applies together with --tunnel');
+  }
+
   return {
     host: args.host,
     port: args.port || 8787,
@@ -107,6 +139,9 @@ export function loadConfig(argv = process.argv.slice(2)) {
     tunnel,
     tunnelProxy,
     warp,
+    duckdns,
+    duckdnsToken,
+    ntfy,
     aether: args.aether || null,
     cloudflared: findCloudflared(args.cloudflared),
     // A public tunnel must never accept plaintext bearer credentials.

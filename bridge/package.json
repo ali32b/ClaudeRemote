@@ -8,7 +8,8 @@
     "claude-remote-bridge": "./bin/claude-remote-bridge.mjs"
   },
   "scripts": {
-    "start": "node bin/claude-remote-bridge.mjs"
+    "start": "node bin/claude-remote-bridge.mjs",
+    "test": "node --test test/rendezvous.test.mjs"
   },
   "engines": {
     "node": ">=20"

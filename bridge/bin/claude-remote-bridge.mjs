@@ -4,6 +4,7 @@ import { startServer } from '../src/server.mjs';
 import { startQuickTunnel } from '../src/tunnel.mjs';
 import { startEdgeForwarder } from '../src/edge-proxy.mjs';
 import { startAether } from '../src/aether.mjs';
+import { startNtfyPublisher, startRendezvousPublisher } from '../src/rendezvous.mjs';
 import { listSessions } from '../src/sessions.mjs';
 
 let config;
@@ -41,8 +42,11 @@ if (config.tokenCreated) {
 let tunnel = null;
 let forwarder = null;
 let warp = null;
+let rendezvous = [];
 
 function stopTunnel() {
+  for (const publisher of rendezvous) publisher.close();
+  rendezvous = [];
   tunnel?.child.kill();
   forwarder?.close();
   warp?.close();
@@ -81,7 +85,34 @@ if (config.tunnel) {
   console.log(`[bridge] remote URL: ${tunnel.url}`);
   console.log('[bridge] enter this URL and the pairing token in the Android app.');
   console.log('[bridge] tunnel mode requires signed requests + AES-256-GCM; bearer auth is refused.');
-  console.log('[bridge] the URL changes every time the bridge restarts.');
+  const discoveryModes = [
+    config.duckdns ? 'DuckDNS' : null,
+    config.ntfy ? 'ntfy.sh' : null,
+  ].filter(Boolean);
+  console.log(discoveryModes.length
+    ? `[bridge] the URL changes; the app finds the new one through ${discoveryModes.join(' + ')}.`
+    : '[bridge] the URL changes every time the bridge restarts.');
+  const rendezvousProxy = config.warp ? warp?.url : config.tunnelProxy || null;
+  if (config.duckdns) {
+    const publisher = startRendezvousPublisher({
+      name: config.duckdns,
+      pairingToken: config.token,
+      duckdnsToken: config.duckdnsToken,
+      tunnelUrl: tunnel.url,
+      proxy: rendezvousProxy,
+    });
+    rendezvous.push(publisher);
+    console.log(`[bridge] stable name: ${publisher.host}`);
+    console.log('[bridge] in the app, use the stable name + pairing token; the URL is resolved automatically.');
+  }
+  if (config.ntfy) {
+    rendezvous.push(startNtfyPublisher({
+      pairingToken: config.token,
+      tunnelUrl: tunnel.url,
+      proxy: rendezvousProxy,
+    }));
+    console.log('[bridge] in the app, choose ntfy.sh under Discovery; no extra setup is needed.');
+  }
   console.log('');
 }
 

@@ -12,8 +12,12 @@ account, no cloud in the middle.
 > the **Android app** ([`android/`](android)) connects over LAN or a public
 > tunnel with a chat view in a dark Material 3 UI. **M3 in progress** — remote
 > access works through a Cloudflare quick tunnel over WARP with an
-> end-to-end-encrypted transport ([`docs/remote-access.md`](docs/remote-access.md));
-> QR pairing and notifications are next.
+> end-to-end-encrypted transport and two discovery channels — DuckDNS and
+> ntfy.sh — that hide the changing URL, selectable in the app
+> ([`docs/remote-access.md`](docs/remote-access.md)). Both discovery channels
+> are verified live on a Galaxy A73: the app resolved the tunnel through
+> ntfy.sh and through a DuckDNS TXT record and listed the sessions. QR pairing
+> and notifications are next.
 
 ---
 
@@ -65,6 +69,8 @@ running process, and no Claude configuration is modified.
 | Live session list + busy/idle | ✅ from session records |
 | Android app: connect, sessions, live chat | ✅ on a Galaxy A73 over LAN (read-only; send not exercised on a real session) |
 | Remote access through a filtered network | ✅ Cloudflare quick tunnel over WARP, signed + AES-256-GCM (Galaxy A73) |
+| Automatic URL discovery through ntfy.sh | ✅ live: the app resolved the tunnel via ntfy and listed sessions (Galaxy A73) |
+| Automatic URL discovery through DuckDNS | ✅ live: DoH TXT → decrypt → connect (Galaxy A73, Cloudflare DoH fallback) |
 | Reference scripts | ✅ [`scripts/`](scripts) |
 
 Try it (read-only handshake against the session that owns your shell):
@@ -89,15 +95,16 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 | **M0 — protocol spike** ✅ | auth + delivery proven, wire format documented |
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
 | **M2 — Android app** ✅ | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); verified on a Galaxy A73 over LAN and remote |
-| **M3 — remote** 🚧 | Cloudflare quick tunnel over WARP ✅, signed + AES-256-GCM transport ✅; QR pairing and a stable hostname pending |
+| **M3 — remote** 🚧 | Cloudflare quick tunnel over WARP ✅, signed + AES-256-GCM transport ✅, DuckDNS + ntfy.sh discovery ✅ (live check pending); QR pairing pending |
 | **M4 — hardening** | APK, autostart, notifications, docs, security review |
 
 ## Security model
 
 - **No inbound ports.** The bridge dials out; nothing listens on a public address.
 - **Pairing without an account.** The bridge URL plus a 256-bit token today
-  (QR pairing is planned). In tunnel mode the token never travels: it derives
-  an HMAC key and an AES-256-GCM key instead.
+  (QR pairing is planned). The token itself never travels: it derives an HMAC
+  key and an AES-256-GCM key, and the app signs and seals every authenticated
+  request on the LAN as well as through the tunnel.
 - **End-to-end encryption** so a tunnel edge only ever sees ciphertext.
 - **Read-only by default.** Sending a message requires an explicit target.
 - **Never** `bypassPermissions`; permission prompts are answered by a human.
@@ -149,10 +156,34 @@ as Iran. Any HTTP CONNECT proxy that can reach the edge can be used instead
 with `--tunnel-proxy`. The bridge prints a `https://<random>.trycloudflare.com`
 URL; enter it and the pairing token in the app.
 
+Because that URL changes on every restart, let the app resolve it automatically.
+There are two discovery channels; choose one, or enable both so the app can
+pick in its **Discovery** setting:
+
+```powershell
+# no account; private topic derived from the pairing token
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --ntfy
+
+# stable DuckDNS record; free account
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --duckdns <name>
+```
+
+For DuckDNS, create the subdomain at [duckdns.org](https://www.duckdns.org),
+set its IPv4 address to `192.0.2.1` (only TXT is used; this keeps a real address
+out of public DNS), and save the account token in
+`~/.claude-remote/duckdns-token` (or `DUCKDNS_TOKEN`). For ntfy.sh, nothing
+else is needed.
+
+Both channels carry only the current URL, **encrypted with the pairing token**;
+neither service sees the URL, and only the app can open it. No chat traffic
+goes through either. The app still prefers your LAN URL and only resolves the
+name when it stops answering.
+
 Tunnel mode refuses plain bearer auth: requests are HMAC-signed and bodies are
-AES-256-GCM envelopes, so the tunnel edge only sees ciphertext. The URL changes
-on every restart; a stable hostname would need a named Cloudflare tunnel and an
-account. Details and troubleshooting: [`docs/remote-access.md`](docs/remote-access.md).
+AES-256-GCM envelopes, so the tunnel edge only sees ciphertext. The app uses
+that signed transport on every path, including the LAN URL, which is why a
+single setup works LAN-first and remotely. Details and troubleshooting:
+[`docs/remote-access.md`](docs/remote-access.md).
 
 ## Requirements
 
@@ -184,9 +215,10 @@ it can be repaired quickly.
 بدون سرور و بدون حساب ابری.
 
 **وضعیت:** بریج و اپ اندروید کامل شده‌اند و روی گوشی آزمایش شده‌اند. حالت
-ریموت با تونل Cloudflare و رمزنگاری سرتاسری کار می‌کند
-([`docs/remote-access.md`](docs/remote-access.md)). جفت‌سازی با QR و
-نوتیفیکیشن‌ها قدم بعدی‌اند.
+ریموت با تونل Cloudflare و رمزنگاری سرتاسری کار می‌کند و URL متغیر تونل از
+طریق DuckDNS یا یک topic خصوصیِ ntfy.sh (به انتخاب کاربر در اپ) به‌صورت
+خودکار پیدا می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). بررسی
+نهایی روی اینترنت واقعی، جفت‌سازی با QR و نوتیفیکیشن‌ها قدم بعدی‌اند.
 
 **امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و
 بدنه‌ها با AES-256-GCM رمز می‌شوند، پیش‌فرض فقط-خواندنی است، و هیچ‌وقت

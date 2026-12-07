@@ -36,9 +36,33 @@ blocked. An existing HTTP CONNECT proxy works too:
 [`docs/remote-access.md`](../docs/remote-access.md) for the architecture,
 security details and limitations.
 
-Tunnel mode implies `--require-signed`: plain bearer auth is refused, requests
-are HMAC-signed and bodies are AES-256-GCM envelopes keyed from the pairing
-token. The public URL changes on every restart.
+Tunnel mode implies `--require-signed`: plain bearer auth is refused even on
+the LAN; requests are HMAC-signed and bodies are AES-256-GCM envelopes keyed
+from the pairing token. The Android app always uses this signed transport, so
+the same client works locally and remotely. The public URL changes on every
+restart.
+
+To let the app find the new URL automatically, add a free DuckDNS name:
+
+```bash
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --duckdns <name>
+```
+
+Save the DuckDNS account token in `~/.claude-remote/duckdns-token` (or set
+`DUCKDNS_TOKEN`); it never leaves this machine. The bridge writes the current
+tunnel URL there encrypted with the pairing token, so the public TXT record
+cannot be read without it. Details: [`docs/remote-access.md`](../docs/remote-access.md).
+
+Or use ntfy.sh, which needs no account:
+
+```bash
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --ntfy
+```
+
+The topic is derived from the pairing token, and the same encrypted envelope is
+posted there (the free server keeps it for about 12 hours; the bridge refreshes
+every 6). `--ntfy` and `--duckdns` can be combined; the app's **Discovery**
+setting picks which one it reads.
 
 ## API
 
