@@ -20,6 +20,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppVisibility
 import com.clauderemote.app.AppViewModel
+import com.clauderemote.app.PushRegistrar
 import com.clauderemote.app.WatchService
 import com.clauderemote.app.data.Session
 
@@ -88,15 +89,28 @@ fun AppRoot(
         onSessionOpened()
     }
 
+    // FCM is the battery-free path: Google Play Services wakes the app only
+    // when a session finishes, so nothing polls in the background. Builds
+    // without a Firebase config keep the foreground watcher, which polls
+    // slowly by design.
+    fun startBackground() {
+        if (PushRegistrar.available(context)) {
+            WatchService.stop(context)
+        } else {
+            WatchService.start(context)
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         vm.setNotificationsEnabled(granted)
-        if (granted) WatchService.start(context) else WatchService.stop(context)
+        if (granted) startBackground() else WatchService.stop(context)
     }
 
-    // Start the watcher once paired. Android 13+ needs the runtime permission
-    // first; a denied request turns the bell off instead of retrying forever.
+    // Start background updates once paired. Android 13+ needs the runtime
+    // permission first; a denied request turns the bell off instead of
+    // retrying forever.
     LaunchedEffect(connectState.paired, notifyEnabled) {
         if (!connectState.paired || !notifyEnabled) {
             WatchService.stop(context)
@@ -108,7 +122,7 @@ fun AppRoot(
         if (needsPermission) {
             permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            WatchService.start(context)
+            startBackground()
         }
     }
 

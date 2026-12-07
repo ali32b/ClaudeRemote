@@ -33,6 +33,9 @@ for (const s of sessions) {
 if (config.host === '0.0.0.0') {
   console.log('[bridge] LAN mode: reachable from other devices on this network. Requests are authenticated with the pairing token.');
 }
+if (config.fcmServiceAccount) {
+  console.log('[bridge] instant push is on: the phone sleeps between notifications.');
+}
 if (config.tokenCreated) {
   console.log('');
   console.log('[bridge] pairing token created (stored in ' + config.tokenFile + '):');

@@ -7,25 +7,20 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import com.clauderemote.app.data.BridgeClient
-import com.clauderemote.app.data.Discovery
-import com.clauderemote.app.data.ProbeResult
+import com.clauderemote.app.data.BridgeFinder
 import com.clauderemote.app.data.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.json.JSONArray
 
 /**
  * Keeps a connection to the bridge while the app is in the background and
@@ -99,7 +94,11 @@ class WatchService : Service() {
 
             if (client == null) {
                 setWatch("Looking for your bridge…")
-                client = locate(token, prefs.getString("duckName", "").orEmpty(), loadLan(prefs))
+                client = BridgeFinder.locate(
+                    token,
+                    prefs.getString("duckName", "").orEmpty(),
+                    BridgeFinder.loadLan(this),
+                )
                 if (client == null) {
                     delay(retryMs)
                     retryMs = (retryMs * 2).coerceAtMost(RETRY_MAX_MS)
@@ -145,41 +144,6 @@ class WatchService : Service() {
             // idle list settles at the slow interval.
             delay(if (busy > 0) quietMs.coerceAtMost(BUSY_CAP_MS) else quietMs)
         }
-    }
-
-    private suspend fun locate(
-        token: String,
-        duckName: String,
-        lan: List<String>,
-    ): BridgeClient? {
-        for (url in lan) {
-            probe(url, token)?.let { return it }
-        }
-        val records = coroutineScope {
-            val name = Discovery.normalizeName(duckName)
-            val duckdns = async {
-                name?.let { runCatching { Discovery.resolve(token, it) }.getOrNull() }
-            }
-            val ntfy = async {
-                runCatching { Discovery.resolveNtfy(token) }.getOrNull()
-            }
-            listOfNotNull(duckdns.await(), ntfy.await())
-        }
-        for (record in records) {
-            val candidates = record.lan.filter { Discovery.isLanUrl(it) } + record.url
-            for (url in candidates) {
-                if (url.isBlank()) continue
-                probe(url, token)?.let { return it }
-            }
-        }
-        return null
-    }
-
-    private suspend fun probe(url: String, token: String): BridgeClient? {
-        val candidate = BridgeClient(url, token)
-        if (candidate.probe() != ProbeResult.Ok) return null
-        runCatching { candidate.sessions() }.getOrNull() ?: return null
-        return candidate
     }
 
     private fun createChannels() {
@@ -254,14 +218,6 @@ class WatchService : Service() {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-    }
-
-    private fun loadLan(prefs: SharedPreferences): List<String> {
-        val stored = prefs.getString("lanUrls", null) ?: return emptyList()
-        return runCatching {
-            val array = JSONArray(stored)
-            (0 until array.length()).map { array.optString(it) }
-        }.getOrNull().orEmpty().filter { Discovery.isLanUrl(it) }
     }
 
     companion object {

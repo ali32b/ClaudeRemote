@@ -12,8 +12,8 @@ android {
         applicationId = "com.clauderemote.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -46,5 +46,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Instant push. Inert until assets/google-services.json is present (see
+    // README); the app builds and runs exactly as before without it.
+    implementation("com.google.firebase:firebase-messaging:24.1.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

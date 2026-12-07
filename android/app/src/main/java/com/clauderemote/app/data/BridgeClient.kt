@@ -388,6 +388,19 @@ class BridgeClient(baseUrl: String, private val token: String) {
     }
 
     /**
+     * Registers this phone's FCM token so the bridge can push "finished" when
+     * a session goes idle. Idempotent; the token is rotated by Google rarely.
+     */
+    suspend fun registerPush(fcmToken: String): Boolean {
+        val text = call(
+            "POST",
+            "/api/push/register",
+            JSONObject().put("fcmToken", fcmToken).toString(),
+        )
+        return runCatching { JSONObject(text).optBoolean("ok") }.getOrDefault(false)
+    }
+
+    /**
      * The one-tap opt-in. Writes only `crossSessionInbound: "accept"` to the
      * user's settings, through the bridge; the app asks for confirmation first.
      */

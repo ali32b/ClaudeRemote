@@ -118,7 +118,9 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
   from then on. The token itself never travels: it derives an HMAC key and an
   AES-256-GCM key, and the app signs and seals every authenticated request on
   the LAN as well as through the tunnel.
-- **End-to-end encryption** so a tunnel edge only ever sees ciphertext.
+- **End-to-end encryption** so a tunnel edge only ever sees ciphertext. Push
+  messages are sealed with the pairing token too, and the Firebase
+  service-account key stays in `~/.claude-remote/`, outside the repository.
 - **Read-only by default.** Sending a message requires an explicit target.
 - **Never** `bypassPermissions`; permission prompts are answered by a human.
 - **No silent configuration changes.** The bridge starts and stops nothing. The
@@ -154,13 +156,42 @@ raises a notification when a session stops working; tapping it opens that
 session. On Android 13+ the app asks once for the notification permission, and
 the bell in the session list turns the watcher off and on.
 
-Battery is part of the design: the screen and the watcher never poll at the
-same time — while any screen is visible the watcher does no network work at
-all. In the background an idle list backs off to one small request every 45
-seconds, a working session keeps an 8-second cap so "finished" still arrives
-promptly, and failed lookups double their delay up to a minute instead of
-hammering discovery. Every part of the app shares one HTTP connection pool, so
-a poll reuses a warm connection rather than handshaking again.
+Battery is part of the design. With **instant push** enabled the app does no
+background work at all between notifications — Google wakes it, it shows the
+notification, and it sleeps again. Push is opt-in and needs a free Firebase
+project (see below). Without it, the fallback watcher takes over: the screen
+and the watcher never poll at the same time — while any screen is visible the
+watcher does no network work — an idle list backs off to one small request
+every 45 seconds, a working session keeps an 8-second cap so "finished" still
+arrives promptly, and failed lookups double their delay up to a minute instead
+of hammering discovery. Every part of the app shares one HTTP connection pool,
+so a poll reuses a warm connection rather than handshaking again.
+
+### Instant push (optional)
+
+With a free Firebase project the bridge pushes one sealed "finished" message
+and the app never polls while it is closed. The bridge notices `busy → idle`
+itself (a one-second local check), so the phone does nothing between
+notifications; tapping one opens that session.
+
+1. Create a free Firebase project (Spark plan, Analytics off) and add an
+   Android app with package `com.clauderemote.app`. Put the downloaded
+   `google-services.json` in `android/app/src/main/assets/` (gitignored).
+2. Project settings → Service accounts → **Generate new private key**, and
+   save the JSON as `~/.claude-remote/fcm-service-account.json`. This key is
+   a secret: it never enters this repository.
+3. Rebuild the APK and restart the bridge. The app registers its token on its
+   next connect, and the persistent watcher notification disappears because
+   no watcher runs anymore.
+
+The phone needs internet for FCM (on networks where Google is blocked the
+phone's VPN carries it). The bridge normally reaches Google directly; if
+Google is blocked on its network too, start it with
+`--fcm-proxy 127.0.0.1:3066` — only FCM traffic goes through that proxy.
+Without this setup the foreground watcher remains the fallback exactly as
+before; `--no-push` disables sending while keeping the key file. The message
+is data-only and sealed with the pairing token, so Google only relays
+ciphertext.
 
 When a session would hold a message sent from the app — Claude Code's
 cross-session gate — the chat shows a **Delivery held** banner with the reason

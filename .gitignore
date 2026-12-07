@@ -11,6 +11,9 @@ secrets/
 tokens/
 *.token
 credentials*.json
+# Firebase client config for your own project (see README); the
+# service-account key lives in ~/.claude-remote, outside the repo.
+android/app/src/main/assets/google-services.json
 
 # ── private notes (machine-specific setup, not for publication) ──
 /feasibility-fa.md

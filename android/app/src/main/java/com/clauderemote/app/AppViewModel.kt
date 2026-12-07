@@ -282,6 +282,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (uiVisible && chatJob?.isActive != true) {
             openSessionId?.let { startChatPolling(it) }
         }
+        // With notifications on, this connection also carries the phone's FCM
+        // token; from then on the bridge pushes finishes and nothing polls.
+        if (_notify.value) {
+            viewModelScope.launch { PushRegistrar.registerOn(getApplication<Application>(), candidate) }
+        }
     }
 
     private fun startSessionPolling() {

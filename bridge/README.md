@@ -77,6 +77,26 @@ That is what makes pairing one-time: the app remembers the token, tries the
 last working LAN address, then the published LAN addresses, then the tunnel,
 and keeps retrying until the bridge is back. It never asks for a URL.
 
+## Instant push (optional)
+
+The phone can sleep completely between notifications. Save a Firebase
+service-account key at `~/.claude-remote/fcm-service-account.json` (or pass
+`--fcm <path>`) and restart the bridge: the existing one-second session
+watcher notices `busy → idle` and sends one small data message to every
+registered phone. The payload is sealed with the pairing token and is
+data-only, so the session name never leaves the two machines in the clear.
+The phone registers its FCM token through the signed transport; no polling
+runs on the phone in the background. `--no-push` turns sending off without
+removing the key.
+
+Create the key once in the Firebase console (Project settings → Service
+accounts → Generate new private key). It is a secret: keep it in
+`~/.claude-remote/`, never in this repository.
+
+If Google is blocked on the bridge's network, pass an HTTP CONNECT proxy with
+`--fcm-proxy 127.0.0.1:3066` (or set `FCM_PROXY`). Only the FCM OAuth and send
+requests go through it; every other bridge request stays direct.
+
 ## API
 
 | Method | Path | Description |
@@ -89,6 +109,9 @@ and keeps retrying until the bridge is back. It never asks for a URL.
 | GET | `/api/sessions/:id/transcript?before=<cursor>&limit=200` | one page of older history (backwards from a byte cursor) |
 | POST | `/api/sessions/:id/message` `{"text":"…"}` | deliver a message; returns `{ok, delivery, inbound}` |
 | POST | `/api/settings/peer-inbound` `{"value":"accept","sessionId":"…"}` | one-key opt-in for direct cross-session delivery |
+| POST | `/api/push/register` `{"fcmToken":"…"}` | register a phone for instant push (idempotent) |
+| POST | `/api/push/unregister` `{"fcmToken":"…"}` | forget a phone |
+| GET | `/api/push` | push status `{ready, devices}` |
 | GET | `/api/events?token=…` | SSE: `sessions` events on change, heartbeat |
 
 Transcript reads are incremental: pass the returned `nextOffset` back as

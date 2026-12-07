@@ -7,6 +7,7 @@ import {
   normalizeDuckDnsName,
   readDuckDnsToken,
 } from './rendezvous.mjs';
+import { normalizeProxyUrl } from './fcm.mjs';
 
 const DEFAULT_STATE_DIR = path.join(os.homedir(), '.claude-remote');
 
@@ -28,6 +29,9 @@ export function parseArgs(argv) {
     else if (a === '--cloudflared') opts.cloudflared = next();
     else if (a === '--duckdns') opts.duckdns = next();
     else if (a === '--ntfy') opts.ntfy = true;
+    else if (a === '--fcm') opts.fcm = next();
+    else if (a === '--fcm-proxy') opts.fcmProxy = next();
+    else if (a === '--no-push') opts.noPush = true;
     else if (a === '--require-signed') opts.requireSigned = true;
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`unknown argument: ${a}`);
@@ -62,6 +66,11 @@ Usage: claude-remote-bridge [options]
   --cloudflared <p>  cloudflared executable (default: $CLOUDFLARED, ~/bin, PATH)
   --duckdns <name>   publish the tunnel URL at <name>.duckdns.org (needs --tunnel)
   --ntfy             publish the tunnel URL to ntfy.sh (needs --tunnel, no account)
+  --fcm <path>       Firebase service-account JSON for instant push
+                     (default ~/.claude-remote/fcm-service-account.json)
+  --fcm-proxy <p>    HTTP CONNECT proxy for reaching Google (host:port or URL),
+                     for networks where Google is blocked
+  --no-push          never send push, even if a service account exists
   --require-signed   reject plain bearer auth; require the encrypted transport
 
 With --duckdns, save your DuckDNS account token in
@@ -72,6 +81,12 @@ encrypted the same way. Both flags may be used together, and the app tries
 them automatically. The sealed record also lists the bridge's LAN addresses,
 so the app stays on the local network when it can and falls back to the
 tunnel when it can't.
+
+Instant push needs a free Firebase project: save its service-account key in
+~/.claude-remote/fcm-service-account.json and the bridge sends one sealed
+data message whenever a session goes busy → idle. The phone then does no
+background polling at all. Delete the file (or pass --no-push) to turn it
+off.
 
 The bridge is read-only until you POST a message; it never writes to Claude's
 configuration and never starts or stops sessions.`);
@@ -130,6 +145,28 @@ export function loadConfig(argv = process.argv.slice(2)) {
     throw new Error('--ntfy only applies together with --tunnel');
   }
 
+  // Instant push is opt-in by dropping a Firebase service-account key into the
+  // state directory; it is a secret and never lives in the repository. A
+  // missing default file simply means push stays off.
+  const defaultFcm = path.join(stateDir, 'fcm-service-account.json');
+  const fcmExplicit = args.fcm || process.env.FCM_SERVICE_ACCOUNT || null;
+  if (fcmExplicit && !fs.existsSync(fcmExplicit)) {
+    throw new Error(`FCM service account not found: ${fcmExplicit}`);
+  }
+  const fcmServiceAccount = args.noPush
+    ? null
+    : fcmExplicit || (fs.existsSync(defaultFcm) ? defaultFcm : null);
+
+  // Only FCM traffic uses this proxy; the rest of the bridge is unaffected.
+  const fcmProxy = args.fcmProxy || process.env.FCM_PROXY || null;
+  if (fcmProxy) {
+    try {
+      new URL(normalizeProxyUrl(fcmProxy));
+    } catch {
+      throw new Error(`invalid --fcm-proxy: ${fcmProxy}`);
+    }
+  }
+
   return {
     host: args.host,
     port: args.port || 8787,
@@ -144,6 +181,9 @@ export function loadConfig(argv = process.argv.slice(2)) {
     duckdns,
     duckdnsToken,
     ntfy,
+    fcmServiceAccount,
+    fcmProxy,
+    pushDisabled: Boolean(args.noPush),
     aether: args.aether || null,
     cloudflared: findCloudflared(args.cloudflared),
     // A public tunnel must never accept plaintext bearer credentials.

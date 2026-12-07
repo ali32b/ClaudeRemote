@@ -5,6 +5,7 @@ import { transcriptPathFor, readFrom, readTail, readBefore, readHeadMode, textOf
 import { deliverMessage } from './inject.mjs';
 import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
+import { createPush } from './push.mjs';
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -78,6 +79,9 @@ function isLoopback(req) {
 export function startServer(config, log = console) {
   const sseClients = new Set();
   const keys = deriveKeys(config.token);
+  // Instant push is optional; without a service account this object simply
+  // never sends and the app's watcher remains the fallback.
+  const push = createPush(config, log);
   let lastSnapshot = '';
   let closed = false;
   // The Code tab's task list is recorded as repeated update_plan calls. Keep
@@ -322,6 +326,56 @@ export function startServer(config, log = console) {
         return;
       }
 
+      // The phone registers its FCM token once through the signed transport.
+      // From then on the bridge pushes a sealed "finished" data message when a
+      // session goes busy → idle; no background polling runs on the phone.
+      if (req.method === 'GET' && path === '/api/push') {
+        sendJson(res, 200, { ok: true, ...push.status() });
+        return;
+      }
+
+      if (
+        req.method === 'POST' &&
+        (path === '/api/push/register' || path === '/api/push/unregister')
+      ) {
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        const fcmToken = typeof parsed.fcmToken === 'string' ? parsed.fcmToken.trim() : '';
+        if (!fcmToken) {
+          sendJson(res, 400, { error: 'fcmToken is required' });
+          return;
+        }
+        const registering = path === '/api/push/register';
+        const changed = registering ? push.register(fcmToken) : push.unregister(fcmToken);
+        if (registering && !changed) {
+          sendJson(res, 400, { error: 'invalid fcmToken' });
+          return;
+        }
+        if (changed) {
+          log.log(
+            `[push] ${registering ? 'registered' : 'unregistered'} a device; total=${push.status().devices}`,
+          );
+        }
+        sendJson(res, 200, { ok: true, ...push.status() });
+        return;
+      }
+
       const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message))?$/.exec(path);
       if (!m) {
         sendJson(res, 404, { error: 'not found' });
@@ -479,11 +533,16 @@ export function startServer(config, log = console) {
 
   const watcher = setInterval(() => {
     if (closed) return;
-    const snap = snapshot();
+    const sessions = sessionsWithInbound();
+    const snap = JSON.stringify({ sessions });
     if (snap !== lastSnapshot) {
       lastSnapshot = snap;
       broadcast('sessions', JSON.parse(snap));
     }
+    // One look per second is also exactly what push needs: a busy → idle
+    // transition is noticed here, on the bridge, and sent to the phone. The
+    // phone itself does no background work.
+    push.onSessions(sessions).catch((err) => log.error('[push]', err));
   }, 1000);
   watcher.unref();
   lastSnapshot = snapshot();
