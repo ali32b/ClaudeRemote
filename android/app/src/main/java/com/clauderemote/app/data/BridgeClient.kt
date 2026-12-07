@@ -41,6 +41,19 @@ data class TurnAction(val label: String, val action: String?)
 
 data class Turn(val ask: String, val actions: List<TurnAction>, val blocked: Boolean)
 
+/** One line of a file edit: ' ' context, '-' removed, '+' added. */
+data class DiffLine(val kind: String, val text: String)
+
+/** A file edit, as the Code tab shows it: "Edited README.md +11 -4" plus the hunk. */
+data class EditDiff(
+    val file: String,
+    val path: String,
+    val added: Int,
+    val removed: Int,
+    val lines: List<DiffLine>,
+    val truncated: Boolean,
+)
+
 data class TranscriptBlock(
     val type: String,
     val name: String?,
@@ -50,6 +63,7 @@ data class TranscriptBlock(
     val plan: Plan? = null,
     val ask: Ask? = null,
     val turn: Turn? = null,
+    val edit: EditDiff? = null,
 )
 
 data class TranscriptEntry(
@@ -228,6 +242,29 @@ class BridgeClient(baseUrl: String, private val token: String) {
         return Turn(ask, actions, o.optBoolean("blocked"))
     }
 
+    private fun parseEdit(o: JSONObject?): EditDiff? {
+        if (o == null) return null
+        val path = o.optString("path").trim()
+        val file = o.optString("file").trim()
+        if (file.isBlank()) return null
+        val arr = o.optJSONArray("lines") ?: JSONArray()
+        val lines = buildList {
+            for (i in 0 until arr.length()) {
+                val line = arr.optJSONObject(i) ?: continue
+                add(DiffLine(line.optString("t", " "), line.optString("text")))
+            }
+        }
+        if (lines.isEmpty()) return null
+        return EditDiff(
+            file = file,
+            path = path.ifBlank { file },
+            added = o.optInt("added"),
+            removed = o.optInt("removed"),
+            lines = lines,
+            truncated = o.optBoolean("truncated"),
+        )
+    }
+
     suspend fun transcript(sessionId: String, offset: Long, before: Long? = null): TranscriptPage {
         val query = if (before != null) "before=$before&limit=300" else "offset=$offset&limit=300"
         val text = call("GET", "/api/sessions/$sessionId/transcript?$query")
@@ -254,6 +291,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     plan = parsePlan(b.optJSONObject("plan")),
                                     ask = parseAsk(b.optJSONObject("ask")),
                                     turn = parseTurn(b.optJSONObject("turn")),
+                                    edit = parseEdit(b.optJSONObject("edit")),
                                 )
                             )
                         }

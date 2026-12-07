@@ -77,6 +77,7 @@ running process, and no Claude configuration is modified.
 | One-time pairing, automatic LAN/remote | ✅ live: launch with only the saved token; recovered from a new tunnel URL and returned to LAN by itself (Galaxy A73) |
 | Code-tab-style chat: task list + grouped tool activity | ✅ live on a real session (Galaxy A73) |
 | Nested activity, question cards, history paging, plan auto-hide | ✅ verified on this session's own transcript (Galaxy A73) |
+| File-edit cards with diff, reply box on question cards, follow-at-bottom scroll | ✅ verified live (Galaxy A73) |
 | Background notification when a session finishes | ✅ foreground watcher + OS notification (Galaxy A73) |
 | Reference scripts | ✅ [`scripts/`](scripts) |
 
@@ -130,12 +131,15 @@ mirrors the Code tab: a pinned **task list** with the same circles (done,
 running spinner, pending) that disappears once every item is checked off; each
 run of tool calls folded into one collapsible row with a label and duration
 ("Editing README.md · 2m 10s") that expands to the individual steps, and each
-step expands again to the tool's output (two levels, like the Code tab); and
-the question cards the session raises — a wrap-up card with its answer buttons
-("کامیت و پوش" / "فعلاً نه") and `AskUserQuestion` multiple-choice cards. A
-long session opens at the live end and pages older history in as you scroll
-up; the list stays where you left it and stops following the live tail until
-you scroll back down.
+step expands again to the tool's output (two levels, like the Code tab); a
+file edit drawn as its own card — "Edited README.md +11 −4" — whose diff opens
+with removed lines red and added lines green; and the questions the session
+raises: a wrap-up card with its answer buttons ("کامیت و پوش" / "فعلاً نه"),
+`AskUserQuestion` multiple-choice cards with tappable options, and, because a
+question is not always shaped like either, a reply box on every unanswered
+card for a free-form answer. A long session opens at the live end and pages
+older history in as you scroll up; the list stops following the live tail as
+soon as you scroll away and resumes the moment you are back at the bottom.
 
 A foreground watcher service keeps the connection while the app is closed and
 raises a notification when a session stops working; tapping it opens that

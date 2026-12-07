@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { blocksOf, planOf, askOf, turnOf, readTail, readBefore } from '../src/transcript.mjs';
+import { blocksOf, planOf, askOf, turnOf, editOf, readTail, readBefore } from '../src/transcript.mjs';
 
 test('update_plan becomes a structured task list', () => {
   const blocks = blocksOf([
@@ -110,6 +110,26 @@ test('wrap-up question keeps its ask and labelled actions only', () => {
   ]);
   assert.equal(blocks[0].text, 'Question');
   assert.equal(blocks[0].turn.ask, 'Go?');
+});
+
+test('a file edit becomes a diff hunk with counts', () => {
+  const edit = editOf('Edit', {
+    file_path: 'C:\\proj\\README.md',
+    old_string: 'title\nold line\nkeep\n',
+    new_string: 'title\nnew line one\nnew line two\nkeep\n',
+  });
+  assert.equal(edit.file, 'README.md');
+  assert.equal(edit.added, 2);
+  assert.equal(edit.removed, 1);
+  assert.deepEqual(
+    edit.lines.filter((l) => l.t === '+' || l.t === '-').map((l) => l.t + l.text),
+    ['-old line', '+new line one', '+new line two'],
+  );
+
+  const write = editOf('Write', { file_path: '/tmp/a.txt', content: 'a\nb\n' });
+  assert.equal(write.added, 2);
+  assert.equal(write.removed, 0);
+  assert.equal(editOf('Read', { file_path: '/tmp/a.txt' }), null);
 });
 
 test('the live end and older pages tile the transcript without gaps', () => {

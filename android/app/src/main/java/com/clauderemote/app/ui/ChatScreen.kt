@@ -81,6 +81,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.data.Ask
 import com.clauderemote.app.data.AskQuestion
+import com.clauderemote.app.data.EditDiff
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.PlanItem
 import com.clauderemote.app.data.Session
@@ -113,21 +114,31 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     LaunchedEffect(session.sessionId) { vm.openChat(session.sessionId) }
 
     // Follow new entries only while the reader is at the bottom, the way the
-    // Code tab behaves. Scrolling up pins the view; returning to the bottom
-    // resumes the live follow.
+    // Code tab behaves. A drag up disarms the follow; reaching the bottom again
+    // re-arms it. Both are level-triggered flows, not one-shot effects: a flick
+    // that settles at the bottom, typing, or a new row while pinned at the end
+    // all behave. Note that appending a row alone must never disarm the follow
+    // — the new row is exactly what we still want to scroll to.
     val readingHistory by listState.interactionSource.collectIsDraggedAsState()
     var follow by remember { mutableStateOf(true) }
-    val atBottom by remember {
-        derivedStateOf {
-            val info = listState.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()
-            info.totalItemsCount == 0 || (last != null && last.index >= info.totalItemsCount - 1)
-        }
+    LaunchedEffect(listState) {
+        snapshotFlow { readingHistory }.collect { dragging -> if (dragging) follow = false }
     }
-    LaunchedEffect(readingHistory) { if (readingHistory) follow = false }
-    LaunchedEffect(atBottom) { if (atBottom) follow = true }
-    LaunchedEffect(entries.size) {
-        if (follow && timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            val info = listState.layoutInfo
+            if (info.totalItemsCount == 0) return@snapshotFlow true
+            val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow false
+            val end = info.viewportEndOffset - info.afterContentPadding
+            last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
+        }.collect { atEnd -> if (atEnd) follow = true }
+    }
+    LaunchedEffect(timeline.size) {
+        if (follow && !readingHistory && timeline.isNotEmpty()) {
+            // Jumping is what keeps a live tail live: scrolling to the last row
+            // clamps at the end of the content, so the newest entry is visible.
+            listState.scrollToItem(timeline.lastIndex)
+        }
     }
 
     // Pulling down at the top loads one page of older history, like scrolling
@@ -199,6 +210,7 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                             steps = row.steps,
                             live = index == timeline.lastIndex && session.status == "busy",
                         )
+                        is TimelineRow.Edit -> EditCard(row)
                         is TimelineRow.Question -> QuestionCard(
                             row = row,
                             live = index == timeline.lastIndex && session.status == "busy",
@@ -385,6 +397,11 @@ private fun QuestionCard(
     onAnswer: (String) -> Unit,
 ) {
     var sent by remember(row.id) { mutableStateOf(false) }
+    // Not every question comes with buttons or options: the model may simply ask
+    // in prose ("which do you prefer?"). Every unanswered card carries its own
+    // reply box, so the answer does not depend on the card's shape.
+    var reply by rememberSaveable(row.key) { mutableStateOf("") }
+    val unanswered = row.answer == null && !sent
     Column(
         Modifier
             .fillMaxWidth()
@@ -409,7 +426,17 @@ private fun QuestionCard(
             }
         }
 
-        row.ask?.questions?.forEach { q -> AskQuestionBody(q, row.answer) }
+        row.ask?.questions?.forEach { q ->
+            AskQuestionBody(
+                q = q,
+                answer = row.answer,
+                enabled = row.answer == null && !sent,
+                onAnswer = { value ->
+                    sent = true
+                    onAnswer(value)
+                },
+            )
+        }
 
         row.turn?.let { turn ->
             Text(
@@ -445,21 +472,73 @@ private fun QuestionCard(
                         }
                     }
                 }
-                if (sent) {
-                    Text(
-                        "Sent to the session",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Mint,
+            }
+        }
+
+        if (unanswered) {
+            val submit = {
+                val text = reply.trim()
+                if (text.isNotEmpty()) {
+                    sent = true
+                    reply = ""
+                    onAnswer(text)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = reply,
+                    onValueChange = { reply = it },
+                    placeholder = {
+                        Text(
+                            "Type an answer…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextLo.copy(alpha = 0.6f),
+                        )
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        color = TextHi,
+                        textDirection = TextDirection.Content,
+                    ),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submit() }),
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(8.dp))
+                IconButton(
+                    onClick = submit,
+                    enabled = reply.isNotBlank(),
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Send,
+                        contentDescription = "Send answer",
+                        tint = if (reply.isNotBlank()) Accent else TextLo.copy(alpha = 0.4f),
                     )
                 }
             }
+        }
+
+        if (sent) {
+            Text(
+                "Sent to the session",
+                style = MaterialTheme.typography.labelSmall,
+                color = Mint,
+            )
         }
     }
 }
 
 @Composable
-private fun AskQuestionBody(q: AskQuestion, answer: String?) {
+private fun AskQuestionBody(
+    q: AskQuestion,
+    answer: String?,
+    enabled: Boolean,
+    onAnswer: (String) -> Unit,
+) {
     val values = remember(answer) { answerPairs(answer) }
+    // A multi-choice question collects taps first and sends one answer line;
+    // a single-choice one answers the moment an option is tapped.
+    var picked by remember(q.question) { mutableStateOf(setOf<String>()) }
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         q.header?.let {
             Text(
@@ -477,8 +556,25 @@ private fun AskQuestionBody(q: AskQuestion, answer: String?) {
             color = TextHi,
         )
         q.options.forEach { option ->
-            val selected = values.any { it == option.label }
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+            val selected = values.any { it == option.label } || option.label in picked
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(9.dp))
+                    .clickable(enabled = enabled) {
+                        if (q.multiSelect) {
+                            picked = if (option.label in picked) {
+                                picked - option.label
+                            } else {
+                                picked + option.label
+                            }
+                        } else {
+                            onAnswer(option.label)
+                        }
+                    }
+                    .padding(horizontal = 3.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
                 Box(
                     Modifier
                         .padding(top = 2.dp)
@@ -530,6 +626,27 @@ private fun AskQuestionBody(q: AskQuestion, answer: String?) {
                     }
                 }
             }
+        }
+        if (q.multiSelect && picked.isNotEmpty() && answer == null) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Brush.linearGradient(listOf(Accent, Violet)))
+                    .clickable(enabled = enabled) { onAnswer(picked.joinToString(", ")) }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    "Send answer",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Ink,
+                )
+            }
+        } else if (answer == null && enabled && q.options.isNotEmpty()) {
+            Text(
+                if (q.multiSelect) "Pick one or more, then send" else "Tap an option to answer",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextLo.copy(alpha = 0.6f),
+            )
         }
         answerDisplay(answer, values)?.let { shown ->
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
@@ -594,6 +711,9 @@ private sealed interface TimelineRow {
 
     data class Activity(override val key: String, val steps: List<Step>) : TimelineRow
 
+    /** "Edited README.md +11 -4", drawn inline like the Code tab, not folded. */
+    data class Edit(override val key: String, val diff: EditDiff, val ts: String?) : TimelineRow
+
     data class Question(
         override val key: String,
         val id: String?,
@@ -617,6 +737,7 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
     val rows = mutableListOf<TimelineRow>()
     var steps = mutableListOf<Step>()
     val planIds = HashSet<String>()
+    val editIds = HashSet<String>()
     val questionAt = HashMap<String, Int>()
     // A transcript can repeat a tool id (retries, compaction); keys must still
     // be unique or the lazy list refuses to lay out.
@@ -665,6 +786,19 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                 "tool_use" -> {
                     when {
                         block.plan != null -> block.id?.let { planIds.add(it) }
+                        block.edit != null -> {
+                            // Edits are the interesting part of a run: show them
+                            // inline with their diff instead of a tool one-liner.
+                            flush()
+                            block.id?.let { editIds.add(it) }
+                            rows.add(
+                                TimelineRow.Edit(
+                                    freshKey(block.id ?: "$base:e$bi"),
+                                    block.edit,
+                                    entry.ts,
+                                )
+                            )
+                        }
                         block.ask != null || block.turn != null -> {
                             flush()
                             block.id?.let { questionAt[it] = rows.size }
@@ -689,8 +823,9 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                     val question = at?.let { rows.getOrNull(it) as? TimelineRow.Question }
                     if (question != null && at != null) {
                         rows[at] = question.copy(answer = block.text)
-                    } else if (block.id != null && block.id in planIds) {
-                        // Plan results are hidden with the calls.
+                    } else if (block.id != null && (block.id in planIds || block.id in editIds)) {
+                        // Plan and edit results are noise: the call itself is
+                        // what the card shows.
                     } else {
                         val index =
                             if (block.id == null) -1 else steps.indexOfLast { it.id == block.id }
@@ -777,6 +912,109 @@ private fun ActivityGroup(steps: List<Step>, live: Boolean) {
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 steps.forEach { StepRow(it) }
+            }
+        }
+    }
+}
+
+/**
+ * The Code tab's file-edit card: "Edited README.md +11 -4", opening to the
+ * hunk with removed lines red and added lines green. The bridge already
+ * trimmed the common head and tail, so this shows the actual change.
+ */
+@Composable
+private fun EditCard(row: TimelineRow.Edit) {
+    var expanded by rememberSaveable(row.key) { mutableStateOf(false) }
+    val diff = row.diff
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(InkSurface, RoundedCornerShape(12.dp))
+            .border(1.dp, Line, RoundedCornerShape(12.dp))
+            .animateContentSize(),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                Icons.Filled.Edit,
+                contentDescription = null,
+                tint = Amber,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                "Edited ${diff.file}",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextHi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (diff.added > 0) {
+                Text(
+                    "+${diff.added}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Mint,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            if (diff.removed > 0) {
+                Text(
+                    "−${diff.removed}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Rose,
+                    fontFamily = FontFamily.Monospace,
+                )
+                Spacer(Modifier.width(4.dp))
+            }
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = TextLo,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        AnimatedVisibility(expanded) {
+            val scroll = rememberScrollState()
+            Column(
+                Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp),
+            ) {
+                diff.lines.forEach { line ->
+                    val (background, color) = when (line.kind) {
+                        "-" -> Rose.copy(alpha = 0.14f) to Rose
+                        "+" -> Mint.copy(alpha = 0.13f) to Mint
+                        else -> Color.Transparent to TextLo.copy(alpha = 0.75f)
+                    }
+                    Text(
+                        (if (line.kind == " ") "  " else line.kind + " ") + line.text,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = color,
+                        softWrap = false,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(background, RoundedCornerShape(3.dp))
+                            .horizontalScroll(scroll)
+                            .padding(horizontal = 6.dp, vertical = 1.dp),
+                    )
+                }
+                if (diff.truncated) {
+                    Text(
+                        "… diff shortened",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextLo.copy(alpha = 0.6f),
+                        modifier = Modifier.padding(start = 6.dp, top = 3.dp),
+                    )
+                }
             }
         }
     }

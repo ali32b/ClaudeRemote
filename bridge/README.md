@@ -114,6 +114,13 @@ To open a long session at the live end, request `offset=-1`: the newest
   multiSelect, options:[{label, description}]}]}`), drawn as the multiple-choice
   card the Code tab shows.
 
+**File edits.** An `Edit`, `MultiEdit`, `Write` or `NotebookEdit` call carries
+an `edit` object: `{file, path, added, removed, lines:[{t,text}],
+truncated}` where `t` is `' '` (context), `'-'` (removed) or `'+'` (added).
+The common head and tail are trimmed with two lines of context kept, so the
+app can draw the Code tab's "Edited README.md +11 -4" card and its colored
+hunk without diffing anything itself. A `Write` reads as pure addition.
+
 **Older history.** Every transcript response carries `beforeOffset`, a byte
 cursor for the page just before what it returned (`0` at the start of the
 file). Request it with `before=<cursor>` to walk backwards through a long

@@ -77,6 +77,95 @@ export function planOf(name, input) {
   };
 }
 
+const MAX_DIFF_LINES = 240;
+const MAX_DIFF_LINE = 300;
+
+function splitLines(value) {
+  if (typeof value !== 'string' || !value) return [];
+  const lines = value.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+/**
+ * A hunk for one old/new pair: trim the common head and tail, keep two lines of
+ * context on each side. Edits are usually local, so this reads like the Code
+ * tab's +N/-M preview without a real diff algorithm.
+ */
+function hunk(before, after, into) {
+  const a = splitLines(before);
+  const b = splitLines(after);
+  let head = 0;
+  while (head < a.length && head < b.length && a[head] === b[head]) head++;
+  let tailA = a.length;
+  let tailB = b.length;
+  while (tailA > head && tailB > head && a[tailA - 1] === b[tailB - 1]) {
+    tailA--;
+    tailB--;
+  }
+  const removed = tailA - head;
+  const added = tailB - head;
+  for (const line of a.slice(Math.max(0, head - 2), head)) {
+    into.lines.push({ t: ' ', text: line.slice(0, MAX_DIFF_LINE) });
+  }
+  for (let i = head; i < tailA; i++) {
+    if (into.lines.length >= MAX_DIFF_LINES) {
+      into.truncated = true;
+      break;
+    }
+    into.lines.push({ t: '-', text: a[i].slice(0, MAX_DIFF_LINE) });
+  }
+  for (let i = head; i < tailB; i++) {
+    if (into.lines.length >= MAX_DIFF_LINES) {
+      into.truncated = true;
+      break;
+    }
+    into.lines.push({ t: '+', text: b[i].slice(0, MAX_DIFF_LINE) });
+  }
+  if (into.lines.length < MAX_DIFF_LINES) {
+    for (const line of a.slice(tailA, tailA + 2)) {
+      into.lines.push({ t: ' ', text: line.slice(0, MAX_DIFF_LINE) });
+    }
+  }
+  into.added += added;
+  into.removed += removed;
+}
+
+const EDIT_TOOLS = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit']);
+
+/**
+ * File edits are the Code tab's richest card: "Edited README.md +11 -4" with
+ * the removed lines red and the added ones green. Lift the change out of the
+ * tool input so the app can draw it instead of a one-line tool row.
+ */
+export function editOf(name, input) {
+  if (!EDIT_TOOLS.has(name) || !input || typeof input !== 'object') return null;
+  const full = typeof input.file_path === 'string'
+    ? input.file_path
+    : typeof input.notebook_path === 'string'
+      ? input.notebook_path
+      : '';
+  if (!full) return null;
+  const out = { path: full.slice(0, 400), added: 0, removed: 0, lines: [], truncated: false };
+  if (name === 'MultiEdit' && Array.isArray(input.edits)) {
+    for (const edit of input.edits.slice(0, 20)) {
+      if (!edit || typeof edit !== 'object') continue;
+      hunk(edit.old_string, edit.new_string, out);
+    }
+  } else if (name === 'Write') {
+    // The previous contents are unknown here, so a write reads as pure
+    // addition, which is what the Code tab shows for a new file.
+    hunk('', input.content, out);
+  } else if (name === 'NotebookEdit') {
+    hunk('', input.new_source, out);
+  } else {
+    hunk(input.old_string, input.new_string, out);
+  }
+  if (!out.lines.length) return null;
+  out.file = full.replace(/\\/g, '/').split('/').pop() || full;
+  return out;
+}
+
 const TURN_ACTION_LABEL = {
   commit: 'Commit changes',
   create_pr: 'Create PR',
@@ -146,6 +235,7 @@ export function blocksOf(content) {
       const plan = planOf(block.name, block.input);
       const ask = askOf(block.name, block.input);
       const turn = turnOf(block.name, block.input);
+      const edit = editOf(block.name, block.input);
       const desc =
         block.input && typeof block.input === 'object' && typeof block.input.description === 'string'
           ? block.input.description.slice(0, 200)
@@ -159,6 +249,7 @@ export function blocksOf(content) {
         ...(plan ? { plan } : {}),
         ...(ask ? { ask } : {}),
         ...(turn ? { turn } : {}),
+        ...(edit ? { edit } : {}),
       });
     } else if (block.type === 'tool_result') {
       blocks.push({
