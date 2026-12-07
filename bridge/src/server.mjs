@@ -1,8 +1,9 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
-import { transcriptPathFor, readFrom, readTail, readBefore, textOf } from './transcript.mjs';
+import { transcriptPathFor, readFrom, readTail, readBefore, readHeadMode, textOf } from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
+import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 
 const CORS = {
@@ -76,6 +77,35 @@ export function startServer(config, log = console) {
   // recap-only calls are internal and drop out entirely.
   const turnResultIds = new Map();
   const turnHiddenIds = new Map();
+  // A session's current permission mode, learned from its transcript. It
+  // decides whether an unattested peer message is delivered or parked.
+  const sessionModes = new Map();
+
+  function noteMode(sessionId, mode) {
+    if (typeof mode === 'string' && mode) sessionModes.set(sessionId, mode);
+  }
+
+  function inboundFor(session) {
+    return peerInboundPolicy({
+      claudeDir: config.claudeDir,
+      cwd: session?.cwd ?? null,
+      mode: session ? sessionModes.get(session.sessionId) ?? null : null,
+    });
+  }
+
+  function sessionsWithInbound() {
+    return listSessions(config.claudeDir).map((s) => ({ ...s, inbound: inboundFor(s) }));
+  }
+
+  /** Seed the mode cache from the transcript head when a chat first opens. */
+  function seedMode(session, file) {
+    if (sessionModes.has(session.sessionId)) return;
+    try {
+      noteMode(session.sessionId, readHeadMode(file));
+    } catch {
+      /* no transcript yet */
+    }
+  }
 
   function noteTurns(sessionId, entries) {
     let resultIds = turnResultIds.get(sessionId);
@@ -153,7 +183,7 @@ export function startServer(config, log = console) {
   }
 
   function snapshot() {
-    return JSON.stringify({ sessions: listSessions(config.claudeDir) });
+    return JSON.stringify({ sessions: sessionsWithInbound() });
   }
 
   function sseData(res, data) {
@@ -208,7 +238,7 @@ export function startServer(config, log = console) {
       }
 
       if (req.method === 'GET' && path === '/api/sessions') {
-        sendJson(res, 200, { sessions: listSessions(config.claudeDir) });
+        sendJson(res, 200, { sessions: sessionsWithInbound() });
         return;
       }
 
@@ -236,6 +266,48 @@ export function startServer(config, log = console) {
         return;
       }
 
+      // One-tap opt-in for unattended peer delivery. Only this one setting is
+      // writable, and only to "accept": the app asks the user to confirm it.
+      if (req.method === 'POST' && path === '/api/settings/peer-inbound') {
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        if (parsed.value !== 'accept') {
+          sendJson(res, 400, { error: 'only value "accept" is supported' });
+          return;
+        }
+        try {
+          setUserPeerInbound(config.claudeDir, 'accept');
+        } catch (err) {
+          sendJson(res, err?.statusCode ?? 500, { error: String(err?.message ?? err) });
+          return;
+        }
+        const target = typeof parsed.sessionId === 'string'
+          ? findSession(config.claudeDir, parsed.sessionId)
+          : null;
+        if (target) {
+          const file = transcriptPathFor(config.claudeDir, target);
+          if (file) seedMode(target, file);
+        }
+        sendJson(res, 200, { ok: true, inbound: inboundFor(target) });
+        return;
+      }
+
       const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message))?$/.exec(path);
       if (!m) {
         sendJson(res, 404, { error: 'not found' });
@@ -250,7 +322,7 @@ export function startServer(config, log = console) {
       }
 
       if (req.method === 'GET' && action === null) {
-        sendJson(res, 200, { session });
+        sendJson(res, 200, { session: { ...session, inbound: inboundFor(session) } });
         return;
       }
 
@@ -260,6 +332,7 @@ export function startServer(config, log = console) {
           sendJson(res, 404, { error: 'transcript not found for this session' });
           return;
         }
+        seedMode(session, file);
         const offset = Number(url.searchParams.get('offset') ?? '0');
         const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
         const before = Number(url.searchParams.get('before') ?? '0');
@@ -274,6 +347,7 @@ export function startServer(config, log = console) {
             beforeOffset: page.beforeOffset,
             size: page.size,
             plan: null,
+            inbound: inboundFor(session),
           });
           return;
         }
@@ -283,27 +357,33 @@ export function startServer(config, log = console) {
           // A first open may start after the newest plan call; scan a wider
           // tail once so the checklist appears even in a long session.
           if (!plans.has(sessionId) && limit < 1200) {
-            notePlans(sessionId, readTail(file, 1200).entries);
+            const wide = readTail(file, 1200);
+            notePlans(sessionId, wide.entries);
+            noteMode(sessionId, wide.mode);
           }
           notePlans(sessionId, tail.entries);
           noteTurns(sessionId, tail.entries);
+          noteMode(sessionId, tail.mode);
           sendJson(res, 200, {
             ...tail,
             beforeOffset: tail.startOffset,
             entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, tail.entries)),
             plan: plans.get(sessionId) ?? null,
+            inbound: inboundFor(session),
           });
           return;
         }
-        const { entries, nextOffset, size } = readFrom(file, Number.isFinite(offset) ? offset : 0);
+        const { entries, nextOffset, size, mode } = readFrom(file, Number.isFinite(offset) ? offset : 0);
         notePlans(sessionId, entries);
         noteTurns(sessionId, entries);
+        noteMode(sessionId, mode);
         const sliced = entries.length > limit ? entries.slice(-limit) : entries;
         sendJson(res, 200, {
           entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, sliced)),
           nextOffset,
           size,
           plan: plans.get(sessionId) ?? null,
+          inbound: inboundFor(session),
         });
         return;
       }
@@ -347,14 +427,31 @@ export function startServer(config, log = console) {
           sendJson(res, 409, { error: 'session has not published a peer token' });
           return;
         }
+        const file = transcriptPathFor(config.claudeDir, session);
+        if (file) seedMode(session, file);
+        const inbound = inboundFor(session);
+        if (inbound.value === 'refuse') {
+          sendJson(res, 409, {
+            error: 'this session refuses cross-session messages (crossSessionInbound: refuse)',
+            inbound,
+          });
+          return;
+        }
         try {
           await deliverMessage({ socketPath: live.socketPath, token: peerToken, text });
         } catch (err) {
           sendJson(res, 502, { error: 'delivery failed', detail: String(err.message ?? err) });
           return;
         }
-        log.log(`[bridge] message delivered session=${sessionId} chars=${text.length}`);
-        sendJson(res, 200, { ok: true });
+        log.log(
+          `[bridge] message delivered session=${sessionId} chars=${text.length} ` +
+            `delivery=${inbound.autoDelivery ? 'direct' : 'held'} reason=${inbound.reason}`,
+        );
+        sendJson(res, 200, {
+          ok: true,
+          delivery: inbound.autoDelivery ? 'direct' : 'held',
+          inbound,
+        });
         return;
       }
 

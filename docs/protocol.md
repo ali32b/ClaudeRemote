@@ -39,7 +39,7 @@ Observed behavior:
 | correct token | connection stays open |
 | wrong/absent token | server closes the connection within ~30 ms |
 | no complete line within ~30 s | connection closed (build the payload *before* connecting) |
-| message accepted | queued on the session; injected as a normal user turn |
+| message accepted | queued on the session; delivery to the model follows the cross-session gate below |
 
 The injected turn appears in the target transcript as:
 
@@ -49,6 +49,36 @@ The injected turn appears in the target transcript as:
 ```
 
 preceded by a `queue-operation / enqueue` record.
+
+### The cross-session gate
+
+Accepting the socket message is not the same as delivering it to the model. The
+receiving session applies `crossSessionInbound` (user,
+`~/.claude/settings.json`):
+
+| Value | Effect |
+|---|---|
+| `"accept"` | deliver the peer message |
+| `"hold"` | park it behind a “Held message from another session” review card |
+| `"refuse"` | drop it |
+| unset | mode parity: auto-deliver only when the sender’s permission class matches |
+
+A bridge is not a Claude session and asserts no permission class. When the
+setting is unset, its message is therefore held by a session running
+`bypassPermissions`, and auto-delivered by a session that prompts. The Desktop
+**Code** tab does not always show the held card, so an unattended message can
+silently expire.
+
+The official opt-in is one key:
+
+```json
+"crossSessionInbound": "accept"
+```
+
+Managed policy may tighten this value (`hold`/`refuse` win over the user);
+repository settings may tighten but never relax; an unrecognised value holds.
+The reference bridge only writes this key when the user confirms the app’s
+one-tap dialog, and only this key is touched.
 
 ## What an injected message can and cannot do
 
@@ -77,8 +107,11 @@ token values.
 
 ## Safety rules for builders
 
-1. **Read-only by default.** Do not write to `~/.claude/settings.json` or any
-   other Claude configuration to make this work.
+1. **Read-only by default.** Never write to `~/.claude/settings.json` or any
+   other Claude configuration automatically. The single exception is the
+   user-confirmed one-tap opt-in (`crossSessionInbound: "accept"`): one key,
+   written only after an explicit tap in a confirmation dialog, and reversible
+   by removing it.
 2. **Never** inject into a session the user hasn't explicitly targeted.
 3. The bridge must **not** start, stop, or otherwise disturb live sessions.
 4. Keep a kill switch and an audit log of delivered messages.

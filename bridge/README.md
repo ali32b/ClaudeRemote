@@ -6,8 +6,9 @@ Code sessions running in Claude Desktop.
 - **No dependencies** — plain Node.js 20+, built-in `http` only.
 - **Localhost by default** — `--lan` exposes it on your network, still behind
   the pairing token (signed requests).
-- **Read-only unless you send** — it never writes Claude configuration, never
-  starts or stops sessions, and never returns inbox paths or tokens.
+- **Read-only unless you send** — it never starts or stops sessions and never
+  returns inbox paths or tokens. The only configuration write is the one-key,
+  user-confirmed cross-session opt-in described below.
 
 ## Run
 
@@ -80,7 +81,8 @@ and keeps retrying until the bridge is back. It never asks for a URL.
 | GET | `/api/sessions/:id` | one session |
 | GET | `/api/sessions/:id/transcript?offset=0&limit=200` | incremental transcript tail |
 | GET | `/api/sessions/:id/transcript?before=<cursor>&limit=200` | one page of older history (backwards from a byte cursor) |
-| POST | `/api/sessions/:id/message` `{"text":"…"}` | deliver a message to the session |
+| POST | `/api/sessions/:id/message` `{"text":"…"}` | deliver a message; returns `{ok, delivery, inbound}` |
+| POST | `/api/settings/peer-inbound` `{"value":"accept","sessionId":"…"}` | one-key opt-in for direct cross-session delivery |
 | GET | `/api/events?token=…` | SSE: `sessions` events on change, heartbeat |
 
 Transcript reads are incremental: pass the returned `nextOffset` back as
@@ -127,6 +129,29 @@ file). Request it with `before=<cursor>` to walk backwards through a long
 session; that page also carries its own `beforeOffset`, so the calls tile the
 transcript without gaps. Task-list and wrap-up bookkeeping is updated from
 these pages too, but an older checklist never replaces the newest cached one.
+
+## Sending and the cross-session gate
+
+Claude Code treats an inbox message from the bridge as a message from another
+session, and its `crossSessionInbound` setting decides what happens: `"accept"`
+delivers it, `"hold"` parks it behind a review card, `"refuse"` drops it. When
+the setting is unset, delivery depends on the session's permission mode — a
+`bypassPermissions` session holds it. The Desktop Code tab does not always show
+that review card, so a prompt can silently go nowhere even though the socket
+accepted it.
+
+The bridge computes the effective policy — managed policy first, then the
+repository's `.claude` settings, then the user's explicit value, then mode
+parity — and attaches it to session and transcript responses as `inbound`:
+`{value, source, mode, autoDelivery, reason}`. Sending returns
+`{ok, delivery: "direct" | "held", inbound}`, so the app can say which happened.
+
+When the gate would hold messages, the app shows a **Delivery held** banner.
+Its confirmed **Enable auto-delivery** action calls
+`/api/settings/peer-inbound`, which writes exactly one key —
+`crossSessionInbound: "accept"` — to `~/.claude/settings.json`, preserving every
+other key. Managed (`hold`/`refuse`) or repository policy still wins; the
+response reports that instead. Remove the key to undo the opt-in.
 
 ## Notes
 

@@ -3,7 +3,17 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { blocksOf, planOf, askOf, turnOf, editOf, readTail, readBefore } from '../src/transcript.mjs';
+import {
+  blocksOf,
+  planOf,
+  askOf,
+  turnOf,
+  editOf,
+  readTail,
+  readBefore,
+  readFrom,
+  readHeadMode,
+} from '../src/transcript.mjs';
 
 test('update_plan becomes a structured task list', () => {
   const blocks = blocksOf([
@@ -158,6 +168,78 @@ test('the live end and older pages tile the transcript without gaps', () => {
   const oldest = readBefore(file, older.beforeOffset, 4);
   assert.deepEqual(oldest.entries.map((e) => e.uuid), ['u0', 'u1', 'u2', 'u3']);
   assert.equal(oldest.beforeOffset, 0);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('reads record the permission mode and the head scan seeds it', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-mode-'));
+  const file = path.join(dir, 'session.jsonl');
+  const lines = [
+    JSON.stringify({
+      uuid: 'u1',
+      type: 'user',
+      permissionMode: 'default',
+      message: { content: [{ type: 'text', text: 'first prompt' }] },
+    }),
+    JSON.stringify({
+      uuid: 'u2',
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: 'working' }] },
+    }),
+    JSON.stringify({
+      uuid: 'u3',
+      type: 'user',
+      permissionMode: 'bypassPermissions',
+      message: { content: [{ type: 'text', text: 'second prompt' }] },
+    }),
+  ];
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+
+  const tail = readTail(file, 10);
+  assert.equal(tail.mode, 'bypassPermissions');
+  const incremental = readFrom(file, 0);
+  assert.equal(incremental.mode, 'bypassPermissions');
+  assert.equal(readHeadMode(file), 'bypassPermissions');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a compaction boundary becomes a marker and its summary stays hidden', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-compact-'));
+  const file = path.join(dir, 'session.jsonl');
+  const lines = [
+    JSON.stringify({
+      uuid: 'c1',
+      type: 'system',
+      subtype: 'compact_boundary',
+      content: 'Conversation compacted',
+      compactMetadata: { trigger: 'auto', preTokens: 169784, postTokens: 26041 },
+    }),
+    JSON.stringify({
+      uuid: 'c2',
+      type: 'user',
+      isCompactSummary: true,
+      message: { content: 'This session is being continued from a previous conversation…' },
+    }),
+    JSON.stringify({
+      uuid: 'u4',
+      type: 'assistant',
+      message: { content: [{ type: 'text', text: 'after compaction' }] },
+    }),
+  ];
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+
+  const tail = readTail(file, 10);
+  assert.deepEqual(tail.entries.map((e) => e.uuid), ['c1', 'u4']);
+  assert.equal(tail.entries[0].compact, true);
+  assert.equal(tail.entries[0].blocks[0].type, 'compact');
+  assert.equal(tail.entries[0].blocks[0].text, 'Conversation compacted');
+  assert.deepEqual(tail.entries[0].blocks[0].compact, {
+    trigger: 'auto',
+    preTokens: 169784,
+    postTokens: 26041,
+  });
 
   fs.rmSync(dir, { recursive: true, force: true });
 });

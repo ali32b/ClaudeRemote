@@ -17,10 +17,12 @@ account, no cloud in the middle.
 > enter the token once and the app finds the bridge by itself, preferring your
 > LAN and falling back to the tunnel — no URL or connection mode to choose.
 > The chat renders like the Code tab (live task list, collapsible tool
-> activity) and a foreground watcher raises a notification when a session
-> finishes, even with the app closed. Both discovery channels, automatic
-> LAN-first reconnection and notifications are verified live on a Galaxy A73.
-> QR pairing is next.
+> activity, file-edit diffs, compaction markers) and a foreground watcher
+> raises a notification when a session finishes, even with the app closed. Both
+> discovery channels, automatic LAN-first reconnection and notifications are
+> verified live on a Galaxy A73. Sending is policy-aware: the bridge reads
+> Claude Code's cross-session delivery gate, and the app offers its official
+> one-key opt-in when a prompt would otherwise be held. QR pairing is next.
 
 ---
 
@@ -59,8 +61,9 @@ Every live Code session publishes:
 - a **transcript** — an append-only `.jsonl` file.
 
 The bridge reads the first and third, and writes to the second. All of it is
-local to your user account. Nothing is patched, nothing is injected into a
-running process, and no Claude configuration is modified.
+local to your user account. Nothing is patched and nothing is injected into a
+running process; no Claude configuration is modified unless you confirm the
+app's one-key cross-session delivery opt-in.
 
 ## What is verified today
 
@@ -68,9 +71,10 @@ running process, and no Claude configuration is modified.
 |---|---|
 | Inbox auth handshake + message delivery | ✅ verified end-to-end (2.1.330 / Win 11) |
 | Where the correct token lives | ✅ per-session `peerToken` in `~/.claude/sessions/<pid>.<hash>.key` |
-| Injection appears as a real user turn | ✅ (`isMeta:true`, “Another Claude session sent a message: …”) |
+| Injection appears as a real user turn | ✅ when the session accepts peer messages — `crossSessionInbound: "accept"`, or approving the held card; otherwise Claude Code parks it |
 | Live session list + busy/idle | ✅ from session records |
-| Android app: connect, sessions, live chat | ✅ on a Galaxy A73 over LAN (read-only; send not exercised on a real session) |
+| Android app: connect, sessions, live chat | ✅ on a Galaxy A73 over LAN |
+| Cross-session send gate + one-key opt-in | ✅ bridge detects managed/repo/user policy; in-app **Delivery held** banner and confirmed opt-in on a Galaxy A73 |
 | Remote access through a filtered network | ✅ Cloudflare quick tunnel over WARP, signed + AES-256-GCM (Galaxy A73) |
 | Automatic URL discovery through ntfy.sh | ✅ live: the app resolved the tunnel via ntfy and listed sessions (Galaxy A73) |
 | Automatic URL discovery through DuckDNS | ✅ live: DoH TXT → decrypt → connect (Galaxy A73, Cloudflare DoH fallback) |
@@ -117,7 +121,11 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 - **End-to-end encryption** so a tunnel edge only ever sees ciphertext.
 - **Read-only by default.** Sending a message requires an explicit target.
 - **Never** `bypassPermissions`; permission prompts are answered by a human.
-- The bridge never writes to Claude configuration or starts/stops sessions.
+- **No silent configuration changes.** The bridge starts and stops nothing. The
+  only write is the app's confirmed one-tap opt-in: it adds
+  `crossSessionInbound: "accept"` to `~/.claude/settings.json`, preserving every
+  other key, and removing that key undoes it. A managed or repository policy
+  that holds messages is reported, never overridden.
 
 See [`docs/protocol.md`](docs/protocol.md) for the protocol and the rules any
 implementation should follow.
@@ -145,6 +153,13 @@ A foreground watcher service keeps the connection while the app is closed and
 raises a notification when a session stops working; tapping it opens that
 session. On Android 13+ the app asks once for the notification permission, and
 the bell in the session list turns the watcher off and on.
+
+When a session would hold a message sent from the app — Claude Code's
+cross-session gate — the chat shows a **Delivery held** banner with the reason
+and, unless a managed or repository policy forbids it, an **Enable
+auto-delivery** button. It asks for confirmation and explains the one-key write
+before anything changes. Each send reports whether it was delivered or held, so
+a prompt never silently disappears.
 
 Build a debug APK (Gradle 8.7+, JDK 17, Android SDK 34):
 

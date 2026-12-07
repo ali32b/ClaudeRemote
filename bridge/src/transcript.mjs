@@ -268,13 +268,52 @@ export function blocksOf(content) {
 /** Flat text of a block list; kept in sync when the server filters blocks out. */
 export function textOf(blocks) {
   return blocks
-    .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : `[result] ${b.text}`))
+    .map((b) =>
+      b.type === 'text'
+        ? b.text
+        : b.type === 'tool_use'
+          ? `[tool: ${b.name}]`
+          : b.type === 'compact'
+            ? b.text
+            : `[result] ${b.text}`,
+    )
     .join('\n')
     .slice(0, MAX_TEXT);
 }
 
 function compact(o) {
   if (!o || typeof o !== 'object') return null;
+  // A compaction is drawn by the Code tab as a "Conversation compacted" marker.
+  // The summary that follows it (a giant isCompactSummary user turn) is the
+  // model's working context, not a chat message, so it stays out of the list.
+  if (o.type === 'system' && o.subtype === 'compact_boundary') {
+    const meta = o.compactMetadata && typeof o.compactMetadata === 'object' ? o.compactMetadata : {};
+    const text = typeof o.content === 'string' && o.content.trim()
+      ? o.content.trim().slice(0, 200)
+      : 'Conversation compacted';
+    return {
+      uuid: o.uuid ?? null,
+      type: 'system',
+      role: 'system',
+      text,
+      blocks: [
+        {
+          type: 'compact',
+          name: null,
+          text,
+          compact: {
+            trigger: typeof meta.trigger === 'string' ? meta.trigger.slice(0, 20) : null,
+            preTokens: Number.isFinite(meta.preTokens) ? meta.preTokens : null,
+            postTokens: Number.isFinite(meta.postTokens) ? meta.postTokens : null,
+          },
+        },
+      ],
+      ts: o.timestamp ?? null,
+      isMeta: false,
+      compact: true,
+    };
+  }
+  if (o.isCompactSummary) return null;
   if (o.type !== 'user' && o.type !== 'assistant' && o.type !== 'system') return null;
   if (o.isMeta && o.type === 'system') return null;
   const blocks = blocksOf(o.message?.content);
@@ -340,10 +379,15 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
     .reduce((n, line) => n + Buffer.byteLength(line, 'utf8') + 1, 0);
 
   const entries = [];
+  let mode = null;
   for (const line of kept) {
     if (!line.trim()) continue;
     try {
-      const e = compact(JSON.parse(line));
+      const raw = JSON.parse(line);
+      // User turns carry the permission mode in effect when they were sent;
+      // the newest one is the session's current class.
+      if (typeof raw.permissionMode === 'string') mode = raw.permissionMode;
+      const e = compact(raw);
       if (e) entries.push(e);
     } catch {
       /* skip malformed line */
@@ -351,7 +395,7 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
   }
   // startOffset points at the first byte of the oldest kept entry, so a client
   // can page backwards from it.
-  return { entries, nextOffset: size, size, startOffset: startOffset + droppedBytes };
+  return { entries, nextOffset: size, size, startOffset: startOffset + droppedBytes, mode };
 }
 
 /**
@@ -417,6 +461,30 @@ export function readBefore(file, before, limit = 200, maxBytes = 8 * 1024 * 1024
 }
 
 /**
+ * The permission mode the transcript last recorded near its beginning. A long
+ * run of tool calls can push the latest real user prompt out of a tail read,
+ * so the bridge seeds its mode cache from here when a chat first opens.
+ */
+export function readHeadMode(file, maxBytes = 128 * 1024) {
+  let text = '';
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, 0);
+    text = buf.toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  const re = /"permissionMode":"([^"]{1,40})"/g;
+  let mode = null;
+  let m;
+  while ((m = re.exec(text)) !== null) mode = m[1];
+  return mode;
+}
+
+/**
  * Incremental read. Returns entries from `offset` and `nextOffset` pointing at
  * the first byte of the next unread line (a trailing partial line is left for
  * the next call). `size` lets clients detect truncation/reset.
@@ -443,14 +511,17 @@ export function readFrom(file, offset = 0) {
   const consumed = Buffer.byteLength(text.slice(0, lastNl + 1), 'utf8');
 
   const entries = [];
+  let mode = null;
   for (const line of complete.split('\n')) {
     if (!line.trim()) continue;
     try {
-      const e = compact(JSON.parse(line));
+      const raw = JSON.parse(line);
+      if (typeof raw.permissionMode === 'string') mode = raw.permissionMode;
+      const e = compact(raw);
       if (e) entries.push(e);
     } catch {
       /* skip malformed line */
     }
   }
-  return { entries, nextOffset: start + consumed, size: stat.size };
+  return { entries, nextOffset: start + consumed, size: stat.size, mode };
 }

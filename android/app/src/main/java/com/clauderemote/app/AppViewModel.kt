@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
+import com.clauderemote.app.data.InboundPolicy
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
@@ -69,6 +70,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sendNotice = MutableStateFlow<String?>(null)
     val sendNotice: StateFlow<String?> = _sendNotice.asStateFlow()
+
+    /**
+     * The open session's cross-session delivery policy, learned from the
+     * bridge. When it does not auto-deliver, the chat shows a banner instead of
+     * letting a prompt disappear into a review card the Code tab never shows.
+     */
+    private val _inbound = MutableStateFlow<InboundPolicy?>(null)
+    val inbound: StateFlow<InboundPolicy?> = _inbound.asStateFlow()
 
     private var client: BridgeClient? = null
     private var pollJob: Job? = null
@@ -357,6 +366,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         openSessionId = sessionId
         _entries.value = emptyList()
         _plan.value = null
+        _inbound.value = null
         // -1 asks the bridge for the newest entries, so a long transcript opens
         // at the live end instead of replaying from the first message.
         offset = -1
@@ -386,6 +396,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
                     page.plan?.let { _plan.value = it }
+                    page.inbound?.let { _inbound.value = it }
                 }
                 delay(1_500)
             }
@@ -434,17 +445,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sendNotice.value = null
         viewModelScope.launch {
             runCatching { c.send(sessionId, text.trim()) }
-                .onSuccess {
-                    _sendNotice.value =
-                        "Sent to the session inbox. If Claude Desktop shows " +
-                            "\"Held message from another session\", press Deliver."
+                .onSuccess { result ->
+                    result.inbound?.let { _inbound.value = it }
+                    // Claude Code may keep a peer message for review instead of
+                    // delivering it; say which happened, so a prompt never
+                    // silently disappears.
+                    val held = result.delivery != "direct"
+                    _sendNotice.value = if (held) {
+                        "Sent, but Claude Code is holding this message for cross-session review. " +
+                            "Turn on auto-delivery below, or press Deliver in Claude Desktop."
+                    } else {
+                        "Delivered to the session."
+                    }
+                    noticeJob?.cancel()
+                    noticeJob = viewModelScope.launch {
+                        delay(if (held) 20_000 else 8_000)
+                        _sendNotice.value = null
+                    }
+                }
+                .onFailure { _sendError.value = it.message ?: "Send failed" }
+        }
+    }
+
+    /**
+     * Writes the official `crossSessionInbound: "accept"` opt-in through the
+     * bridge, after the user confirmed it in the chat. Every send then reaches
+     * the session directly instead of parking in a review card.
+     */
+    fun enableAutoDelivery() {
+        val c = client ?: return
+        val sessionId = openSessionId
+        _sendError.value = null
+        viewModelScope.launch {
+            runCatching { c.enablePeerInbound(sessionId) }
+                .onSuccess { policy ->
+                    if (policy != null) _inbound.value = policy
+                    _sendNotice.value = if (policy?.autoDelivery == true) {
+                        "Auto-delivery is on — messages now go straight to the session."
+                    } else {
+                        "The setting was written, but a higher-priority policy still holds messages."
+                    }
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
                         delay(12_000)
                         _sendNotice.value = null
                     }
                 }
-                .onFailure { _sendError.value = it.message ?: "Send failed" }
+                .onFailure { _sendError.value = it.message ?: "Could not enable auto-delivery" }
         }
     }
 

@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node bin/claude-remote-bridge.mjs",
-    "test": "node --test test/rendezvous.test.mjs test/transcript.test.mjs"
+    "test": "node --test test/rendezvous.test.mjs test/transcript.test.mjs test/policy.test.mjs"
   },
   "engines": {
     "node": ">=20"

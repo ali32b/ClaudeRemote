@@ -18,7 +18,32 @@ data class Session(
     val status: String,
     val kind: String,
     val startedAt: Long,
+    val inbound: InboundPolicy? = null,
 )
+
+/**
+ * Claude Code's gate for messages that arrive from another session. The bridge
+ * is not a Claude session, so it must be allowed explicitly; otherwise a
+ * prompting session parks its messages and a bypassing one holds them behind a
+ * review card the Code tab may never show.
+ */
+data class InboundPolicy(
+    val value: String?,
+    val source: String?,
+    val mode: String?,
+    val autoDelivery: Boolean,
+    val reason: String?,
+)
+
+/** Token counts of a "Conversation compacted" marker. */
+data class CompactInfo(
+    val trigger: String?,
+    val preTokens: Long?,
+    val postTokens: Long?,
+)
+
+/** A send's outcome: "direct" reached the model, "held" waits for review. */
+data class SendResult(val delivery: String, val inbound: InboundPolicy?)
 
 data class PlanItem(val content: String, val status: String)
 
@@ -64,6 +89,7 @@ data class TranscriptBlock(
     val ask: Ask? = null,
     val turn: Turn? = null,
     val edit: EditDiff? = null,
+    val compact: CompactInfo? = null,
 )
 
 data class TranscriptEntry(
@@ -168,6 +194,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                         status = o.optString("status", "idle"),
                         kind = o.optString("kind"),
                         startedAt = o.optLong("startedAt"),
+                        inbound = parseInbound(o.optJSONObject("inbound")),
                     )
                 )
             }
@@ -180,7 +207,36 @@ class BridgeClient(baseUrl: String, private val token: String) {
         val plan: Plan? = null,
         /** Byte cursor for the page before this one; -1 when the server sent none. */
         val beforeOffset: Long = -1,
+        val inbound: InboundPolicy? = null,
     )
+
+    private fun optText(o: JSONObject, key: String): String? {
+        if (!o.has(key) || o.isNull(key)) return null
+        return o.optString(key).trim().ifBlank { null }
+    }
+
+    private fun optLongOrNull(o: JSONObject, key: String): Long? =
+        if (!o.has(key) || o.isNull(key)) null else o.optLong(key)
+
+    private fun parseInbound(o: JSONObject?): InboundPolicy? {
+        if (o == null) return null
+        return InboundPolicy(
+            value = optText(o, "value"),
+            source = optText(o, "source"),
+            mode = optText(o, "mode"),
+            autoDelivery = o.optBoolean("autoDelivery"),
+            reason = optText(o, "reason"),
+        )
+    }
+
+    private fun parseCompact(o: JSONObject?): CompactInfo? {
+        if (o == null) return null
+        return CompactInfo(
+            trigger = optText(o, "trigger"),
+            preTokens = optLongOrNull(o, "preTokens"),
+            postTokens = optLongOrNull(o, "postTokens"),
+        )
+    }
 
     private fun parsePlan(o: JSONObject?): Plan? {
         if (o == null) return null
@@ -292,6 +348,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     ask = parseAsk(b.optJSONObject("ask")),
                                     turn = parseTurn(b.optJSONObject("turn")),
                                     edit = parseEdit(b.optJSONObject("edit")),
+                                    compact = parseCompact(b.optJSONObject("compact")),
                                 )
                             )
                         }
@@ -322,14 +379,31 @@ class BridgeClient(baseUrl: String, private val token: String) {
             nextOffset = o.optLong("nextOffset"),
             plan = parsePlan(o.optJSONObject("plan")),
             beforeOffset = if (o.has("beforeOffset")) o.optLong("beforeOffset", -1) else -1,
+            inbound = parseInbound(o.optJSONObject("inbound")),
         )
     }
 
-    suspend fun send(sessionId: String, text: String) {
-        call(
+    suspend fun send(sessionId: String, message: String): SendResult {
+        val text = call(
             "POST",
             "/api/sessions/$sessionId/message",
-            JSONObject().put("text", text).toString(),
+            JSONObject().put("text", message).toString(),
         )
+        val o = runCatching { JSONObject(text) }.getOrNull()
+        return SendResult(
+            delivery = o?.optString("delivery").orEmpty().ifBlank { "direct" },
+            inbound = parseInbound(o?.optJSONObject("inbound")),
+        )
+    }
+
+    /**
+     * The one-tap opt-in. Writes only `crossSessionInbound: "accept"` to the
+     * user's settings, through the bridge; the app asks for confirmation first.
+     */
+    suspend fun enablePeerInbound(sessionId: String?): InboundPolicy? {
+        val body = JSONObject().put("value", "accept")
+        if (sessionId != null) body.put("sessionId", sessionId)
+        val text = call("POST", "/api/settings/peer-inbound", body.toString())
+        return parseInbound(runCatching { JSONObject(text) }.getOrNull()?.optJSONObject("inbound"))
     }
 }

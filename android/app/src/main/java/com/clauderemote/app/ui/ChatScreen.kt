@@ -39,17 +39,20 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -81,7 +84,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.data.Ask
 import com.clauderemote.app.data.AskQuestion
+import com.clauderemote.app.data.CompactInfo
 import com.clauderemote.app.data.EditDiff
+import com.clauderemote.app.data.InboundPolicy
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.PlanItem
 import com.clauderemote.app.data.Session
@@ -107,7 +112,14 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val plan by vm.plan.collectAsStateWithLifecycle()
     val sendError by vm.sendError.collectAsStateWithLifecycle()
     val sendNotice by vm.sendNotice.collectAsStateWithLifecycle()
+    val inbound by vm.inbound.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
+    var confirmEnable by remember { mutableStateOf(false) }
+    // Expanded tool groups live above the list, keyed by the group's stable
+    // key. A new message must not close a group the reader opened: a group
+    // inside the LazyColumn can be disposed while scrolled away, and its saved
+    // state is tied to the key, so the screen owns it instead.
+    val openGroups = remember { mutableStateMapOf<String, Boolean>() }
     val listState = rememberLazyListState()
     val timeline = remember(entries) { buildTimeline(entries) }
 
@@ -133,10 +145,13 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
             last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
         }.collect { atEnd -> if (atEnd) follow = true }
     }
-    LaunchedEffect(timeline.size) {
+    LaunchedEffect(timeline.size, entries.size) {
         if (follow && !readingHistory && timeline.isNotEmpty()) {
             // Jumping is what keeps a live tail live: scrolling to the last row
             // clamps at the end of the content, so the newest entry is visible.
+            // entries.size matters too: while Claude works, new tool calls land
+            // inside the last activity group without adding a row, and a live
+            // tail should still follow them.
             listState.scrollToItem(timeline.lastIndex)
         }
     }
@@ -209,8 +224,11 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                         is TimelineRow.Activity -> ActivityGroup(
                             steps = row.steps,
                             live = index == timeline.lastIndex && session.status == "busy",
+                            expanded = openGroups[row.key] == true,
+                            onToggle = { openGroups[row.key] = openGroups[row.key] != true },
                         )
                         is TimelineRow.Edit -> EditCard(row)
+                        is TimelineRow.Compact -> CompactDivider(row)
                         is TimelineRow.Question -> QuestionCard(
                             row = row,
                             live = index == timeline.lastIndex && session.status == "busy",
@@ -240,8 +258,159 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 )
             }
 
+            inbound?.takeIf { !it.autoDelivery }?.let { policy ->
+                DeliveryBanner(policy = policy, onEnable = { confirmEnable = true })
+            }
+
             Composer(input = input, onInput = { input = it }, onSend = send)
         }
+
+        if (confirmEnable) {
+            AlertDialog(
+                onDismissRequest = { confirmEnable = false },
+                title = { Text("Enable auto-delivery?") },
+                text = {
+                    Text(
+                        "This writes crossSessionInbound: \"accept\" to " +
+                            "~/.claude/settings.json on the computer running the bridge. " +
+                            "Prompts sent from this app then go straight to the session " +
+                            "instead of waiting in Claude Code's cross-session review. " +
+                            "Remove that key from the file to undo it."
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            confirmEnable = false
+                            vm.enableAutoDelivery()
+                        }
+                    ) { Text("Enable") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmEnable = false }) { Text("Cancel") }
+                },
+                containerColor = InkElevated,
+                titleContentColor = TextHi,
+                textContentColor = TextLo,
+            )
+        }
+    }
+}
+
+/**
+ * Shown whenever the session will not take a bridge message directly. Claude
+ * Code's cross-session gate parks it behind a review card the Desktop Code tab
+ * may never show, so a prompt would silently go nowhere; this says so before
+ * the user types, and offers the official opt-in when the gate is the user's
+ * own default rather than a managed or repository policy.
+ */
+@Composable
+private fun DeliveryBanner(policy: InboundPolicy, onEnable: () -> Unit) {
+    val canEnable =
+        (policy.source == null || policy.source == "user") && policy.value != "refuse"
+    val explanation = when (policy.reason) {
+        "managed-setting" ->
+            "A managed policy on the computer holds cross-session messages; the app cannot change it."
+        "repo-setting" ->
+            "This project's .claude settings hold cross-session messages; the app cannot change that."
+        "explicit-refuse" ->
+            "This session refuses cross-session messages (crossSessionInbound: refuse)."
+        "invalid-setting" ->
+            "The crossSessionInbound setting has an invalid value, so messages are held."
+        else ->
+            "Claude Code is holding messages sent from this app for cross-session review."
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+            .background(Amber.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+            .border(1.dp, Amber.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Delivery held",
+                style = MaterialTheme.typography.labelMedium,
+                color = Amber,
+            )
+            Spacer(Modifier.weight(1f))
+            if (canEnable) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Brush.linearGradient(listOf(Accent, Violet)))
+                        .clickable(onClick = onEnable)
+                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        "Enable auto-delivery",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Ink,
+                    )
+                }
+            }
+        }
+        Text(
+            explanation,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextLo,
+        )
+    }
+}
+
+/**
+ * The Code tab's compaction marker: a quiet divider reading "Conversation
+ * compacted" with the token counts before and after.
+ */
+@Composable
+private fun CompactDivider(row: TimelineRow.Compact) {
+    val detail = row.info?.let { info ->
+        val pre = info.preTokens?.let { compactTokens(it) }
+        val post = info.postTokens?.let { compactTokens(it) }
+        when {
+            pre != null && post != null -> "$pre → $post tokens"
+            pre != null -> "$pre tokens"
+            else -> null
+        }
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(Line)
+        )
+        Column(
+            Modifier.padding(horizontal = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                "Conversation compacted",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextLo,
+            )
+            detail?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = TextLo.copy(alpha = 0.55f),
+                )
+            }
+        }
+        Box(
+            Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(Line)
+        )
     }
 }
 
@@ -714,6 +883,13 @@ private sealed interface TimelineRow {
     /** "Edited README.md +11 -4", drawn inline like the Code tab, not folded. */
     data class Edit(override val key: String, val diff: EditDiff, val ts: String?) : TimelineRow
 
+    /** The "Conversation compacted" divider the Code tab draws after a compaction. */
+    data class Compact(
+        override val key: String,
+        val info: CompactInfo?,
+        val ts: String?,
+    ) : TimelineRow
+
     data class Question(
         override val key: String,
         val id: String?,
@@ -754,12 +930,16 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
 
     fun flush() {
         if (steps.isNotEmpty()) {
-            // Key on the newest step: when a page of older history is prepended
-            // it extends this group at its front, and the key must not change.
-            val last = steps.last()
+            // Key on the oldest step. The live group grows at its end as tool
+            // calls arrive, and keys it by the newest step would give it a new
+            // identity on every call — resetting the row's expanded state and
+            // closing a group the reader had opened. Prepending history can
+            // still merge an older trailing run into a group's front; that
+            // group is at the top of the newest page and normally collapsed.
+            val first = steps.first()
             rows.add(
                 TimelineRow.Activity(
-                    freshKey(last.id ?: "act-${rows.size}"),
+                    freshKey(first.id ?: "act-${rows.size}"),
                     steps.toList(),
                 )
             )
@@ -771,6 +951,16 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
         val base = entry.uuid.ifBlank { entry.ts ?: "entry" }
         entry.blocks.forEachIndexed { bi, block ->
             when (block.type) {
+                "compact" -> {
+                    flush()
+                    rows.add(
+                        TimelineRow.Compact(
+                            key = freshKey("$base:compact"),
+                            info = block.compact,
+                            ts = entry.ts,
+                        )
+                    )
+                }
                 "text" -> if (block.text.isNotBlank()) {
                     flush()
                     rows.add(
@@ -844,8 +1034,12 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
 }
 
 @Composable
-private fun ActivityGroup(steps: List<Step>, live: Boolean) {
-    var expanded by rememberSaveable { mutableStateOf(false) }
+private fun ActivityGroup(
+    steps: List<Step>,
+    live: Boolean,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
     val latest = steps.lastOrNull { !it.name.isNullOrBlank() }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(live) {
@@ -871,7 +1065,7 @@ private fun ActivityGroup(steps: List<Step>, live: Boolean) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable { expanded = !expanded }
+                .clickable(onClick = onToggle)
                 .padding(horizontal = 11.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -985,27 +1179,32 @@ private fun EditCard(row: TimelineRow.Edit) {
             val scroll = rememberScrollState()
             Column(
                 Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(1.dp),
             ) {
-                diff.lines.forEach { line ->
-                    val (background, color) = when (line.kind) {
-                        "-" -> Rose.copy(alpha = 0.14f) to Rose
-                        "+" -> Mint.copy(alpha = 0.13f) to Mint
-                        else -> Color.Transparent to TextLo.copy(alpha = 0.75f)
+                // One horizontal pan for the whole hunk, so a drag anywhere on
+                // the diff reveals the rest of every long line.
+                Column(
+                    Modifier.horizontalScroll(scroll),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
+                    diff.lines.forEach { line ->
+                        val (background, color) = when (line.kind) {
+                            "-" -> Rose.copy(alpha = 0.14f) to Rose
+                            "+" -> Mint.copy(alpha = 0.13f) to Mint
+                            else -> Color.Transparent to TextLo.copy(alpha = 0.75f)
+                        }
+                        Text(
+                            (if (line.kind == " ") "  " else line.kind + " ") + line.text,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = color,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier
+                                .background(background, RoundedCornerShape(3.dp))
+                                .padding(horizontal = 6.dp, vertical = 1.dp),
+                        )
                     }
-                    Text(
-                        (if (line.kind == " ") "  " else line.kind + " ") + line.text,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = color,
-                        softWrap = false,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(background, RoundedCornerShape(3.dp))
-                            .horizontalScroll(scroll)
-                            .padding(horizontal = 6.dp, vertical = 1.dp),
-                    )
                 }
                 if (diff.truncated) {
                     Text(
@@ -1446,6 +1645,13 @@ private fun Composer(input: String, onInput: (String) -> Unit, onSend: () -> Uni
             )
         }
     }
+}
+
+/** 169784 -> "169.8k", 26041 -> "26k". */
+private fun compactTokens(tokens: Long): String {
+    if (tokens < 1_000) return tokens.toString()
+    val k = tokens / 1_000.0
+    return String.format(java.util.Locale.US, "%.1f", k).removeSuffix(".0") + "k"
 }
 
 private fun formatTime(iso: String): String = runCatching {
