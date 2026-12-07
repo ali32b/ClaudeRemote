@@ -242,6 +242,12 @@ class WatchService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, WatchService::class.java))
+            // If the process died while the foreground notification was posted
+            // (an app update, say), stopService alone leaves it stuck in the
+            // shade. Cancelling by id is harmless when nothing is posted.
+            runCatching {
+                context.getSystemService(NotificationManager::class.java)?.cancel(WATCH_ID)
+            }
         }
     }
 }
