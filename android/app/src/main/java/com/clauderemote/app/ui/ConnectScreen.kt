@@ -5,7 +5,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -14,7 +13,6 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -23,7 +21,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -107,66 +104,18 @@ fun ConnectScreen(vm: AppViewModel) {
             ) {
                 Column(Modifier.padding(20.dp)) {
                     Text(
-                        "Connect to your bridge",
+                        "Pair once",
                         style = MaterialTheme.typography.titleMedium,
                         color = TextHi,
                     )
-                    Spacer(Modifier.height(16.dp))
-                    OutlinedTextField(
-                        value = state.url,
-                        onValueChange = vm::updateUrl,
-                        label = { Text("Bridge URL") },
-                        placeholder = { Text("http://192.168.2.6:8787 or empty") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "Discovery",
-                        style = MaterialTheme.typography.labelLarge,
+                        "Enter the pairing token shown by the bridge. This is the only setup — " +
+                            "afterwards the app finds your PC by itself, at home or anywhere else.",
+                        style = MaterialTheme.typography.bodyMedium,
                         color = TextLo,
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("off" to "Off", "duckdns" to "DuckDNS", "ntfy" to "ntfy")
-                            .forEach { (mode, label) ->
-                                FilterChip(
-                                    selected = state.discovery == mode,
-                                    onClick = { vm.updateDiscovery(mode) },
-                                    label = { Text(label) },
-                                )
-                            }
-                    }
-                    when (state.discovery) {
-                        "duckdns" -> {
-                            Spacer(Modifier.height(12.dp))
-                            OutlinedTextField(
-                                value = state.duckName,
-                                onValueChange = vm::updateDuckName,
-                                label = { Text("DuckDNS name") },
-                                placeholder = { Text("cr-ali.duckdns.org") },
-                                supportingText = {
-                                    Text("Finds the new tunnel URL automatically when you're away.")
-                                },
-                                singleLine = true,
-                                shape = RoundedCornerShape(14.dp),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                        "ntfy" -> {
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                "Uses a private ntfy.sh topic derived from the pairing token. " +
-                                    "No account needed.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = TextLo,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(16.dp))
                     OutlinedTextField(
                         value = state.token,
                         onValueChange = vm::updateToken,
@@ -177,6 +126,23 @@ fun ConnectScreen(vm: AppViewModel) {
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = state.duckName,
+                        onValueChange = vm::updateDuckName,
+                        label = { Text("DuckDNS name (optional)") },
+                        placeholder = { Text("my-claude.duckdns.org") },
+                        supportingText = {
+                            Text(
+                                "Recommended. A stable name lets the app find your PC even " +
+                                    "after a restart, or after it has been off for days.",
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     val error = state.error
                     if (error != null) {
                         Spacer(Modifier.height(12.dp))
@@ -184,7 +150,7 @@ fun ConnectScreen(vm: AppViewModel) {
                     }
                     Spacer(Modifier.height(18.dp))
                     Button(
-                        onClick = vm::connect,
+                        onClick = vm::pair,
                         enabled = !state.busy,
                         shape = RoundedCornerShape(16.dp),
                         modifier = Modifier
@@ -197,24 +163,28 @@ fun ConnectScreen(vm: AppViewModel) {
                                 strokeWidth = 2.dp,
                                 color = MaterialTheme.colorScheme.onPrimary,
                             )
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.size(10.dp))
                         }
                         Text(
-                            if (state.busy) "Connecting…" else "Connect",
+                            if (state.busy) "Pairing…" else "Pair",
                             style = MaterialTheme.typography.titleMedium,
                         )
                     }
                 }
             }
 
+            Spacer(Modifier.height(16.dp))
+            Text(
+                "End-to-end encrypted. The token stays on your devices and signs every request.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextLo.copy(alpha = 0.8f),
+            )
             Spacer(Modifier.height(18.dp))
             Text(
                 "Start the bridge on your PC:\n" +
-                    "node bridge/bin/claude-remote-bridge.mjs --lan\n\n" +
-                    "Remote (pick one):\n" +
-                    "… --tunnel --warp --ntfy\n" +
-                    "… --tunnel --warp --duckdns <name>",
-                style = MaterialTheme.typography.bodyMedium,
+                    "node bridge/bin/claude-remote-bridge.mjs \\\n" +
+                    "  --lan --tunnel --warp --ntfy --duckdns <name>",
+                style = MaterialTheme.typography.bodySmall,
                 fontFamily = FontFamily.Monospace,
                 color = TextLo.copy(alpha = 0.8f),
             )

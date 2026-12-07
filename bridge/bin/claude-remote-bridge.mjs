@@ -4,7 +4,7 @@ import { startServer } from '../src/server.mjs';
 import { startQuickTunnel } from '../src/tunnel.mjs';
 import { startEdgeForwarder } from '../src/edge-proxy.mjs';
 import { startAether } from '../src/aether.mjs';
-import { startNtfyPublisher, startRendezvousPublisher } from '../src/rendezvous.mjs';
+import { localHttpUrls, startNtfyPublisher, startRendezvousPublisher } from '../src/rendezvous.mjs';
 import { listSessions } from '../src/sessions.mjs';
 
 let config;
@@ -18,6 +18,11 @@ try {
 
 const app = await startServer(config);
 
+// The app learns these through the encrypted rendezvous record and tries them
+// before the tunnel, so it stays on the local network whenever it can.
+const exposesLan = !['127.0.0.1', 'localhost', '::1'].includes(config.host);
+const lanUrls = exposesLan ? () => localHttpUrls(config.port) : () => [];
+
 const sessions = listSessions(config.claudeDir);
 console.log(`[bridge] claude dir: ${config.claudeDir}`);
 console.log(`[bridge] live sessions: ${sessions.length}`);
@@ -26,7 +31,7 @@ for (const s of sessions) {
 }
 
 if (config.host === '0.0.0.0') {
-  console.log('[bridge] LAN mode: reachable from other devices on this network. Every request needs the bearer token.');
+  console.log('[bridge] LAN mode: reachable from other devices on this network. Requests are authenticated with the pairing token.');
 }
 if (config.tokenCreated) {
   console.log('');
@@ -83,7 +88,7 @@ if (config.tunnel) {
   }
   console.log('');
   console.log(`[bridge] remote URL: ${tunnel.url}`);
-  console.log('[bridge] enter this URL and the pairing token in the Android app.');
+  console.log('[bridge] pair the app once with the pairing token; it finds the bridge itself from then on.');
   console.log('[bridge] tunnel mode requires signed requests + AES-256-GCM; bearer auth is refused.');
   const discoveryModes = [
     config.duckdns ? 'DuckDNS' : null,
@@ -99,19 +104,21 @@ if (config.tunnel) {
       pairingToken: config.token,
       duckdnsToken: config.duckdnsToken,
       tunnelUrl: tunnel.url,
+      lan: lanUrls,
       proxy: rendezvousProxy,
     });
     rendezvous.push(publisher);
     console.log(`[bridge] stable name: ${publisher.host}`);
-    console.log('[bridge] in the app, use the stable name + pairing token; the URL is resolved automatically.');
+    console.log('[bridge] enter this name once in the app; it resolves the URL automatically.');
   }
   if (config.ntfy) {
     rendezvous.push(startNtfyPublisher({
       pairingToken: config.token,
       tunnelUrl: tunnel.url,
+      lan: lanUrls,
       proxy: rendezvousProxy,
     }));
-    console.log('[bridge] in the app, choose ntfy.sh under Discovery; no extra setup is needed.');
+    console.log('[bridge] ntfy.sh is used automatically as a second discovery channel.');
   }
   console.log('');
 }

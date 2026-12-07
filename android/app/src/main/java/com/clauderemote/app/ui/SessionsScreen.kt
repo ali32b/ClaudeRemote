@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -61,6 +62,7 @@ import kotlinx.coroutines.launch
 fun SessionsScreen(vm: AppViewModel, onOpen: (Session) -> Unit, onDisconnect: () -> Unit) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val error by vm.sessionsError.collectAsStateWithLifecycle()
+    val connected by vm.connected.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val busyCount = sessions.count { it.status == "busy" }
 
@@ -102,13 +104,15 @@ fun SessionsScreen(vm: AppViewModel, onOpen: (Session) -> Unit, onDisconnect: ()
                 modifier = Modifier.fillMaxSize(),
             ) {
                 val err = error
-                if (err != null) {
+                if (!connected) {
+                    item { ConnectingCard(err) }
+                } else if (err != null) {
                     item { NoticeCard("Bridge unreachable", err, Rose) }
                 }
                 items(sessions, key = { it.sessionId }) { session ->
                     SessionCard(session) { onOpen(session) }
                 }
-                if (sessions.isEmpty() && err == null) {
+                if (connected && sessions.isEmpty() && err == null) {
                     item { EmptyState() }
                 }
             }
@@ -177,6 +181,53 @@ private fun StatusChip(text: String, color: Color) {
             .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
         Text(text, style = MaterialTheme.typography.labelMedium, color = color)
+    }
+}
+
+/**
+ * Shown while the app is looking for the bridge. It keeps the last known
+ * sessions visible underneath, so a brief reconnection doesn't blank the list.
+ */
+@Composable
+private fun ConnectingCard(message: String?) {
+    val rejected = message?.contains("rejected", ignoreCase = true) == true
+    val color = if (rejected) Rose else Amber
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.10f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (rejected) {
+                Box(
+                    Modifier
+                        .size(10.dp)
+                        .background(color, CircleShape)
+                )
+                Spacer(Modifier.width(16.dp))
+            } else {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = color,
+                )
+                Spacer(Modifier.width(14.dp))
+            }
+            Column {
+                Text(
+                    if (rejected) "Pairing rejected" else "Connecting…",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = color,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    message ?: "Looking for your PC on the LAN, DuckDNS and ntfy.sh. " +
+                        "It connects by itself as soon as the bridge is up.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextLo,
+                )
+            }
+        }
     }
 }
 

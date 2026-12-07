@@ -35,12 +35,21 @@ data class TranscriptEntry(
     val isMeta: Boolean,
 )
 
+enum class ProbeResult { Ok, Unauthorized, Unreachable }
+
 class BridgeClient(baseUrl: String, private val token: String) {
 
     private val root = baseUrl.trim().trimEnd('/')
     private val http = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    // Candidate probes fail fast: several LAN and tunnel addresses may be
+    // tried in a row while the app is looking for the bridge.
+    private val probeHttp = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
         .build()
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -83,11 +92,26 @@ class BridgeClient(baseUrl: String, private val token: String) {
         return transport.open(aad, enc)
     }
 
-    suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
+    /**
+     * Cheap authenticated check used to choose between LAN and tunnel
+     * candidates. It proves the endpoint answers and accepts the token, so a
+     * stale address or another device on the network is rejected.
+     */
+    suspend fun probe(): ProbeResult = withContext(Dispatchers.IO) {
         runCatching {
-            http.newCall(Request.Builder().url("$root/api/health").get().build())
-                .execute().use { it.isSuccessful }
-        }.getOrDefault(false)
+            val request = Request.Builder()
+                .url("$root/api/ping")
+                .header("X-CR-Auth", transport.authHeader("GET", "/api/ping"))
+                .get()
+                .build()
+            probeHttp.newCall(request).execute().use { resp ->
+                when {
+                    resp.isSuccessful -> ProbeResult.Ok
+                    resp.code == 401 -> ProbeResult.Unauthorized
+                    else -> ProbeResult.Unreachable
+                }
+            }
+        }.getOrDefault(ProbeResult.Unreachable)
     }
 
     suspend fun sessions(): List<Session> {

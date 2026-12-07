@@ -6,20 +6,24 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
+import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
 
 data class ConnectState(
-    val url: String = "",
     val token: String = "",
     val duckName: String = "",
-    val discovery: String = "off",
+    val paired: Boolean = false,
     val busy: Boolean = false,
     val error: String? = null,
 )
@@ -28,17 +32,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("claude-remote", Context.MODE_PRIVATE)
 
-    private val initialDuckName = prefs.getString("duckName", null) ?: ""
-    private val initialDiscovery = prefs.getString("discovery", null)
-        ?.takeIf { it in setOf("off", "duckdns", "ntfy") }
-        ?: if (initialDuckName.isNotBlank()) "duckdns" else "off"
+    private val savedToken = prefs.getString("token", null)?.trim().orEmpty()
+    private val savedDuckName = prefs.getString("duckName", null)?.trim().orEmpty()
+    private val knownLan = LinkedHashSet<String>()
 
     private val _connect = MutableStateFlow(
         ConnectState(
-            url = prefs.getString("url", null) ?: "",
-            token = prefs.getString("token", null) ?: "",
-            duckName = initialDuckName,
-            discovery = initialDiscovery,
+            token = savedToken,
+            duckName = savedDuckName,
+            paired = savedToken.isNotBlank(),
         )
     )
     val connect: StateFlow<ConnectState> = _connect.asStateFlow()
@@ -64,15 +66,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var client: BridgeClient? = null
     private var pollJob: Job? = null
     private var chatJob: Job? = null
+    private var connectionJob: Job? = null
     private var noticeJob: Job? = null
+    private var lanProbeJob: Job? = null
     private var offset = 0L
     private var openSessionId: String? = null
-    private var activeUrl: String? = null
     private var activeRemote = false
-    private var lastRecoveryAt = 0L
+    private var lastResolveAt = 0L
+    private var lastLanProbeAt = 0L
 
-    fun updateUrl(value: String) {
-        _connect.value = _connect.value.copy(url = value, error = null)
+    init {
+        knownLan.addAll(loadLan())
+        if (savedToken.isNotBlank()) startConnectionLoop()
     }
 
     fun updateToken(value: String) {
@@ -83,105 +88,169 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _connect.value = _connect.value.copy(duckName = value, error = null)
     }
 
-    fun updateDiscovery(value: String) {
-        _connect.value = _connect.value.copy(discovery = value, error = null)
-    }
-
-    fun connect() {
+    /**
+     * The one and only setup step. The token (and optional stable name) are
+     * saved before the first connection attempt, so the app can reconnect by
+     * itself from then on — even after days with the bridge off.
+     */
+    fun pair() {
         val current = _connect.value
         val token = current.token.trim()
         if (token.isBlank()) {
             _connect.value = current.copy(error = "Pairing token is required")
             return
         }
-        val mode = current.discovery.takeIf { it in setOf("duckdns", "ntfy") } ?: "off"
-        val fullName: String? = if (mode == "duckdns") {
-            val normalized = Discovery.normalizeName(current.duckName)
-            if (normalized == null) {
-                _connect.value = current.copy(error = "Enter a valid DuckDNS name")
-                return
-            }
-            normalized
-        } else {
-            null
-        }
-        if (current.url.isBlank() && mode == "off") {
-            _connect.value = current.copy(error = "Enter the bridge URL or choose a discovery method")
+        val rawName = current.duckName.trim()
+        val name = if (rawName.isBlank()) null else Discovery.normalizeName(rawName)
+        if (rawName.isNotBlank() && name == null) {
+            _connect.value = current.copy(error = "Enter a valid DuckDNS name, or leave it empty")
             return
         }
-        _connect.value = current.copy(busy = true, error = null, discovery = mode)
-        viewModelScope.launch {
-            try {
-                var url = current.url.trim()
-                var remote = runCatching {
-                    java.net.URI(url).host?.endsWith(".trycloudflare.com", ignoreCase = true)
-                }.getOrNull() == true
-                if (url.isBlank()) {
-                    url = resolveDiscovery(token, mode, fullName)
-                        ?: throw IllegalStateException("No discovery method selected")
-                    remote = true
-                }
-                var candidate = BridgeClient(url, token)
-                var reachable = candidate.ping()
-
-                // The saved URL wins when it works; DuckDNS or ntfy is the
-                // fallback for when the phone is away from home, the bridge
-                // moved to another LAN or the tunnel URL changed.
-                if (!reachable && mode != "off") {
-                    val fresh = resolveDiscovery(token, mode, fullName)
-                    if (fresh != null && fresh != url) {
-                        url = fresh
-                        remote = true
-                        candidate = BridgeClient(url, token)
-                        reachable = candidate.ping()
-                    }
-                }
-                if (!reachable) throw IllegalStateException("Bridge did not respond")
-
-                client = candidate
-                activeUrl = url
-                activeRemote = remote
-                val savedDuckName = if (mode == "duckdns") fullName!! else current.duckName.trim()
-                prefs.edit()
-                    .putString("url", current.url.trim())
-                    .putString("token", token)
-                    .putString("duckName", savedDuckName)
-                    .putString("discovery", mode)
-                    .apply()
-                _connect.value = _connect.value.copy(
-                    token = token,
-                    duckName = savedDuckName,
-                    discovery = mode,
-                    busy = false,
-                    error = null,
-                )
-                _connected.value = true
-                startSessionPolling()
-            } catch (e: Exception) {
-                _connect.value = _connect.value.copy(busy = false, error = e.message ?: "Connection failed")
-            }
-        }
-    }
-
-    private suspend fun resolveDiscovery(
-        token: String,
-        mode: String,
-        duckName: String?,
-    ): String? = when (mode) {
-        "duckdns" -> duckName?.let { Discovery.resolve(token, it) }
-        "ntfy" -> Discovery.resolveNtfy(token)
-        else -> null
+        prefs.edit()
+            .putString("token", token)
+            .putString("duckName", name ?: "")
+            .apply()
+        _connect.value = current.copy(
+            token = token,
+            duckName = name ?: "",
+            paired = true,
+            busy = false,
+            error = null,
+        )
+        lastResolveAt = 0
+        startConnectionLoop()
     }
 
     fun disconnect() {
+        connectionJob?.cancel()
         pollJob?.cancel()
         chatJob?.cancel()
+        noticeJob?.cancel()
+        lanProbeJob?.cancel()
         client = null
-        activeUrl = null
         activeRemote = false
         _connected.value = false
         _sessions.value = emptyList()
         _entries.value = emptyList()
+        _sessionsError.value = null
+        _connect.value = _connect.value.copy(paired = false, busy = false)
+    }
+
+    /**
+     * Runs until a candidate answers. The order is deliberate: remembered LAN
+     * addresses first (fast, no internet), then the sealed rendezvous records
+     * (the bridge's published LAN addresses, then its tunnel), retrying until
+     * the bridge is back. A bridge that is off for days needs no re-pairing.
+     */
+    private fun startConnectionLoop() {
+        if (connectionJob?.isActive == true) return
+        connectionJob = viewModelScope.launch {
+            while (isActive && _connect.value.paired && !_connected.value) {
+                when (attemptConnection()) {
+                    Attempt.Connected -> return@launch
+                    Attempt.Unauthorized -> {
+                        _sessionsError.value =
+                            "The bridge rejected the pairing token. Open the menu to edit it."
+                        _connect.value = _connect.value.copy(
+                            error = "The bridge rejected the pairing token",
+                        )
+                        return@launch
+                    }
+                    Attempt.Unreachable -> delay(RETRY_MS)
+                    Attempt.Unpaired -> return@launch
+                }
+            }
+        }
+    }
+
+    private enum class Attempt { Connected, Unauthorized, Unreachable, Unpaired }
+
+    private sealed interface Candidate {
+        data object Connected : Candidate
+        data class Failed(val unauthorized: Boolean) : Candidate
+    }
+
+    private suspend fun attemptConnection(): Attempt {
+        val state = _connect.value
+        val token = state.token.trim()
+        if (token.isBlank()) return Attempt.Unpaired
+        var rejected = false
+
+        for (url in knownLan.toList()) {
+            when (val result = tryCandidate(token, url)) {
+                Candidate.Connected -> return Attempt.Connected
+                is Candidate.Failed -> rejected = rejected || result.unauthorized
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        if (now - lastResolveAt < RESOLVE_MIN_INTERVAL_MS) {
+            return if (rejected) Attempt.Unauthorized else Attempt.Unreachable
+        }
+        lastResolveAt = now
+
+        val rendezvous = resolveChannels(token, state.duckName)
+        val lan = rendezvous.flatMap { it.lan }.filter { Discovery.isLanUrl(it) }.distinct()
+        knownLan.addAll(lan)
+        for (url in lan) {
+            when (val result = tryCandidate(token, url)) {
+                Candidate.Connected -> return Attempt.Connected
+                is Candidate.Failed -> rejected = rejected || result.unauthorized
+            }
+        }
+        for (record in rendezvous) {
+            if (record.url.isBlank()) continue
+            when (val result = tryCandidate(token, record.url)) {
+                Candidate.Connected -> return Attempt.Connected
+                is Candidate.Failed -> rejected = rejected || result.unauthorized
+            }
+        }
+        return if (rejected) Attempt.Unauthorized else Attempt.Unreachable
+    }
+
+    /**
+     * Queries both stable channels in parallel; either one is enough. Running
+     * them together means a stale or slow DuckDNS answer cannot delay the
+     * ntfy record that already holds the new URL.
+     */
+    private suspend fun resolveChannels(
+        token: String,
+        duckName: String,
+    ): List<Discovery.Rendezvous> = coroutineScope {
+        val name = Discovery.normalizeName(duckName)
+        val duckdns = async {
+            name?.let { runCatching { Discovery.resolve(token, it) }.getOrNull() }
+        }
+        val ntfy = async {
+            runCatching { Discovery.resolveNtfy(token) }.getOrNull()
+        }
+        listOfNotNull(duckdns.await(), ntfy.await()).distinctBy { it.url }
+    }
+
+    private suspend fun tryCandidate(token: String, url: String): Candidate {
+        val candidate = BridgeClient(url, token)
+        when (candidate.probe()) {
+            ProbeResult.Unauthorized -> return Candidate.Failed(unauthorized = true)
+            ProbeResult.Unreachable -> return Candidate.Failed(unauthorized = false)
+            ProbeResult.Ok -> Unit
+        }
+        val sessions = runCatching { candidate.sessions() }.getOrElse { error ->
+            val unauthorized = error.message?.contains("unauthorized", ignoreCase = true) == true
+            return Candidate.Failed(unauthorized)
+        }
+        adopt(candidate, url, sessions)
+        return Candidate.Connected
+    }
+
+    private fun adopt(candidate: BridgeClient, url: String, sessions: List<Session>) {
+        client = candidate
+        activeRemote = !Discovery.isLanUrl(url)
+        _sessions.value = sessions
+        _sessionsError.value = null
+        _connect.value = _connect.value.copy(error = null, busy = false)
+        _connected.value = true
+        if (!activeRemote) rememberLan(url)
+        startSessionPolling()
     }
 
     private fun startSessionPolling() {
@@ -189,6 +258,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         pollJob = viewModelScope.launch {
             while (true) {
                 refreshSessions()
+                maybeProbeLan()
                 delay(2_000)
             }
         }
@@ -200,41 +270,69 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             .onSuccess {
                 _sessions.value = it
                 _sessionsError.value = null
+                _connected.value = true
             }
             .onFailure {
-                _sessionsError.value = it.message ?: "Could not load sessions"
-                maybeRecoverTunnel()
+                if (_connected.value) {
+                    _connected.value = false
+                    _sessionsError.value = "Waiting for your bridge…"
+                    startConnectionLoop()
+                }
             }
     }
 
     /**
-     * A connection can go stale for two reasons: the quick-tunnel URL changed
-     * while away, or a saved LAN URL stopped answering after leaving home.
-     * With discovery enabled, look up the current tunnel (at most once a
-     * minute) and swap the client without disturbing the open chat.
+     * While connected through the tunnel, check now and then whether the LAN
+     * address answers again (you came home, Wi-Fi came back). Switching back
+     * keeps chat traffic off the internet and off the tunnel entirely.
      */
-    private fun maybeRecoverTunnel() {
-        val state = _connect.value
-        val token = state.token.trim()
-        val mode = state.discovery
-        if (token.isBlank() || mode == "off") return
-        val duckName = if (mode == "duckdns") Discovery.normalizeName(state.duckName) else null
-        if (mode == "duckdns" && duckName == null) return
+    private fun maybeProbeLan() {
+        if (!activeRemote || knownLan.isEmpty() || lanProbeJob?.isActive == true) return
         val now = System.currentTimeMillis()
-        if (now - lastRecoveryAt < 60_000) return
-        lastRecoveryAt = now
-        viewModelScope.launch {
-            val fresh = runCatching { resolveDiscovery(token, mode, duckName) }.getOrNull()
-                ?: return@launch
-            if (fresh == activeUrl) return@launch
-            val candidate = BridgeClient(fresh, token)
-            if (!runCatching { candidate.ping() }.getOrDefault(false)) return@launch
-            client = candidate
-            activeUrl = fresh
-            activeRemote = true
-            _sessionsError.value = null
-            refreshSessions()
+        if (now - lastLanProbeAt < LAN_PROBE_INTERVAL_MS) return
+        lastLanProbeAt = now
+        val token = _connect.value.token.trim()
+        if (token.isBlank()) return
+        lanProbeJob = viewModelScope.launch {
+            for (url in knownLan.toList()) {
+                val candidate = BridgeClient(url, token)
+                if (candidate.probe() != ProbeResult.Ok) continue
+                val sessions = runCatching { candidate.sessions() }.getOrNull() ?: continue
+                if (!_connected.value) return@launch
+                client = candidate
+                activeRemote = false
+                _sessions.value = sessions
+                _sessionsError.value = null
+                rememberLan(url)
+                break
+            }
         }
+    }
+
+    private fun rememberLan(active: String) {
+        val lan = (listOf(active) + knownLan)
+            .filter { Discovery.isLanUrl(it) }
+            .distinct()
+            .take(3)
+        if (lan.isEmpty()) return
+        knownLan.clear()
+        knownLan.addAll(lan)
+        prefs.edit().putString("lanUrls", JSONArray(lan).toString()).apply()
+    }
+
+    private fun loadLan(): List<String> {
+        val stored = prefs.getString("lanUrls", null)
+        if (!stored.isNullOrBlank()) {
+            val parsed = runCatching {
+                val array = JSONArray(stored)
+                (0 until array.length()).map { array.optString(it) }
+            }.getOrNull().orEmpty()
+            val valid = parsed.filter { Discovery.isLanUrl(it) }
+            if (valid.isNotEmpty()) return valid
+        }
+        // Migration from the first app version, which stored a single URL.
+        val legacy = prefs.getString("url", null)?.trim()
+        return if (legacy != null && Discovery.isLanUrl(legacy)) listOf(legacy) else emptyList()
     }
 
     fun openChat(sessionId: String) {
@@ -296,5 +394,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissSendError() {
         _sendError.value = null
+    }
+
+    private companion object {
+        const val RETRY_MS = 12_000L
+        const val RESOLVE_MIN_INTERVAL_MS = 60_000L
+        const val LAN_PROBE_INTERVAL_MS = 30_000L
     }
 }

@@ -5,12 +5,14 @@ import {
   deriveNtfyTopic,
   deriveRendezvousKey,
   duckDnsHost,
+  localHttpUrls,
   normalizeDuckDnsName,
   ntfyAad,
   openRendezvous,
   publishNtfy,
   publishRendezvous,
   rendezvousAad,
+  rendezvousPayload,
   sealRendezvous,
   startNtfyPublisher,
 } from '../src/rendezvous.mjs';
@@ -18,10 +20,10 @@ import {
 const TOKEN = 'a'.repeat(64);
 
 test('normalizes DuckDNS names', () => {
-  assert.equal(normalizeDuckDnsName('cr-ali'), 'cr-ali');
-  assert.equal(normalizeDuckDnsName('  CR-Ali.DuckDNS.org '), 'cr-ali');
-  assert.equal(normalizeDuckDnsName('https://cr-ali.duckdns.org/update?x=1'), 'cr-ali');
-  assert.equal(duckDnsHost('cr-ali'), 'cr-ali.duckdns.org');
+  assert.equal(normalizeDuckDnsName('my-claude'), 'my-claude');
+  assert.equal(normalizeDuckDnsName('  MY-CLAUDE.DuckDNS.org '), 'my-claude');
+  assert.equal(normalizeDuckDnsName('https://my-claude.duckdns.org/update?x=1'), 'my-claude');
+  assert.equal(duckDnsHost('my-claude'), 'my-claude.duckdns.org');
   assert.throws(() => normalizeDuckDnsName('bad name'));
   assert.throws(() => normalizeDuckDnsName('-leading'));
   assert.throws(() => normalizeDuckDnsName(''));
@@ -29,7 +31,7 @@ test('normalizes DuckDNS names', () => {
 
 test('seals and opens a rendezvous value, and rejects tampering', () => {
   const key = deriveRendezvousKey(TOKEN);
-  const aad = rendezvousAad('cr-ali.duckdns.org');
+  const aad = rendezvousAad('my-claude.duckdns.org');
   const envelope = sealRendezvous(key, aad, 'https://blue-lake.trycloudflare.com');
   assert.match(envelope, /^v1\.[A-Za-z0-9_-]+$/);
   assert.equal(
@@ -43,6 +45,30 @@ test('seals and opens a rendezvous value, and rejects tampering', () => {
   assert.throws(() => openRendezvous(key, aad, `v1.${bytes.toString('base64url')}`));
 });
 
+test('builds a sealed-ready payload with LAN candidates', () => {
+  const payload = JSON.parse(rendezvousPayload({
+    tunnelUrl: 'https://blue-lake.trycloudflare.com',
+    lan: [
+      'http://192.168.1.20:8787',
+      'ftp://ignored',
+      'http://192.168.1.20:8787',
+      'http://10.0.0.4:8787',
+    ],
+    ts: 123,
+  }));
+  assert.equal(payload.v, 1);
+  assert.equal(payload.ts, 123);
+  assert.equal(payload.url, 'https://blue-lake.trycloudflare.com');
+  assert.deepEqual(payload.lan, ['http://192.168.1.20:8787', 'http://10.0.0.4:8787']);
+  assert.throws(() => rendezvousPayload({ tunnelUrl: 'http://not-https' }));
+});
+
+test('lists LAN HTTP origins with the bridge port', () => {
+  for (const url of localHttpUrls(8787)) {
+    assert.match(url, /^http:\/\/\d+\.\d+\.\d+\.\d+:8787$/);
+  }
+});
+
 test('publishes an encrypted TXT record to the DuckDNS API', async () => {
   const queries = [];
   const server = http.createServer((req, res) => {
@@ -54,10 +80,11 @@ test('publishes an encrypted TXT record to the DuckDNS API', async () => {
   const { port } = server.address();
   try {
     await publishRendezvous({
-      name: 'cr-ali',
+      name: 'my-claude',
       pairingToken: TOKEN,
       duckdnsToken: 'duck-token',
       tunnelUrl: 'https://blue-lake.trycloudflare.com',
+      lan: ['http://192.168.1.20:8787'],
       apiBase: `http://127.0.0.1:${port}`,
       log: { log() {} },
     });
@@ -73,19 +100,21 @@ test('publishes an encrypted TXT record to the DuckDNS API', async () => {
   const ipQuery = queries[1];
   assert.ok(txtQuery.get('txt'));
   assert.equal(ipQuery.get('ip'), '192.0.2.1');
-  assert.equal(ipQuery.get('domains'), 'cr-ali');
+  assert.equal(ipQuery.get('domains'), 'my-claude');
   assert.equal(ipQuery.get('token'), 'duck-token');
   assert.equal(ipQuery.get('ip'), '192.0.2.1');
   assert.equal(ipQuery.get('txt'), null);
-  assert.equal(txtQuery.get('domains'), 'cr-ali');
+  assert.equal(txtQuery.get('domains'), 'my-claude');
   assert.equal(txtQuery.get('token'), 'duck-token');
   assert.equal(txtQuery.get('ip'), null);
-  const decrypted = openRendezvous(
+  const decrypted = JSON.parse(openRendezvous(
     deriveRendezvousKey(TOKEN),
-    rendezvousAad('cr-ali.duckdns.org'),
+    rendezvousAad('my-claude.duckdns.org'),
     txtQuery.get('txt'),
-  );
-  assert.equal(decrypted, 'https://blue-lake.trycloudflare.com');
+  ));
+  assert.equal(decrypted.url, 'https://blue-lake.trycloudflare.com');
+  assert.deepEqual(decrypted.lan, ['http://192.168.1.20:8787']);
+  assert.ok(decrypted.ts > 0);
 });
 
 test('rejects a DuckDNS KO response', async () => {
@@ -94,7 +123,7 @@ test('rejects a DuckDNS KO response', async () => {
   const { port } = server.address();
   await assert.rejects(
     publishRendezvous({
-      name: 'cr-ali',
+      name: 'my-claude',
       pairingToken: TOKEN,
       duckdnsToken: 'wrong',
       tunnelUrl: 'https://blue-lake.trycloudflare.com',
@@ -133,6 +162,7 @@ test('publishes an encrypted message to ntfy', async () => {
     await publishNtfy({
       pairingToken: TOKEN,
       tunnelUrl: 'https://blue-lake.trycloudflare.com',
+      lan: ['http://192.168.1.20:8787'],
       apiBase: `http://127.0.0.1:${port}`,
       log: { log() {} },
     });
@@ -145,10 +175,11 @@ test('publishes an encrypted message to ntfy', async () => {
   assert.equal(request.method, 'POST');
   assert.equal(request.url, `/${topic}`);
   assert.equal(request.headers['cache'], 'yes');
-  assert.equal(
+  const payload = JSON.parse(
     openRendezvous(deriveRendezvousKey(TOKEN), ntfyAad(topic), body),
-    'https://blue-lake.trycloudflare.com',
   );
+  assert.equal(payload.url, 'https://blue-lake.trycloudflare.com');
+  assert.deepEqual(payload.lan, ['http://192.168.1.20:8787']);
 });
 
 test('rejects an ntfy HTTP error', async () => {

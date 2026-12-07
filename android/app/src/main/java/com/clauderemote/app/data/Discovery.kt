@@ -9,28 +9,42 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * Finds the current quick-tunnel URL through a DuckDNS TXT record.
+ * Finds the bridge through the encrypted rendezvous record.
  *
- * The bridge publishes an AES-256-GCM envelope encrypted with a key derived
- * from the pairing token. DNS is only a bulletin board: a forged or stale
- * record fails authentication, and the URL is never used unless it is a
- * Cloudflare tunnel host.
+ * The bridge publishes `{v, ts, url, lan}` sealed with a key derived from the
+ * pairing token, at a DuckDNS TXT record and/or a private ntfy.sh topic. DNS
+ * and ntfy are only bulletin boards: a forged or stale record fails
+ * authentication, and nothing is used unless it decrypts and carries a
+ * Cloudflare tunnel host (`url`) or a private LAN address (`lan`).
  */
 object Discovery {
 
+    /**
+     * One published payload. `lan` is the direct path at home, `url` the
+     * tunnel for everywhere else, `ts` picks the newest record when a cache
+     * still serves an older one.
+     */
+    data class Rendezvous(
+        val url: String,
+        val lan: List<String>,
+        val ts: Long,
+    )
+
     private val http = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(8, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
         .build()
 
+    // Cloudflare first: on the networks this app targets, dns.google is often
+    // unreachable while Cloudflare's DoH endpoint works.
     private val resolvers = listOf(
-        "https://dns.google/resolve",
         "https://cloudflare-dns.com/dns-query",
+        "https://dns.google/resolve",
     )
 
     private const val NTFY_BASE = "https://ntfy.sh"
 
-    /** Accepts `cr-ali` or `cr-ali.duckdns.org`; returns the full name or null. */
+    /** Accepts `my-claude` or `my-claude.duckdns.org`; returns the full name or null. */
     fun normalizeName(input: String): String? {
         var name = input.trim().lowercase()
         if (name.isBlank()) return null
@@ -41,35 +55,50 @@ object Discovery {
         return "$name.duckdns.org"
     }
 
-    suspend fun resolve(token: String, nameInput: String): String = withContext(Dispatchers.IO) {
+    /** True for the bridge's plain-HTTP addresses on the local network. */
+    fun isLanUrl(url: String): Boolean {
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        if (uri.userInfo != null) return false
+        if (!uri.scheme.equals("http", ignoreCase = true)) return false
+        val host = uri.host?.lowercase() ?: return false
+        if (host == "localhost") return true
+        val octets = host.split('.').map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } }
+        if (octets.size != 4 || octets.any { it == null }) return false
+        val first = octets[0]!!
+        val second = octets[1]!!
+        return first == 10 ||
+            (first == 192 && second == 168) ||
+            (first == 172 && second in 16..31)
+    }
+
+    suspend fun resolve(token: String, nameInput: String): Rendezvous = withContext(Dispatchers.IO) {
         val host = normalizeName(nameInput) ?: throw IllegalArgumentException("Invalid DuckDNS name")
         val aad = "rdv-v1|$host"
         val transport = Transport(token)
+        val found = ArrayList<Rendezvous>()
         var lastError: Exception? = null
 
         for (resolver in resolvers) {
             try {
                 for (record in txtRecords(resolver, host)) {
-                    val url = runCatching { transport.openRendezvous(aad, record) }.getOrNull()
-                        ?: continue
-                    if (isTunnelUrl(url)) return@withContext url
+                    val rendezvous = parseRecord(transport, aad, record) ?: continue
+                    if (isTunnelUrl(rendezvous.url)) found += rendezvous
                 }
-                lastError = IllegalStateException("No current tunnel URL is published for $host")
             } catch (e: Exception) {
                 lastError = e
             }
         }
-        throw lastError ?: IllegalStateException("Could not look up $host")
+        if (found.isNotEmpty()) return@withContext found.maxBy { it.ts }
+        throw lastError ?: IllegalStateException("No current tunnel URL is published for $host")
     }
 
     /**
-     * The bridge also publishes the URL to a private ntfy.sh topic derived
-     * from the pairing token. This needs no account; the free server keeps
-     * messages for about 12 hours and the bridge refreshes every 6 hours.
-     * Entries are authenticated with the same GCM envelope as DuckDNS, so
-     * junk on the topic is ignored.
+     * The bridge also publishes to a private ntfy.sh topic derived from the
+     * pairing token. This needs no account; the free server keeps messages for
+     * about 12 hours and the bridge refreshes every 6 hours. The newest
+     * authenticated record wins, so junk on the topic is ignored.
      */
-    suspend fun resolveNtfy(token: String): String = withContext(Dispatchers.IO) {
+    suspend fun resolveNtfy(token: String): Rendezvous = withContext(Dispatchers.IO) {
         val transport = Transport(token)
         val topic = transport.ntfyTopic()
         val aad = "rdv-v1|ntfy|$topic"
@@ -79,19 +108,41 @@ object Discovery {
             .build()
         http.newCall(request).execute().use { response ->
             if (!response.isSuccessful) error("ntfy lookup failed (HTTP ${response.code})")
-            val lines = response.body?.string().orEmpty()
+            var best: Rendezvous? = null
+            response.body?.string().orEmpty()
                 .lineSequence()
                 .map { it.trim() }
                 .filter { it.startsWith("v1.") }
-                .toList()
-            // The newest cached message is last; older ones may be stale.
-            for (line in lines.asReversed()) {
-                val url = runCatching { transport.openRendezvous(aad, line) }.getOrNull()
-                    ?: continue
-                if (isTunnelUrl(url)) return@withContext url
-            }
+                .forEach { line ->
+                    val rendezvous = parseRecord(transport, aad, line) ?: return@forEach
+                    if (!isTunnelUrl(rendezvous.url)) return@forEach
+                    if (best == null || rendezvous.ts > best!!.ts) best = rendezvous
+                }
+            best?.let { return@withContext it }
         }
         throw IllegalStateException("No current tunnel URL is published on ntfy.sh")
+    }
+
+    private fun parseRecord(transport: Transport, aad: String, record: String): Rendezvous? {
+        val text = runCatching { transport.openRendezvous(aad, record) }.getOrNull()
+            ?: return null
+        return runCatching {
+            if (text.trimStart().startsWith("{")) {
+                val json = JSONObject(text)
+                val lan = ArrayList<String>()
+                val array = json.optJSONArray("lan")
+                if (array != null) {
+                    for (i in 0 until array.length()) {
+                        val value = array.optString(i)
+                        if (isLanUrl(value)) lan += value
+                    }
+                }
+                Rendezvous(json.optString("url"), lan, json.optLong("ts", 0L))
+            } else {
+                // Records published before the payload carried LAN addresses.
+                Rendezvous(text.trim(), emptyList(), 0L)
+            }
+        }.getOrNull()
     }
 
     private fun txtRecords(resolver: String, host: String): List<String> {

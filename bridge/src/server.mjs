@@ -115,6 +115,13 @@ export function startServer(config, log = console) {
       : null;
 
     try {
+      // Cheap authenticated probe: lets the app check a LAN or tunnel
+      // candidate before switching the live client over to it.
+      if (req.method === 'GET' && path === '/api/ping') {
+        sendJson(res, 200, { ok: true, service: 'claude-remote-bridge' });
+        return;
+      }
+
       if (req.method === 'GET' && path === '/api/sessions') {
         sendJson(res, 200, { sessions: listSessions(config.claudeDir) });
         return;

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 
@@ -51,6 +52,44 @@ export function duckDnsHost(name) {
 
 export function rendezvousAad(host) {
   return `rdv-v1|${host.toLowerCase()}`;
+}
+
+// Addresses on virtual adapters (WARP, a VPN TUN, Hyper-V, WSL…) are not
+// reachable from the phone; leaving them in would only slow the LAN probe.
+const VIRTUAL_IFACE =
+  /(loopback|warp|aether|wireguard|vpn|tap|tun|vethernet|hyper-v|virtualbox|vmware|tailscale|zerotier)/i;
+
+/** LAN HTTP origins the phone can try before falling back to the tunnel. */
+export function localHttpUrls(port) {
+  const urls = [];
+  for (const [name, infos] of Object.entries(os.networkInterfaces())) {
+    if (VIRTUAL_IFACE.test(name)) continue;
+    for (const info of infos ?? []) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      if (info.address.startsWith('169.254.')) continue;
+      urls.push(`http://${info.address}:${port}`);
+    }
+  }
+  return [...new Set(urls)];
+}
+
+/**
+ * The sealed value the app reads. It carries the current tunnel URL and the
+ * LAN origins, so the phone can try the direct path first and needs no URL or
+ * mode setting. DuckDNS/ntfy only ever see the ciphertext.
+ */
+export function rendezvousPayload({ tunnelUrl, lan = [], ts = Date.now() }) {
+  if (!/^https:\/\/[^/]+/i.test(String(tunnelUrl))) {
+    throw new Error('a https tunnel URL is required');
+  }
+  const addresses = (typeof lan === 'function' ? lan() : lan)
+    .filter((value) => typeof value === 'string' && /^https?:\/\/[^/\s]+/i.test(value));
+  return JSON.stringify({
+    v: 1,
+    ts,
+    url: tunnelUrl,
+    lan: [...new Set(addresses)].slice(0, 3),
+  });
 }
 
 export function deriveRendezvousKey(token) {
@@ -251,19 +290,19 @@ export async function publishRendezvous({
   pairingToken,
   duckdnsToken,
   tunnelUrl,
+  lan = [],
   proxy = null,
   apiBase = duckDnsApiBase(),
   log = console,
 }) {
   if (!pairingToken) throw new Error('pairing token is required');
   if (!duckdnsToken) throw new Error('DuckDNS token is required');
-  if (!/^https:\/\/[^/]+/i.test(String(tunnelUrl))) throw new Error('a https tunnel URL is required');
 
   const host = duckDnsHost(name);
   const envelope = sealRendezvous(
     deriveRendezvousKey(pairingToken),
     rendezvousAad(host),
-    tunnelUrl,
+    rendezvousPayload({ tunnelUrl, lan }),
   );
   const update = new URL('/update', apiBase);
 
@@ -300,6 +339,7 @@ export function startRendezvousPublisher({
   pairingToken,
   duckdnsToken,
   tunnelUrl,
+  lan = [],
   proxy = null,
   apiBase = duckDnsApiBase(),
   intervalMs = 6 * 60 * 60_000,
@@ -319,6 +359,7 @@ export function startRendezvousPublisher({
         pairingToken,
         duckdnsToken,
         tunnelUrl: url,
+        lan,
         proxy,
         apiBase,
         log,
@@ -365,18 +406,18 @@ export function startRendezvousPublisher({
 export async function publishNtfy({
   pairingToken,
   tunnelUrl,
+  lan = [],
   proxy = null,
   apiBase = ntfyApiBase(),
   log = console,
 }) {
   if (!pairingToken) throw new Error('pairing token is required');
-  if (!/^https:\/\/[^/]+/i.test(String(tunnelUrl))) throw new Error('a https tunnel URL is required');
 
   const topic = deriveNtfyTopic(pairingToken);
   const envelope = sealRendezvous(
     deriveRendezvousKey(pairingToken),
     ntfyAad(topic),
-    tunnelUrl,
+    rendezvousPayload({ tunnelUrl, lan }),
   );
   const target = new URL(`/${topic}`, apiBase);
   const proxyUrl = proxy && !isLoopback(target.hostname) ? proxy : null;
@@ -399,6 +440,7 @@ export async function publishNtfy({
 export function startNtfyPublisher({
   pairingToken,
   tunnelUrl,
+  lan = [],
   proxy = null,
   apiBase = ntfyApiBase(),
   intervalMs = 6 * 60 * 60_000,
@@ -412,7 +454,7 @@ export function startNtfyPublisher({
   async function publish(url = tunnelUrl) {
     if (closed) return false;
     try {
-      await publishNtfy({ pairingToken, tunnelUrl: url, proxy, apiBase, log });
+      await publishNtfy({ pairingToken, tunnelUrl: url, lan, proxy, apiBase, log });
       lastError = null;
       return true;
     } catch (err) {

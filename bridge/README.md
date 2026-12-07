@@ -4,8 +4,8 @@ A tiny local service that lets the ClaudeRemote Android app see and message the
 Code sessions running in Claude Desktop.
 
 - **No dependencies** — plain Node.js 20+, built-in `http` only.
-- **Localhost by default** — `--lan` exposes it on your network, still behind a
-  bearer token.
+- **Localhost by default** — `--lan` exposes it on your network, still behind
+  the pairing token (signed requests).
 - **Read-only unless you send** — it never writes Claude configuration, never
   starts or stops sessions, and never returns inbox paths or tokens.
 
@@ -59,16 +59,23 @@ Or use ntfy.sh, which needs no account:
 node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --ntfy
 ```
 
-The topic is derived from the pairing token, and the same encrypted envelope is
+The topic is derived from the pairing token, and the same encrypted record is
 posted there (the free server keeps it for about 12 hours; the bridge refreshes
-every 6). `--ntfy` and `--duckdns` can be combined; the app's **Discovery**
-setting picks which one it reads.
+every 6). `--ntfy` and `--duckdns` can be combined — the app reads both
+automatically, so using both is the most reliable setup.
+
+The sealed record is JSON — `{v, ts, url, lan}` — holding the tunnel URL and
+the bridge's current LAN origins (up to three, when started with `--lan`).
+That is what makes pairing one-time: the app remembers the token, tries the
+last working LAN address, then the published LAN addresses, then the tunnel,
+and keeps retrying until the bridge is back. It never asks for a URL.
 
 ## API
 
 | Method | Path | Description |
 |---|---|---|
 | GET | `/api/health` | liveness, no auth |
+| GET | `/api/ping` | authenticated no-op probe (candidate selection) |
 | GET | `/api/sessions` | live sessions (id, name, cwd, busy/idle) |
 | GET | `/api/sessions/:id` | one session |
 | GET | `/api/sessions/:id/transcript?offset=0&limit=200` | incremental transcript tail |

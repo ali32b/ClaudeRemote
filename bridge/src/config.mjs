@@ -68,8 +68,10 @@ With --duckdns, save your DuckDNS account token in
 ~/.claude-remote/duckdns-token (or set DUCKDNS_TOKEN). The published TXT
 record is encrypted with the pairing token, so only the app can read it.
 With --ntfy, the topic is derived from the pairing token; the message is
-encrypted the same way. Both flags may be used together, and the app picks
-the method in its Discovery setting.
+encrypted the same way. Both flags may be used together, and the app tries
+them automatically. The sealed record also lists the bridge's LAN addresses,
+so the app stays on the local network when it can and falls back to the
+tunnel when it can't.
 
 The bridge is read-only until you POST a message; it never writes to Claude's
 configuration and never starts or stops sessions.`);

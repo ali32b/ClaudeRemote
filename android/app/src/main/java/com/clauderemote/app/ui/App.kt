@@ -19,11 +19,15 @@ sealed interface Route {
 
 @Composable
 fun AppRoot(vm: AppViewModel) {
-    val connected by vm.connected.collectAsStateWithLifecycle()
-    var route by remember { mutableStateOf<Route>(Route.Connect) }
+    val connectState by vm.connect.collectAsStateWithLifecycle()
+    // Pairing is the one-time gate. Once paired, the sessions screen stays up
+    // and the connection appears and recovers on its own behind it.
+    var route by remember {
+        mutableStateOf<Route>(if (connectState.paired) Route.Sessions else Route.Connect)
+    }
 
-    LaunchedEffect(connected) {
-        route = if (connected) Route.Sessions else Route.Connect
+    LaunchedEffect(connectState.paired) {
+        route = if (connectState.paired) Route.Sessions else Route.Connect
     }
 
     Crossfade(targetState = route, label = "route") { current ->
