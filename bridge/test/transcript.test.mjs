@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { blocksOf, planOf, askOf, turnOf, readTail, readBefore } from '../src/transcript.mjs';
+
+test('update_plan becomes a structured task list', () => {
+  const blocks = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_1',
+      name: 'mcp__ccd_turn__update_plan',
+      input: {
+        items: [
+          { content: 'Inspect the app', status: 'completed' },
+          { content: 'Add the checklist', status: 'in_progress' },
+          { content: 'Build and verify' },
+        ],
+        scope: 'continuation',
+      },
+    },
+  ]);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].id, 'toolu_1');
+  assert.deepEqual(blocks[0].plan.items, [
+    { content: 'Inspect the app', status: 'completed' },
+    { content: 'Add the checklist', status: 'in_progress' },
+    { content: 'Build and verify', status: 'pending' },
+  ]);
+  assert.equal(blocks[0].plan.scope, 'continuation');
+});
+
+test('TodoWrite todos are lifted the same way', () => {
+  const plan = planOf('TodoWrite', {
+    todos: [{ content: 'One', status: 'completed' }, { content: 'Two', status: 'pending' }],
+  });
+  assert.deepEqual(plan.items, [
+    { content: 'One', status: 'completed' },
+    { content: 'Two', status: 'pending' },
+  ]);
+});
+
+test('tool results keep their call id so plan results can be hidden', () => {
+  const blocks = blocksOf([
+    { type: 'tool_result', tool_use_id: 'toolu_1', content: [{ type: 'text', text: 'Plan shown' }] },
+  ]);
+  assert.equal(blocks[0].type, 'tool_result');
+  assert.equal(blocks[0].id, 'toolu_1');
+});
+
+test('ordinary tool calls keep their summary and carry no plan', () => {
+  const blocks = blocksOf([
+    { type: 'tool_use', id: 'toolu_2', name: 'Read', input: { file_path: 'C:/x/app.kt' } },
+  ]);
+  assert.equal(blocks[0].name, 'Read');
+  assert.equal(blocks[0].text, 'C:/x/app.kt');
+  assert.equal(blocks[0].plan, undefined);
+});
+
+test('AskUserQuestion becomes a structured question', () => {
+  const ask = askOf('AskUserQuestion', {
+    questions: [
+      {
+        question: 'Which channel?',
+        header: 'Discovery',
+        multiSelect: false,
+        options: [
+          { label: 'DuckDNS', description: 'stable TXT record' },
+          { label: 'ntfy.sh', description: 'no account' },
+        ],
+      },
+    ],
+  });
+  assert.equal(ask.questions.length, 1);
+  assert.equal(ask.questions[0].header, 'Discovery');
+  assert.deepEqual(ask.questions[0].options.map((o) => o.label), ['DuckDNS', 'ntfy.sh']);
+
+  const blocks = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_3',
+      name: 'AskUserQuestion',
+      input: { questions: [{ question: 'Pick one', options: [{ label: 'A' }] }] },
+    },
+  ]);
+  assert.equal(blocks[0].text, 'Question');
+  assert.ok(blocks[0].ask);
+});
+
+test('wrap-up question keeps its ask and labelled actions only', () => {
+  const turn = turnOf('mcp__ccd_turn__wrap_up', {
+    ask: 'Commit and push?',
+    actions: [{ action: 'commit' }, { label: 'Not now' }],
+    recap: 'long recap',
+  });
+  assert.equal(turn.ask, 'Commit and push?');
+  assert.deepEqual(turn.actions.map((a) => a.label), ['Commit changes', 'Not now']);
+
+  const recapOnly = turnOf('mcp__ccd_turn__wrap_up', { recap: 'nothing to ask' });
+  assert.equal(recapOnly, null);
+
+  const blocks = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_4',
+      name: 'mcp__ccd_turn__wrap_up',
+      input: { ask: 'Go?', actions: [{ label: 'Yes' }] },
+    },
+  ]);
+  assert.equal(blocks[0].text, 'Question');
+  assert.equal(blocks[0].turn.ask, 'Go?');
+});
+
+test('the live end and older pages tile the transcript without gaps', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-'));
+  const file = path.join(dir, 'session.jsonl');
+  const lines = [];
+  for (let i = 0; i < 12; i++) {
+    lines.push(
+      JSON.stringify({
+        uuid: `u${i}`,
+        type: 'user',
+        timestamp: `2026-12-07T10:00:${String(i).padStart(2, '0')}.000Z`,
+        message: { content: [{ type: 'text', text: `message ${i}` }] },
+      }),
+    );
+  }
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+
+  const tail = readTail(file, 4);
+  assert.deepEqual(tail.entries.map((e) => e.uuid), ['u8', 'u9', 'u10', 'u11']);
+  assert.equal(tail.startOffset, Buffer.byteLength(lines.slice(0, 8).join('\n') + '\n', 'utf8'));
+
+  const older = readBefore(file, tail.startOffset, 4);
+  assert.deepEqual(older.entries.map((e) => e.uuid), ['u4', 'u5', 'u6', 'u7']);
+
+  const oldest = readBefore(file, older.beforeOffset, 4);
+  assert.deepEqual(oldest.entries.map((e) => e.uuid), ['u0', 'u1', 'u2', 'u3']);
+  assert.equal(oldest.beforeOffset, 0);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('tool calls keep the human description for labels', () => {
+  const blocks = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_5',
+      name: 'Bash',
+      input: { command: 'gradle assembleDebug', description: 'Building the debug APK' },
+    },
+  ]);
+  assert.equal(blocks[0].desc, 'Building the debug APK');
+  assert.equal(blocks[0].text, 'gradle assembleDebug');
+});

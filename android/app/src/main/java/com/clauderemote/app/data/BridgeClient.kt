@@ -20,10 +20,36 @@ data class Session(
     val startedAt: Long,
 )
 
+data class PlanItem(val content: String, val status: String)
+
+data class Plan(val items: List<PlanItem>, val scope: String?)
+
+/** An AskUserQuestion card: what Claude asked and the options it offered. */
+data class AskOption(val label: String, val description: String?)
+
+data class AskQuestion(
+    val question: String,
+    val header: String?,
+    val multiSelect: Boolean,
+    val options: List<AskOption>,
+)
+
+data class Ask(val questions: List<AskQuestion>)
+
+/** The turn-wrap-up question: a prompt plus the answer buttons the Code tab draws. */
+data class TurnAction(val label: String, val action: String?)
+
+data class Turn(val ask: String, val actions: List<TurnAction>, val blocked: Boolean)
+
 data class TranscriptBlock(
     val type: String,
     val name: String?,
     val text: String,
+    val id: String? = null,
+    val desc: String? = null,
+    val plan: Plan? = null,
+    val ask: Ask? = null,
+    val turn: Turn? = null,
 )
 
 data class TranscriptEntry(
@@ -134,10 +160,77 @@ class BridgeClient(baseUrl: String, private val token: String) {
         }
     }
 
-    data class TranscriptPage(val entries: List<TranscriptEntry>, val nextOffset: Long)
+    data class TranscriptPage(
+        val entries: List<TranscriptEntry>,
+        val nextOffset: Long,
+        val plan: Plan? = null,
+        /** Byte cursor for the page before this one; -1 when the server sent none. */
+        val beforeOffset: Long = -1,
+    )
 
-    suspend fun transcript(sessionId: String, offset: Long): TranscriptPage {
-        val text = call("GET", "/api/sessions/$sessionId/transcript?offset=$offset&limit=300")
+    private fun parsePlan(o: JSONObject?): Plan? {
+        if (o == null) return null
+        val arr = o.optJSONArray("items") ?: return null
+        val items = buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val content = item.optString("content").trim()
+                if (content.isBlank()) continue
+                add(PlanItem(content, item.optString("status", "pending")))
+            }
+        }
+        if (items.isEmpty()) return null
+        return Plan(items, o.optString("scope").ifBlank { null })
+    }
+
+    private fun parseAsk(o: JSONObject?): Ask? {
+        if (o == null) return null
+        val arr = o.optJSONArray("questions") ?: return null
+        val questions = buildList {
+            for (i in 0 until arr.length()) {
+                val q = arr.optJSONObject(i) ?: continue
+                val optionsArr = q.optJSONArray("options") ?: JSONArray()
+                val options = buildList {
+                    for (j in 0 until optionsArr.length()) {
+                        val option = optionsArr.optJSONObject(j) ?: continue
+                        val label = option.optString("label").trim()
+                        if (label.isBlank()) continue
+                        add(AskOption(label, option.optString("description").ifBlank { null }))
+                    }
+                }
+                add(
+                    AskQuestion(
+                        question = q.optString("question").trim(),
+                        header = q.optString("header").ifBlank { null },
+                        multiSelect = q.optBoolean("multiSelect"),
+                        options = options,
+                    )
+                )
+            }
+        }
+        if (questions.isEmpty()) return null
+        return Ask(questions)
+    }
+
+    private fun parseTurn(o: JSONObject?): Turn? {
+        if (o == null) return null
+        val ask = o.optString("ask").trim()
+        if (ask.isBlank()) return null
+        val arr = o.optJSONArray("actions") ?: JSONArray()
+        val actions = buildList {
+            for (i in 0 until arr.length()) {
+                val a = arr.optJSONObject(i) ?: continue
+                val label = a.optString("label").trim()
+                if (label.isBlank()) continue
+                add(TurnAction(label, a.optString("action").ifBlank { null }))
+            }
+        }
+        return Turn(ask, actions, o.optBoolean("blocked"))
+    }
+
+    suspend fun transcript(sessionId: String, offset: Long, before: Long? = null): TranscriptPage {
+        val query = if (before != null) "before=$before&limit=300" else "offset=$offset&limit=300"
+        val text = call("GET", "/api/sessions/$sessionId/transcript?$query")
         val o = JSONObject(text)
         val arr = o.optJSONArray("entries") ?: JSONArray()
         val entries = buildList {
@@ -156,12 +249,23 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     type = type,
                                     name = b.optString("name").ifBlank { null },
                                     text = b.optString("text"),
+                                    id = b.optString("id").ifBlank { null },
+                                    desc = b.optString("desc").ifBlank { null },
+                                    plan = parsePlan(b.optJSONObject("plan")),
+                                    ask = parseAsk(b.optJSONObject("ask")),
+                                    turn = parseTurn(b.optJSONObject("turn")),
                                 )
                             )
                         }
                     }
                 }.ifEmpty {
-                    if (flat.isNotBlank()) listOf(TranscriptBlock("text", null, flat)) else emptyList()
+                    // Only an older bridge omits `blocks`; a current one sends
+                    // an empty list for entries whose plan calls were hidden.
+                    if (blocksArr == null && flat.isNotBlank()) {
+                        listOf(TranscriptBlock("text", null, flat))
+                    } else {
+                        emptyList()
+                    }
                 }
                 add(
                     TranscriptEntry(
@@ -175,7 +279,12 @@ class BridgeClient(baseUrl: String, private val token: String) {
                 )
             }
         }
-        return TranscriptPage(entries, o.optLong("nextOffset"))
+        return TranscriptPage(
+            entries = entries,
+            nextOffset = o.optLong("nextOffset"),
+            plan = parsePlan(o.optJSONObject("plan")),
+            beforeOffset = if (o.has("beforeOffset")) o.optLong("beforeOffset", -1) else -1,
+        )
     }
 
     suspend fun send(sessionId: String, text: String) {

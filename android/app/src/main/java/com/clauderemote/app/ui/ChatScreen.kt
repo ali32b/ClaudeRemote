@@ -1,9 +1,12 @@
 package com.clauderemote.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,7 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -29,6 +32,14 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,15 +47,20 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -63,9 +79,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
+import com.clauderemote.app.data.Ask
+import com.clauderemote.app.data.AskQuestion
+import com.clauderemote.app.data.Plan
+import com.clauderemote.app.data.PlanItem
 import com.clauderemote.app.data.Session
-import com.clauderemote.app.data.TranscriptBlock
 import com.clauderemote.app.data.TranscriptEntry
+import com.clauderemote.app.data.Turn
 import com.clauderemote.app.ui.theme.Accent
 import com.clauderemote.app.ui.theme.Amber
 import com.clauderemote.app.ui.theme.Ink
@@ -78,18 +98,43 @@ import com.clauderemote.app.ui.theme.Rose
 import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
 import com.clauderemote.app.ui.theme.Violet
+import kotlinx.coroutines.delay
 
 @Composable
 fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val entries by vm.entries.collectAsStateWithLifecycle()
+    val plan by vm.plan.collectAsStateWithLifecycle()
     val sendError by vm.sendError.collectAsStateWithLifecycle()
     val sendNotice by vm.sendNotice.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+    val timeline = remember(entries) { buildTimeline(entries) }
 
     LaunchedEffect(session.sessionId) { vm.openChat(session.sessionId) }
+
+    // Follow new entries only while the reader is at the bottom, the way the
+    // Code tab behaves. Scrolling up pins the view; returning to the bottom
+    // resumes the live follow.
+    val readingHistory by listState.interactionSource.collectIsDraggedAsState()
+    var follow by remember { mutableStateOf(true) }
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            info.totalItemsCount == 0 || (last != null && last.index >= info.totalItemsCount - 1)
+        }
+    }
+    LaunchedEffect(readingHistory) { if (readingHistory) follow = false }
+    LaunchedEffect(atBottom) { if (atBottom) follow = true }
     LaunchedEffect(entries.size) {
-        if (entries.isNotEmpty()) listState.animateScrollToItem(entries.lastIndex)
+        if (follow && timeline.isNotEmpty()) listState.animateScrollToItem(timeline.lastIndex)
+    }
+
+    // Pulling down at the top loads one page of older history, like scrolling
+    // back through the Code tab. Every fresh drag there asks for the next page.
+    LaunchedEffect(listState) {
+        snapshotFlow { readingHistory to listState.firstVisibleItemIndex }
+            .collect { (reading, index) -> if (reading && index == 0) vm.loadOlder() }
     }
 
     val send = {
@@ -111,34 +156,19 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 .systemBarsPadding()
                 .imePadding()
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = onBack) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
-                        tint = TextHi,
-                    )
-                }
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        session.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = TextHi,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    val busy = session.status == "busy"
-                    Text(
-                        if (busy) "working…" else "idle",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (busy) Amber else Mint,
-                    )
-                }
+            ChatTopBar(session, onBack)
+
+            // Once every item is checked off the checklist disappears, the way
+            // the Code tab's task list does; a new plan brings it back.
+            plan?.takeIf { current ->
+                current.items.isNotEmpty() && current.items.any { it.status != "completed" }
+            }?.let { current ->
+                PlanCard(
+                    plan = current,
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp),
+                )
             }
 
             LazyColumn(
@@ -146,10 +176,10 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                if (entries.isEmpty()) {
+                if (timeline.isEmpty()) {
                     item {
                         Text(
                             "No messages yet — say hello to the session.",
@@ -162,7 +192,20 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                         )
                     }
                 }
-                items(entries) { entry -> MessageRow(entry) }
+                itemsIndexed(timeline, key = { _, row -> row.key }) { index, row ->
+                    when (row) {
+                        is TimelineRow.Message -> MessageRow(row)
+                        is TimelineRow.Activity -> ActivityGroup(
+                            steps = row.steps,
+                            live = index == timeline.lastIndex && session.status == "busy",
+                        )
+                        is TimelineRow.Question -> QuestionCard(
+                            row = row,
+                            live = index == timeline.lastIndex && session.status == "busy",
+                            onAnswer = { label -> vm.send(label) },
+                        )
+                    }
+                }
             }
 
             val err = sendError
@@ -191,46 +234,724 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
 }
 
 @Composable
-private fun MessageRow(entry: TranscriptEntry) {
-    val blocks = entry.blocks
-    // The engine stores tool results as separate `user` turns; they are part of
-    // Claude's work, not prompts typed by the user, so they get no "You" card.
-    val toolOnly = blocks.isNotEmpty() &&
-        blocks.all { it.type == "tool_use" || it.type == "tool_result" }
-    val isUser = entry.role == "user" && !toolOnly
+private fun ChatTopBar(session: Session, onBack: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        IconButton(onClick = onBack) {
+            Icon(
+                Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back",
+                tint = TextHi,
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Text(
+                session.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextHi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val busy = session.status == "busy"
+            Text(
+                if (busy) "working…" else "idle",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (busy) Amber else Mint,
+            )
+        }
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * The Code tab's task list: one live checklist, fed by the engine's
+ * update_plan calls and cached by the bridge. Completed items get a check,
+ * the running item a spinner, the rest an empty circle.
+ * ------------------------------------------------------------------------- */
+
+@Composable
+private fun PlanCard(plan: Plan, modifier: Modifier = Modifier) {
+    var expanded by rememberSaveable { mutableStateOf(true) }
+    val done = plan.items.count { it.status == "completed" }
+    val active = plan.items.any { it.status == "in_progress" }
+
+    Column(
+        modifier
+            .fillMaxWidth()
+            .background(InkSurface, RoundedCornerShape(14.dp))
+            .border(1.dp, Line, RoundedCornerShape(14.dp))
+            .animateContentSize()
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Task list",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (active) Amber else TextLo,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "$done/${plan.items.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextLo,
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = TextLo,
+                modifier = Modifier.size(17.dp),
+            )
+        }
+        AnimatedVisibility(expanded) {
+            Column(
+                Modifier.padding(start = 12.dp, end = 12.dp, bottom = 11.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                plan.items.forEach { PlanItemRow(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlanItemRow(item: PlanItem) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Box(
+            Modifier
+                .padding(top = 2.dp)
+                .size(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            when (item.status) {
+                "completed" -> Box(
+                    Modifier
+                        .size(15.dp)
+                        .background(Mint, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        Icons.Filled.Done,
+                        contentDescription = "Done",
+                        tint = Ink,
+                        modifier = Modifier.size(11.dp),
+                    )
+                }
+                "in_progress" -> CircularProgressIndicator(
+                    modifier = Modifier.size(13.dp),
+                    strokeWidth = 1.6.dp,
+                    color = Amber,
+                )
+                else -> Box(
+                    Modifier
+                        .size(13.dp)
+                        .border(1.4.dp, Line, CircleShape)
+                )
+            }
+        }
+        Spacer(Modifier.width(9.dp))
+        Text(
+            item.content,
+            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp),
+            color = when (item.status) {
+                "completed" -> TextLo.copy(alpha = 0.7f)
+                "in_progress" -> TextHi
+                else -> TextLo
+            },
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Questions, the way the Code tab draws them: the question and its options,
+ * with the answer once there is one. A turn-wrap-up question keeps tappable
+ * buttons; answering sends the label to the session, exactly like typing it.
+ * ------------------------------------------------------------------------- */
+
+@Composable
+private fun QuestionCard(
+    row: TimelineRow.Question,
+    live: Boolean,
+    onAnswer: (String) -> Unit,
+) {
+    var sent by remember(row.id) { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(InkSurface, RoundedCornerShape(14.dp))
+            .border(1.dp, Accent.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                if (live && row.answer == null && row.turn != null) "Waiting for you" else "Question",
+                style = MaterialTheme.typography.labelMedium,
+                color = Accent,
+            )
+            Spacer(Modifier.weight(1f))
+            row.ts?.let {
+                Text(
+                    formatTime(it),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.55f),
+                )
+            }
+        }
+
+        row.ask?.questions?.forEach { q -> AskQuestionBody(q, row.answer) }
+
+        row.turn?.let { turn ->
+            Text(
+                turn.ask,
+                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                color = TextHi,
+            )
+            if (turn.actions.isNotEmpty()) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    turn.actions.forEachIndexed { index, action ->
+                        val primary = index == 0 && !sent
+                        Box(
+                            Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(
+                                    if (primary) {
+                                        Brush.linearGradient(listOf(Accent, Violet))
+                                    } else {
+                                        Brush.linearGradient(listOf(Line, Line))
+                                    }
+                                )
+                                .clickable(enabled = !sent) {
+                                    sent = true
+                                    onAnswer(action.label)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                        ) {
+                            Text(
+                                action.label,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (primary) Ink else TextHi,
+                            )
+                        }
+                    }
+                }
+                if (sent) {
+                    Text(
+                        "Sent to the session",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Mint,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AskQuestionBody(q: AskQuestion, answer: String?) {
+    val values = remember(answer) { answerPairs(answer) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        q.header?.let {
+            Text(
+                it.uppercase(),
+                style = MaterialTheme.typography.labelSmall,
+                color = Accent,
+                modifier = Modifier
+                    .background(Accent.copy(alpha = 0.12f), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+        }
+        Text(
+            q.question,
+            style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+            color = TextHi,
+        )
+        q.options.forEach { option ->
+            val selected = values.any { it == option.label }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier
+                        .padding(top = 2.dp)
+                        .size(15.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (selected) {
+                        Box(
+                            Modifier
+                                .size(15.dp)
+                                .background(Accent, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(6.dp)
+                                    .background(Ink, CircleShape)
+                            )
+                        }
+                    } else {
+                        Box(
+                            Modifier
+                                .size(13.dp)
+                                .border(1.3.dp, Line, CircleShape)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(9.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        option.label,
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                            textDirection = TextDirection.Content,
+                        ),
+                        color = if (selected) TextHi else TextLo,
+                    )
+                    option.description?.let {
+                        Text(
+                            it,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                textDirection = TextDirection.Content,
+                            ),
+                            color = TextLo.copy(alpha = 0.7f),
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        answerDisplay(answer, values)?.let { shown ->
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Text(
+                    "Answer",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Mint,
+                    modifier = Modifier
+                        .background(Mint.copy(alpha = 0.12f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    shown,
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        textDirection = TextDirection.Content,
+                    ),
+                    color = TextHi,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+    }
+}
+
+/** The tool result of an answered question reads: The user answered: "Q"="A". */
+private fun answerPairs(answer: String?): List<String> {
+    if (answer == null) return emptyList()
+    return Regex("\"([^\"]+)\"=\"([^\"]*)\"")
+        .findAll(answer)
+        .map { it.groupValues[2].trim() }
+        .filter { it.isNotBlank() }
+        .toList()
+}
+
+private fun answerDisplay(answer: String?, values: List<String>): String? {
+    if (answer.isNullOrBlank()) return null
+    if (values.isNotEmpty()) return values.joinToString(" · ")
+    val trimmed = answer.trim()
+    return trimmed.take(400)
+}
+
+/* ---------------------------------------------------------------------------
+ * Tool activity, grouped the way the Code tab groups it: one collapsible row
+ * ("Editing remote-access.md · 50m 13s") over a run of tool calls and results.
+ * Each step inside the group opens in turn, so a long run stays one quiet
+ * block that can still be read down to the tool and its output.
+ * ------------------------------------------------------------------------- */
+
+private sealed interface TimelineRow {
+    val key: String
+
+    data class Message(
+        override val key: String,
+        val role: String,
+        val isMeta: Boolean,
+        val ts: String?,
+        val text: String,
+    ) : TimelineRow
+
+    data class Activity(override val key: String, val steps: List<Step>) : TimelineRow
+
+    data class Question(
+        override val key: String,
+        val id: String?,
+        val ask: Ask?,
+        val turn: Turn?,
+        val answer: String?,
+        val ts: String?,
+    ) : TimelineRow
+}
+
+private data class Step(
+    val id: String?,
+    val name: String?,
+    val summary: String,
+    val desc: String?,
+    val result: String?,
+    val ts: String?,
+)
+
+private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
+    val rows = mutableListOf<TimelineRow>()
+    var steps = mutableListOf<Step>()
+    val planIds = HashSet<String>()
+    val questionAt = HashMap<String, Int>()
+    // A transcript can repeat a tool id (retries, compaction); keys must still
+    // be unique or the lazy list refuses to lay out.
+    val usedKeys = HashSet<String>()
+    fun freshKey(base: String): String {
+        var key = base
+        var n = 2
+        while (!usedKeys.add(key)) {
+            key = "$base#$n"
+            n++
+        }
+        return key
+    }
+
+    fun flush() {
+        if (steps.isNotEmpty()) {
+            // Key on the newest step: when a page of older history is prepended
+            // it extends this group at its front, and the key must not change.
+            val last = steps.last()
+            rows.add(
+                TimelineRow.Activity(
+                    freshKey(last.id ?: "act-${rows.size}"),
+                    steps.toList(),
+                )
+            )
+            steps = mutableListOf()
+        }
+    }
+
+    for (entry in entries) {
+        val base = entry.uuid.ifBlank { entry.ts ?: "entry" }
+        entry.blocks.forEachIndexed { bi, block ->
+            when (block.type) {
+                "text" -> if (block.text.isNotBlank()) {
+                    flush()
+                    rows.add(
+                        TimelineRow.Message(
+                            key = freshKey("$base:t$bi"),
+                            role = entry.role,
+                            isMeta = entry.isMeta,
+                            ts = entry.ts,
+                            text = block.text,
+                        )
+                    )
+                }
+                "tool_use" -> {
+                    when {
+                        block.plan != null -> block.id?.let { planIds.add(it) }
+                        block.ask != null || block.turn != null -> {
+                            flush()
+                            block.id?.let { questionAt[it] = rows.size }
+                            rows.add(
+                                TimelineRow.Question(
+                                    key = freshKey(block.id ?: "$base:q$bi"),
+                                    id = block.id,
+                                    ask = block.ask,
+                                    turn = block.turn,
+                                    answer = null,
+                                    ts = entry.ts,
+                                )
+                            )
+                        }
+                        else -> steps.add(
+                            Step(block.id, block.name, block.text, block.desc, null, entry.ts)
+                        )
+                    }
+                }
+                "tool_result" -> {
+                    val at = block.id?.let { questionAt[it] }
+                    val question = at?.let { rows.getOrNull(it) as? TimelineRow.Question }
+                    if (question != null && at != null) {
+                        rows[at] = question.copy(answer = block.text)
+                    } else if (block.id != null && block.id in planIds) {
+                        // Plan results are hidden with the calls.
+                    } else {
+                        val index =
+                            if (block.id == null) -1 else steps.indexOfLast { it.id == block.id }
+                        if (index >= 0) {
+                            steps[index] = steps[index].copy(result = block.text)
+                        } else {
+                            steps.add(Step(block.id, null, "", null, block.text, entry.ts))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flush()
+    return rows
+}
+
+@Composable
+private fun ActivityGroup(steps: List<Step>, live: Boolean) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val latest = steps.lastOrNull { !it.name.isNullOrBlank() }
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(live) {
+        while (live) {
+            now = System.currentTimeMillis()
+            delay(1_000)
+        }
+    }
+    val duration = durationText(
+        start = steps.firstOrNull()?.ts,
+        end = steps.lastOrNull()?.ts,
+        live = live,
+        now = now,
+    )
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(InkSurface, RoundedCornerShape(12.dp))
+            .border(1.dp, Line, RoundedCornerShape(12.dp))
+            .animateContentSize()
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                actionIcon(latest?.name),
+                contentDescription = null,
+                tint = Amber,
+                modifier = Modifier.size(15.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                actionLabel(latest),
+                style = MaterialTheme.typography.labelMedium,
+                color = TextHi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (duration != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    duration,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo,
+                )
+            }
+            Spacer(Modifier.width(4.dp))
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = TextLo,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        AnimatedVisibility(expanded) {
+            Column(
+                Modifier.padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                steps.forEach { StepRow(it) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StepRow(step: Step) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Ink.copy(alpha = 0.35f), RoundedCornerShape(9.dp))
+            .clickable { expanded = !expanded }
+            .animateContentSize(),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 9.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                actionIcon(step.name),
+                contentDescription = null,
+                tint = Amber,
+                modifier = Modifier.size(13.dp),
+            )
+            Spacer(Modifier.width(7.dp))
+            Text(
+                actionLabel(step),
+                style = MaterialTheme.typography.labelMedium,
+                color = TextHi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Icon(
+                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                contentDescription = if (expanded) "Collapse" else "Expand",
+                tint = TextLo.copy(alpha = 0.7f),
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        AnimatedVisibility(expanded) {
+            Column(
+                Modifier.padding(start = 9.dp, end = 9.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (!step.name.isNullOrBlank() || step.summary.isNotBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (!step.name.isNullOrBlank()) {
+                            Text(
+                                shortToolName(step.name),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Mint,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .background(Mint.copy(alpha = 0.12f), RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        if (step.summary.isNotBlank()) {
+                            Text(
+                                step.summary,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                color = TextLo,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                step.result?.takeIf { it.isNotBlank() }?.let { result ->
+                    Text(
+                        result,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = TextLo.copy(alpha = 0.75f),
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun shortToolName(name: String): String =
+    name.substringAfterLast("__").replace('_', ' ')
+
+private fun actionIcon(name: String?): ImageVector = when (name) {
+    "Edit", "MultiEdit", "Write", "NotebookEdit" -> Icons.Filled.Edit
+    "Bash" -> Icons.Filled.PlayArrow
+    "Grep", "Glob" -> Icons.Filled.Search
+    else -> Icons.Filled.Build
+}
+
+private fun actionLabel(step: Step?): String {
+    if (step == null) return "Working"
+    val name = step.name ?: return "Working"
+    val desc = step.desc?.trim().orEmpty()
+    val target = step.summary.lineSequence().firstOrNull()?.trim().orEmpty()
+    return when (name) {
+        "Edit", "MultiEdit", "Write", "NotebookEdit" -> "Editing ${fileName(target)}"
+        "Read" -> "Reading ${fileName(target)}"
+        "Bash" -> desc.ifBlank {
+            if (target.isBlank()) "Running a command" else "Running ${target.take(46)}"
+        }
+        "Grep", "Glob" -> "Searching"
+        "WebFetch", "WebSearch" -> "Browsing the web"
+        "Task", "Agent" -> "Delegating"
+        else -> desc.ifBlank { shortToolName(name) }
+    }
+}
+
+private fun fileName(path: String): String {
+    val clean = path.trim().trim('"', '\'')
+    val name = clean.replace('\\', '/').substringAfterLast('/')
+    return name.ifBlank { "a file" }
+}
+
+private fun durationText(start: String?, end: String?, live: Boolean, now: Long): String? {
+    val from = parseTimestamp(start) ?: return null
+    val to = if (live) now else (parseTimestamp(end) ?: from)
+    val seconds = ((to - from).coerceAtLeast(0)) / 1000
+    return when {
+        seconds < 60 -> "${seconds}s"
+        seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
+        else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+    }
+}
+
+private fun parseTimestamp(iso: String?): Long? {
+    if (iso == null) return null
+    return runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrNull()
+}
+
+@Composable
+private fun MessageRow(row: TimelineRow.Message) {
+    val isUser = row.role == "user"
 
     Column(
         Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        if (!toolOnly) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                when {
+                    isUser && row.isMeta -> "Session message"
+                    isUser -> "You"
+                    row.role == "system" -> "System"
+                    else -> "Claude"
+                },
+                style = MaterialTheme.typography.labelMedium,
+                color = if (isUser) Accent else TextLo,
+            )
+            if (row.isMeta) {
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    when {
-                        isUser && entry.isMeta -> "Session message"
-                        isUser -> "You"
-                        entry.role == "system" -> "System"
-                        else -> "Claude"
-                    },
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (isUser) Accent else TextLo,
+                    "via bridge",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.6f),
                 )
-                if (entry.isMeta) {
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        "via bridge",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextLo.copy(alpha = 0.6f),
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                entry.ts?.let {
-                    Text(
-                        formatTime(it),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = TextLo.copy(alpha = 0.55f),
-                    )
-                }
+            }
+            Spacer(Modifier.weight(1f))
+            row.ts?.let {
+                Text(
+                    formatTime(it),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.55f),
+                )
             }
         }
 
@@ -243,25 +964,11 @@ private fun MessageRow(entry: TranscriptEntry) {
                     .padding(horizontal = 13.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                blocks.forEach { block -> BlockContent(block, TextHi) }
+                MarkdownBody(row.text, TextHi)
             }
         } else {
-            Column(
-                Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                blocks.forEach { block -> BlockContent(block, TextHi) }
-            }
+            MarkdownBody(row.text, TextHi)
         }
-    }
-}
-
-@Composable
-private fun BlockContent(block: TranscriptBlock, textColor: Color) {
-    when (block.type) {
-        "tool_use" -> ToolCallCard(block.name ?: "tool", block.text)
-        "tool_result" -> ToolResultCard(block.text)
-        else -> if (block.text.isNotBlank()) MarkdownBody(block.text, textColor)
     }
 }
 
@@ -394,81 +1101,6 @@ private fun CodeCard(language: String?, code: String) {
             modifier = Modifier
                 .horizontalScroll(rememberScrollState())
                 .padding(horizontal = 12.dp),
-        )
-    }
-}
-
-@Composable
-private fun ToolCallCard(name: String, summary: String) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .background(InkSurface, RoundedCornerShape(12.dp))
-            .border(1.dp, Line, RoundedCornerShape(12.dp))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            name,
-            style = MaterialTheme.typography.labelMedium,
-            color = Mint,
-            fontFamily = FontFamily.Monospace,
-            modifier = Modifier
-                .background(Mint.copy(alpha = 0.12f), RoundedCornerShape(6.dp))
-                .padding(horizontal = 7.dp, vertical = 3.dp),
-        )
-        if (summary.isNotBlank()) {
-            Spacer(Modifier.width(10.dp))
-            Text(
-                summary,
-                style = MaterialTheme.typography.labelSmall,
-                fontFamily = FontFamily.Monospace,
-                color = TextLo,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
-private fun ToolResultCard(text: String) {
-    var expanded by remember(text) { mutableStateOf(false) }
-    val lines = text.count { it == '\n' } + 1
-    val collapsible = lines > 6 || text.length > 320
-
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(Ink.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-            .border(1.dp, Line.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-            .clickable(enabled = collapsible) { expanded = !expanded }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "result",
-                style = MaterialTheme.typography.labelSmall,
-                color = TextLo.copy(alpha = 0.65f),
-            )
-            Spacer(Modifier.weight(1f))
-            if (collapsible) {
-                Text(
-                    if (expanded) "collapse" else "expand",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Accent,
-                )
-            }
-        }
-        Text(
-            text.ifBlank { "(empty)" },
-            fontFamily = FontFamily.Monospace,
-            fontSize = 12.sp,
-            lineHeight = 17.sp,
-            color = TextLo,
-            maxLines = if (expanded) Int.MAX_VALUE else 6,
-            overflow = TextOverflow.Ellipsis,
         )
     }
 }

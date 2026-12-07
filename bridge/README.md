@@ -79,6 +79,7 @@ and keeps retrying until the bridge is back. It never asks for a URL.
 | GET | `/api/sessions` | live sessions (id, name, cwd, busy/idle) |
 | GET | `/api/sessions/:id` | one session |
 | GET | `/api/sessions/:id/transcript?offset=0&limit=200` | incremental transcript tail |
+| GET | `/api/sessions/:id/transcript?before=<cursor>&limit=200` | one page of older history (backwards from a byte cursor) |
 | POST | `/api/sessions/:id/message` `{"text":"…"}` | deliver a message to the session |
 | GET | `/api/events?token=…` | SSE: `sessions` events on change, heartbeat |
 
@@ -87,13 +88,38 @@ Transcript reads are incremental: pass the returned `nextOffset` back as
 restart from `offset=0`.
 
 Each entry has a flat `text` plus typed `blocks` (`text`, `tool_use` with a
-tool `name`, or `tool_result`) so clients can render prose, code and tool calls
-the way the Code tab does.
+tool `name` and call `id`, or `tool_result`) so clients can render prose, code
+and tool calls the way the Code tab does.
+
+**Task list.** The Code tab records its checklist as repeated
+`mcp__ccd_turn__update_plan` (or `TodoWrite`) tool calls. The bridge lifts the
+items out of those calls instead of leaking them as tool cards: the newest one
+per session is returned as a top-level `plan` (`{items:[{content,status}],
+scope}`) on every transcript response, and the raw calls and their results are
+filtered out of `entries`. The first open scans a wider tail so the checklist
+appears even in a long session.
 
 To open a long session at the live end, request `offset=-1`: the newest
 `limit` entries are returned (scanned backwards from the end of the file) and
 `nextOffset` is the current file size, so the next call continues with
 `readFrom`.
+
+**Questions.** A turn's question box is recorded in the transcript too:
+
+- `mcp__ccd_turn__wrap_up` becomes a `turn` block (`{ask, actions:[{label,
+  action}], blocked}`) and is drawn as a question card with answer buttons.
+  Calls with no `ask` are internal and filtered out; the tool result text is
+  always filtered out.
+- `AskUserQuestion` becomes an `ask` block (`{questions:[{question, header,
+  multiSelect, options:[{label, description}]}]}`), drawn as the multiple-choice
+  card the Code tab shows.
+
+**Older history.** Every transcript response carries `beforeOffset`, a byte
+cursor for the page just before what it returned (`0` at the start of the
+file). Request it with `before=<cursor>` to walk backwards through a long
+session; that page also carries its own `beforeOffset`, so the calls tile the
+transcript without gaps. Task-list and wrap-up bookkeeping is updated from
+these pages too, but an older checklist never replaces the newest cached one.
 
 ## Notes
 

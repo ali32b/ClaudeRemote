@@ -1,5 +1,10 @@
 package com.clauderemote.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -7,8 +12,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
+import com.clauderemote.app.WatchService
 import com.clauderemote.app.data.Session
 
 sealed interface Route {
@@ -18,8 +25,16 @@ sealed interface Route {
 }
 
 @Composable
-fun AppRoot(vm: AppViewModel) {
+fun AppRoot(
+    vm: AppViewModel,
+    openSessionId: String? = null,
+    onSessionOpened: () -> Unit = {},
+) {
     val connectState by vm.connect.collectAsStateWithLifecycle()
+    val sessions by vm.sessions.collectAsStateWithLifecycle()
+    val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+
     // Pairing is the one-time gate. Once paired, the sessions screen stays up
     // and the connection appears and recovers on its own behind it.
     var route by remember {
@@ -30,11 +45,46 @@ fun AppRoot(vm: AppViewModel) {
         route = if (connectState.paired) Route.Sessions else Route.Connect
     }
 
+    // A tapped "finished" notification opens that session directly.
+    LaunchedEffect(openSessionId, sessions, connectState.paired) {
+        val id = openSessionId ?: return@LaunchedEffect
+        if (!connectState.paired) return@LaunchedEffect
+        val session = sessions.firstOrNull { it.sessionId == id } ?: return@LaunchedEffect
+        route = Route.Chat(session)
+        onSessionOpened()
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        vm.setNotificationsEnabled(granted)
+        if (granted) WatchService.start(context) else WatchService.stop(context)
+    }
+
+    // Start the watcher once paired. Android 13+ needs the runtime permission
+    // first; a denied request turns the bell off instead of retrying forever.
+    LaunchedEffect(connectState.paired, notifyEnabled) {
+        if (!connectState.paired || !notifyEnabled) {
+            WatchService.stop(context)
+            return@LaunchedEffect
+        }
+        val needsPermission = Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        if (needsPermission) {
+            permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            WatchService.start(context)
+        }
+    }
+
     Crossfade(targetState = route, label = "route") { current ->
         when (current) {
             Route.Connect -> ConnectScreen(vm)
             Route.Sessions -> SessionsScreen(
                 vm = vm,
+                notifyEnabled = notifyEnabled,
+                onToggleNotify = { vm.setNotificationsEnabled(!notifyEnabled) },
                 onOpen = { route = Route.Chat(it) },
                 onDisconnect = { vm.disconnect() },
             )

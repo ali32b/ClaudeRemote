@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -47,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.data.Session
+import com.clauderemote.app.ui.theme.Accent
 import com.clauderemote.app.ui.theme.Amber
 import com.clauderemote.app.ui.theme.Ink
 import com.clauderemote.app.ui.theme.InkSoft
@@ -59,7 +61,13 @@ import com.clauderemote.app.ui.theme.TextLo
 import kotlinx.coroutines.launch
 
 @Composable
-fun SessionsScreen(vm: AppViewModel, onOpen: (Session) -> Unit, onDisconnect: () -> Unit) {
+fun SessionsScreen(
+    vm: AppViewModel,
+    notifyEnabled: Boolean,
+    onToggleNotify: () -> Unit,
+    onOpen: (Session) -> Unit,
+    onDisconnect: () -> Unit,
+) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val error by vm.sessionsError.collectAsStateWithLifecycle()
     val connected by vm.connected.collectAsStateWithLifecycle()
@@ -92,6 +100,17 @@ fun SessionsScreen(vm: AppViewModel, onOpen: (Session) -> Unit, onDisconnect: ()
                 }
                 IconButton(onClick = { scope.launch { vm.refreshSessions() } }) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = TextLo)
+                }
+                IconButton(onClick = onToggleNotify) {
+                    Icon(
+                        Icons.Filled.Notifications,
+                        contentDescription = if (notifyEnabled) {
+                            "Background notifications on"
+                        } else {
+                            "Background notifications off"
+                        },
+                        tint = if (notifyEnabled) Accent else TextLo,
+                    )
                 }
                 IconButton(onClick = onDisconnect) {
                     Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "Disconnect", tint = TextLo)

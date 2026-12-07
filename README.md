@@ -10,15 +10,17 @@ account, no cloud in the middle.
 > ([`docs/protocol.md`](docs/protocol.md)), the **bridge** ([`bridge/`](bridge))
 > serves live sessions, incremental transcripts, message delivery and SSE, and
 > the **Android app** ([`android/`](android)) connects over LAN or a public
-> tunnel with a chat view in a dark Material 3 UI. **M3 in progress** — remote
-> access works through a Cloudflare quick tunnel over WARP with an
-> end-to-end-encrypted transport and two discovery channels — DuckDNS and
-> ntfy.sh — that hide the changing URL
+> tunnel. **M3 in progress** — remote access works through a Cloudflare quick
+> tunnel over WARP with an end-to-end-encrypted transport and two discovery
+> channels — DuckDNS and ntfy.sh — that hide the changing URL
 > ([`docs/remote-access.md`](docs/remote-access.md)). Pairing is one-time:
 > enter the token once and the app finds the bridge by itself, preferring your
 > LAN and falling back to the tunnel — no URL or connection mode to choose.
-> Both discovery channels and automatic LAN-first connection are verified live
-> on a Galaxy A73. QR pairing and notifications are next.
+> The chat renders like the Code tab (live task list, collapsible tool
+> activity) and a foreground watcher raises a notification when a session
+> finishes, even with the app closed. Both discovery channels, automatic
+> LAN-first reconnection and notifications are verified live on a Galaxy A73.
+> QR pairing is next.
 
 ---
 
@@ -73,6 +75,9 @@ running process, and no Claude configuration is modified.
 | Automatic URL discovery through ntfy.sh | ✅ live: the app resolved the tunnel via ntfy and listed sessions (Galaxy A73) |
 | Automatic URL discovery through DuckDNS | ✅ live: DoH TXT → decrypt → connect (Galaxy A73, Cloudflare DoH fallback) |
 | One-time pairing, automatic LAN/remote | ✅ live: launch with only the saved token; recovered from a new tunnel URL and returned to LAN by itself (Galaxy A73) |
+| Code-tab-style chat: task list + grouped tool activity | ✅ live on a real session (Galaxy A73) |
+| Nested activity, question cards, history paging, plan auto-hide | ✅ verified on this session's own transcript (Galaxy A73) |
+| Background notification when a session finishes | ✅ foreground watcher + OS notification (Galaxy A73) |
 | Reference scripts | ✅ [`scripts/`](scripts) |
 
 Try it (read-only handshake against the session that owns your shell):
@@ -98,7 +103,7 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
 | **M2 — Android app** ✅ | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); verified on a Galaxy A73 over LAN and remote |
 | **M3 — remote** 🚧 | Cloudflare quick tunnel over WARP ✅, signed + AES-256-GCM transport ✅, DuckDNS + ntfy.sh discovery ✅, one-time pairing with automatic LAN/remote reconnection ✅; QR pairing pending |
-| **M4 — hardening** | APK, autostart, notifications, docs, security review |
+| **M4 — experience** 🚧 | Code-tab-style chat (live task list, collapsible + nested tool groups, question cards, backwards history paging) ✅, background notifications ✅, autostart, release APK, security review |
 
 ## Security model
 
@@ -120,7 +125,22 @@ implementation should follow.
 
 [`android/`](android) is a Kotlin + Jetpack Compose app (Material 3, dark
 "midnight" theme): a connect screen, a live session list and a chat view that
-polls new transcript entries and sends messages through the bridge.
+polls new transcript entries and sends messages through the bridge. The chat
+mirrors the Code tab: a pinned **task list** with the same circles (done,
+running spinner, pending) that disappears once every item is checked off; each
+run of tool calls folded into one collapsible row with a label and duration
+("Editing README.md · 2m 10s") that expands to the individual steps, and each
+step expands again to the tool's output (two levels, like the Code tab); and
+the question cards the session raises — a wrap-up card with its answer buttons
+("کامیت و پوش" / "فعلاً نه") and `AskUserQuestion` multiple-choice cards. A
+long session opens at the live end and pages older history in as you scroll
+up; the list stays where you left it and stops following the live tail until
+you scroll back down.
+
+A foreground watcher service keeps the connection while the app is closed and
+raises a notification when a session stops working; tapping it opens that
+session. On Android 13+ the app asks once for the notification permission, and
+the bell in the session list turns the watcher off and on.
 
 Build a debug APK (Gradle 8.7+, JDK 17, Android SDK 34):
 
@@ -224,8 +244,10 @@ it can be repaired quickly.
 یک‌باره است: فقط توکن را وارد می‌کنید و اپ خودش بریج را پیدا می‌کند — اول
 آدرس لن، بعد تونل — و بعد از خاموش‌شدن یا جابه‌جایی بریج هم خودکار وصل
 می‌شود. URL متغیر تونل از طریق DuckDNS و ntfy.sh به‌صورت خودکار خوانده
-می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). جفت‌سازی با QR و
-نوتیفیکیشن‌ها قدم بعدی‌اند.
+می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). چت مثل خود تب
+Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)، و اگر اپ
+بسته باشد هم سرویس watcher پایان کار هر سشن را نوتیفیکیشن می‌دهد. جفت‌سازی
+با QR قدم بعدی است.
 
 **امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و
 بدنه‌ها با AES-256-GCM رمز می‌شوند، پیش‌فرض فقط-خواندنی است، و هیچ‌وقت

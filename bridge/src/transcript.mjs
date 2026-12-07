@@ -45,8 +45,94 @@ function toolSummary(input) {
   }
 }
 
+const PLAN_STATUS = new Set(['pending', 'in_progress', 'completed']);
+
+/**
+ * The Code tab shows a live task list. The engine records it as a tool call —
+ * mcp__ccd_turn__update_plan (the Code tab's plan) or TodoWrite (Claude Code's
+ * todos) — so lift the items out of the input and let the app render them as a
+ * checklist instead of an opaque tool card.
+ */
+export function planOf(name, input) {
+  if (!input || typeof input !== 'object') return null;
+  let raw = null;
+  if (name === 'mcp__ccd_turn__update_plan' && Array.isArray(input.items)) {
+    raw = input.items;
+  } else if (name === 'TodoWrite' && Array.isArray(input.todos)) {
+    raw = input.todos;
+  }
+  if (!raw) return null;
+  const items = raw
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => ({
+      content: String(item.content ?? item.activeForm ?? '').trim().slice(0, 300),
+      status: PLAN_STATUS.has(item.status) ? item.status : 'pending',
+    }))
+    .filter((item) => item.content)
+    .slice(0, 40);
+  if (!items.length) return null;
+  return {
+    items,
+    scope: typeof input.scope === 'string' ? input.scope.slice(0, 40) : null,
+  };
+}
+
+const TURN_ACTION_LABEL = {
+  commit: 'Commit changes',
+  create_pr: 'Create PR',
+  merge: 'Merge',
+  fix_ci: 'Fix CI',
+  address_comments: 'Address comments',
+  resolve_conflicts: 'Resolve conflicts',
+  verify: 'Verify',
+  archive: 'Archive',
+  new_session: 'New session',
+};
+
+/**
+ * The Code tab can interrupt a turn with a question and, while working, draws
+ * the turn-wrap-up question box (ask + action buttons). Lift both into
+ * structured data so the app can render a question card instead of a tool card.
+ */
+export function askOf(name, input) {
+  if (name !== 'AskUserQuestion' || !input || !Array.isArray(input.questions)) return null;
+  const questions = input.questions
+    .filter((q) => q && typeof q === 'object')
+    .slice(0, 4)
+    .map((q) => ({
+      question: String(q.question ?? '').trim().slice(0, 400),
+      header: typeof q.header === 'string' ? q.header.slice(0, 40) : null,
+      multiSelect: Boolean(q.multiSelect),
+      options: (Array.isArray(q.options) ? q.options : [])
+        .filter((o) => o && typeof o === 'object')
+        .slice(0, 8)
+        .map((o) => ({
+          label: String(o.label ?? '').trim().slice(0, 120),
+          description: typeof o.description === 'string' ? o.description.slice(0, 300) : null,
+        }))
+        .filter((o) => o.label),
+    }))
+    .filter((q) => q.question || q.options.length);
+  return questions.length ? { questions } : null;
+}
+
+export function turnOf(name, input) {
+  if (name !== 'mcp__ccd_turn__wrap_up' || !input || typeof input !== 'object') return null;
+  const ask = typeof input.ask === 'string' ? input.ask.trim().slice(0, 400) : '';
+  if (!ask) return null;
+  const actions = (Array.isArray(input.actions) ? input.actions : [])
+    .filter((a) => a && typeof a === 'object')
+    .slice(0, 3)
+    .map((a) => ({
+      label: String(a.label ?? TURN_ACTION_LABEL[a.action] ?? '').trim().slice(0, 60),
+      action: typeof a.action === 'string' ? a.action.slice(0, 40) : null,
+    }))
+    .filter((a) => a.label);
+  return { ask, actions, blocked: Boolean(input.blocked) };
+}
+
 /** Turn a message's content into typed blocks the app can render like the Code tab. */
-function blocksOf(content) {
+export function blocksOf(content) {
   if (typeof content === 'string') {
     return content ? [{ type: 'text', name: null, text: content.slice(0, MAX_TEXT) }] : [];
   }
@@ -57,13 +143,30 @@ function blocksOf(content) {
     if (block.type === 'text' && block.text) {
       blocks.push({ type: 'text', name: null, text: block.text.slice(0, MAX_TEXT) });
     } else if (block.type === 'tool_use') {
+      const plan = planOf(block.name, block.input);
+      const ask = askOf(block.name, block.input);
+      const turn = turnOf(block.name, block.input);
+      const desc =
+        block.input && typeof block.input === 'object' && typeof block.input.description === 'string'
+          ? block.input.description.slice(0, 200)
+          : null;
       blocks.push({
         type: 'tool_use',
+        id: block.id ?? null,
         name: block.name ?? 'tool',
-        text: toolSummary(block.input),
+        text: plan ? 'Task list' : ask || turn ? 'Question' : toolSummary(block.input),
+        ...(desc ? { desc } : {}),
+        ...(plan ? { plan } : {}),
+        ...(ask ? { ask } : {}),
+        ...(turn ? { turn } : {}),
       });
     } else if (block.type === 'tool_result') {
-      blocks.push({ type: 'tool_result', name: null, text: resultText(block.content).slice(0, MAX_TEXT) });
+      blocks.push({
+        type: 'tool_result',
+        id: block.tool_use_id ?? null,
+        name: null,
+        text: resultText(block.content).slice(0, MAX_TEXT),
+      });
     } else if (block.type === 'image') {
       blocks.push({ type: 'text', name: null, text: '[image]' });
     }
@@ -71,15 +174,20 @@ function blocksOf(content) {
   return blocks;
 }
 
+/** Flat text of a block list; kept in sync when the server filters blocks out. */
+export function textOf(blocks) {
+  return blocks
+    .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : `[result] ${b.text}`))
+    .join('\n')
+    .slice(0, MAX_TEXT);
+}
+
 function compact(o) {
   if (!o || typeof o !== 'object') return null;
   if (o.type !== 'user' && o.type !== 'assistant' && o.type !== 'system') return null;
   if (o.isMeta && o.type === 'system') return null;
   const blocks = blocksOf(o.message?.content);
-  const text = blocks
-    .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : `[result] ${b.text}`))
-    .join('\n')
-    .slice(0, MAX_TEXT);
+  const text = textOf(blocks);
   if (!text) return null;
   return {
     uuid: o.uuid ?? null,
@@ -121,15 +229,27 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
   }
 
   let text = buf.toString('utf8');
+  let startOffset = start;
   if (start > 0) {
     const firstNl = text.indexOf('\n');
-    text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
+    if (firstNl >= 0) {
+      startOffset = start + Buffer.byteLength(text.slice(0, firstNl + 1), 'utf8');
+      text = text.slice(firstNl + 1);
+    } else {
+      startOffset = size;
+      text = '';
+    }
   }
   const lines = text.split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
 
+  const kept = lines.slice(-limit);
+  const droppedBytes = lines
+    .slice(0, Math.max(0, lines.length - limit))
+    .reduce((n, line) => n + Buffer.byteLength(line, 'utf8') + 1, 0);
+
   const entries = [];
-  for (const line of lines.slice(-limit)) {
+  for (const line of kept) {
     if (!line.trim()) continue;
     try {
       const e = compact(JSON.parse(line));
@@ -138,7 +258,71 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
       /* skip malformed line */
     }
   }
-  return { entries, nextOffset: size, size };
+  // startOffset points at the first byte of the oldest kept entry, so a client
+  // can page backwards from it.
+  return { entries, nextOffset: size, size, startOffset: startOffset + droppedBytes };
+}
+
+/**
+ * Read the page just before `before` (a byte offset returned by readTail() or
+ * a previous readBefore()). Scans backwards so a long transcript can be walked
+ * from the live end to its first message.
+ */
+export function readBefore(file, before, limit = 200, maxBytes = 8 * 1024 * 1024) {
+  const stat = fs.statSync(file);
+  const size = stat.size;
+  const end = Math.min(before > 0 ? before : size, size);
+  if (end <= 0) return { entries: [], beforeOffset: 0, size };
+
+  const chunk = 256 * 1024;
+  let start = Math.max(0, end - chunk);
+  let buf = null;
+  const fd = fs.openSync(file, 'r');
+  try {
+    for (;;) {
+      const len = end - start;
+      buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, start);
+      const newlines = buf.toString('utf8').split('\n').length - 1;
+      if (start === 0 || newlines > limit || end - start >= maxBytes) break;
+      start = Math.max(0, start - chunk * 2);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let text = buf.toString('utf8');
+  let startOffset = start;
+  if (start > 0) {
+    const firstNl = text.indexOf('\n');
+    if (firstNl < 0) return { entries: [], beforeOffset: 0, size };
+    startOffset = start + Buffer.byteLength(text.slice(0, firstNl + 1), 'utf8');
+    text = text.slice(firstNl + 1);
+  }
+  // `before` is a line boundary, but guard against a partially written tail.
+  if (text.length && !text.endsWith('\n')) {
+    const lastNl = text.lastIndexOf('\n');
+    text = lastNl >= 0 ? text.slice(0, lastNl + 1) : '';
+  }
+  const lines = text.split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+  const kept = lines.slice(-limit);
+  const droppedBytes = lines
+    .slice(0, Math.max(0, lines.length - limit))
+    .reduce((n, line) => n + Buffer.byteLength(line, 'utf8') + 1, 0);
+
+  const entries = [];
+  for (const line of kept) {
+    if (!line.trim()) continue;
+    try {
+      const e = compact(JSON.parse(line));
+      if (e) entries.push(e);
+    } catch {
+      /* skip malformed line */
+    }
+  }
+  return { entries, beforeOffset: startOffset + droppedBytes, size };
 }
 
 /**

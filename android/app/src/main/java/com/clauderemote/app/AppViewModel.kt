@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
+import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
@@ -57,6 +58,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
 
+    private val _plan = MutableStateFlow<Plan?>(null)
+    val plan: StateFlow<Plan?> = _plan.asStateFlow()
+
+    private val _notify = MutableStateFlow(prefs.getBoolean("notify", true))
+    val notify: StateFlow<Boolean> = _notify.asStateFlow()
+
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
 
@@ -70,6 +77,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var noticeJob: Job? = null
     private var lanProbeJob: Job? = null
     private var offset = 0L
+    private var beforeOffset = -1L
+    private var loadingOlder = false
     private var openSessionId: String? = null
     private var activeRemote = false
     private var lastResolveAt = 0L
@@ -335,12 +344,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return if (legacy != null && Discovery.isLanUrl(legacy)) listOf(legacy) else emptyList()
     }
 
+    /**
+     * Background notifications are opt-out. The watcher service reads the same
+     * preferences, so it keeps working while this screen is closed.
+     */
+    fun setNotificationsEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("notify", enabled).apply()
+        _notify.value = enabled
+    }
+
     fun openChat(sessionId: String) {
         openSessionId = sessionId
         _entries.value = emptyList()
+        _plan.value = null
         // -1 asks the bridge for the newest entries, so a long transcript opens
         // at the live end instead of replaying from the first message.
         offset = -1
+        beforeOffset = -1
+        loadingOlder = false
         _sendError.value = null
         _sendNotice.value = null
         chatJob?.cancel()
@@ -353,14 +374,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         _entries.value = emptyList()
                     } else {
                         if (page.entries.isNotEmpty()) {
-                            val known = _entries.value.mapTo(HashSet()) { it.uuid }
-                            _entries.value = _entries.value + page.entries.filter { it.uuid !in known }
+                            val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
+                            val fresh = HashSet<String>()
+                            val added = page.entries.filter {
+                                val key = entryKey(it)
+                                key !in known && fresh.add(key)
+                            }
+                            if (added.isNotEmpty()) _entries.value = _entries.value + added
                         }
                         offset = page.nextOffset
                     }
+                    if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
+                    page.plan?.let { _plan.value = it }
                 }
                 delay(1_500)
             }
+        }
+    }
+
+    /**
+     * One page of older history, for when the reader scrolls to the top of the
+     * chat. Entries are prepended; the list keeps its place because rows have
+     * stable keys.
+     */
+    fun loadOlder() {
+        val c = client ?: return
+        val sessionId = openSessionId ?: return
+        val cursor = beforeOffset
+        if (loadingOlder || cursor <= 0) return
+        loadingOlder = true
+        viewModelScope.launch {
+            runCatching { c.transcript(sessionId, offset = 0, before = cursor) }
+                .onSuccess { page ->
+                    if (openSessionId != sessionId) return@onSuccess
+                    val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
+                    val fresh = HashSet<String>()
+                    val older = page.entries.filter {
+                        val key = entryKey(it)
+                        key !in known && fresh.add(key)
+                    }
+                    if (older.isNotEmpty()) _entries.value = older + _entries.value
+                    beforeOffset = if (page.beforeOffset >= 0) page.beforeOffset else 0
+                }
+            loadingOlder = false
         }
     }
 
@@ -395,6 +451,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun dismissSendError() {
         _sendError.value = null
     }
+
+    /** A transcript line's identity; repeated lines must not become two rows. */
+    private fun entryKey(entry: TranscriptEntry): String =
+        entry.uuid.ifBlank { "${entry.ts}|${entry.text.take(160)}" }
 
     private companion object {
         const val RETRY_MS = 12_000L

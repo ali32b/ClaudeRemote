@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
-import { transcriptPathFor, readFrom, readTail } from './transcript.mjs';
+import { transcriptPathFor, readFrom, readTail, readBefore, textOf } from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 
@@ -66,6 +66,91 @@ export function startServer(config, log = console) {
   const keys = deriveKeys(config.token);
   let lastSnapshot = '';
   let closed = false;
+  // The Code tab's task list is recorded as repeated update_plan calls. Keep
+  // the newest one per session and hide the raw calls from the transcript, so
+  // the app can show one live checklist instead of hundreds of tool cards.
+  const plans = new Map();
+  const planCallIds = new Map();
+  // The turn-wrap-up tool records its question box too. A question stays in
+  // the transcript (the app draws it as a card); its result text is noise, and
+  // recap-only calls are internal and drop out entirely.
+  const turnResultIds = new Map();
+  const turnHiddenIds = new Map();
+
+  function noteTurns(sessionId, entries) {
+    let resultIds = turnResultIds.get(sessionId);
+    let hiddenIds = turnHiddenIds.get(sessionId);
+    for (const e of entries) {
+      for (const b of e.blocks ?? []) {
+        if (b.type !== 'tool_use' || b.name !== 'mcp__ccd_turn__wrap_up' || !b.id) continue;
+        if (!resultIds) {
+          resultIds = new Set();
+          turnResultIds.set(sessionId, resultIds);
+        }
+        resultIds.add(b.id);
+        if (!b.turn) {
+          if (!hiddenIds) {
+            hiddenIds = new Set();
+            turnHiddenIds.set(sessionId, hiddenIds);
+          }
+          hiddenIds.add(b.id);
+        }
+      }
+    }
+  }
+
+  function hideTurnCalls(sessionId, entries) {
+    const resultIds = turnResultIds.get(sessionId);
+    const hiddenIds = turnHiddenIds.get(sessionId);
+    if (!resultIds?.size) return entries;
+    return entries.map((e) => {
+      const blocks = (e.blocks ?? []).filter(
+        (b) =>
+          !(b.type === 'tool_result' && b.id && resultIds.has(b.id)) &&
+          !(b.type === 'tool_use' && b.id && hiddenIds?.has(b.id)),
+      );
+      return blocks.length === (e.blocks ?? []).length
+        ? e
+        : { ...e, blocks, text: textOf(blocks) };
+    });
+  }
+
+  function notePlans(sessionId, entries, keepNewest = false) {
+    let latest = null;
+    let ids = planCallIds.get(sessionId);
+    for (const e of entries) {
+      for (const b of e.blocks ?? []) {
+        if (b.type === 'tool_use' && b.plan) {
+          latest = { ...b.plan, ts: e.ts ?? null };
+          if (!ids) {
+            ids = new Set();
+            planCallIds.set(sessionId, ids);
+          }
+          if (b.id) ids.add(b.id);
+        }
+      }
+    }
+    // Backwards pages may hold an older checklist; only collect its call ids,
+    // never let it replace the newest plan already cached.
+    if (latest && !(keepNewest && plans.has(sessionId))) plans.set(sessionId, latest);
+  }
+
+  function hidePlanCalls(sessionId, entries) {
+    const ids = planCallIds.get(sessionId);
+    if (!ids?.size) return entries;
+    return entries.map((e) => {
+      const blocks = (e.blocks ?? []).filter(
+        (b) =>
+          !(b.type === 'tool_use' && b.plan) &&
+          !(b.type === 'tool_result' && b.id && ids.has(b.id)),
+      );
+      // Keep the flat text consistent too: older clients fall back to it when
+      // the block list is empty, and it must not leak the hidden plan calls.
+      return blocks.length === (e.blocks ?? []).length
+        ? e
+        : { ...e, blocks, text: textOf(blocks) };
+    });
+  }
 
   function snapshot() {
     return JSON.stringify({ sessions: listSessions(config.claudeDir) });
@@ -177,15 +262,49 @@ export function startServer(config, log = console) {
         }
         const offset = Number(url.searchParams.get('offset') ?? '0');
         const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
+        const before = Number(url.searchParams.get('before') ?? '0');
+        if (Number.isFinite(before) && before > 0) {
+          // One page of older history, walking back from a cursor the client
+          // got with an earlier response.
+          const page = readBefore(file, before, limit);
+          notePlans(sessionId, page.entries, true);
+          noteTurns(sessionId, page.entries);
+          sendJson(res, 200, {
+            entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, page.entries)),
+            beforeOffset: page.beforeOffset,
+            size: page.size,
+            plan: null,
+          });
+          return;
+        }
         if (Number.isFinite(offset) && offset < 0) {
           // Negative offset = "open at the live end": return the newest entries.
           const tail = readTail(file, limit);
-          sendJson(res, 200, tail);
+          // A first open may start after the newest plan call; scan a wider
+          // tail once so the checklist appears even in a long session.
+          if (!plans.has(sessionId) && limit < 1200) {
+            notePlans(sessionId, readTail(file, 1200).entries);
+          }
+          notePlans(sessionId, tail.entries);
+          noteTurns(sessionId, tail.entries);
+          sendJson(res, 200, {
+            ...tail,
+            beforeOffset: tail.startOffset,
+            entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, tail.entries)),
+            plan: plans.get(sessionId) ?? null,
+          });
           return;
         }
         const { entries, nextOffset, size } = readFrom(file, Number.isFinite(offset) ? offset : 0);
+        notePlans(sessionId, entries);
+        noteTurns(sessionId, entries);
         const sliced = entries.length > limit ? entries.slice(-limit) : entries;
-        sendJson(res, 200, { entries: sliced, nextOffset, size });
+        sendJson(res, 200, {
+          entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, sliced)),
+          nextOffset,
+          size,
+          plan: plans.get(sessionId) ?? null,
+        });
         return;
       }
 
