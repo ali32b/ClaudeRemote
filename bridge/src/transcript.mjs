@@ -29,7 +29,17 @@ export function transcriptPathFor(claudeDir, session) {
 function resultText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.map((x) => (typeof x === 'string' ? x : x?.text ?? '')).join('');
+  return content
+    .map((x) =>
+      typeof x === 'string'
+        ? x
+        : x && x.type === 'image'
+          // A screenshot result has no text; say so instead of showing a
+          // silently empty step on the phone.
+          ? '[image]'
+          : (x?.text ?? ''),
+    )
+    .join('');
 }
 
 function toolSummary(input) {

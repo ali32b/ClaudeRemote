@@ -30,6 +30,13 @@ data class ConnectState(
     val error: String? = null,
 )
 
+/**
+ * A send result shown above the composer. `held` means Claude Code parked the
+ * prompt for cross-session review; it is drawn in amber so it does not read as
+ * a success.
+ */
+data class SendNotice(val text: String, val held: Boolean)
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("claude-remote", Context.MODE_PRIVATE)
@@ -68,8 +75,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
 
-    private val _sendNotice = MutableStateFlow<String?>(null)
-    val sendNotice: StateFlow<String?> = _sendNotice.asStateFlow()
+    private val _sendNotice = MutableStateFlow<SendNotice?>(null)
+    val sendNotice: StateFlow<SendNotice?> = _sendNotice.asStateFlow()
 
     /**
      * The open session's cross-session delivery policy, learned from the
@@ -92,6 +99,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var activeRemote = false
     private var lastResolveAt = 0L
     private var lastLanProbeAt = 0L
+    /** False while no activity is visible; the fast poll loops are stopped. */
+    private var uiVisible = true
 
     init {
         knownLan.addAll(loadLan())
@@ -269,10 +278,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _connected.value = true
         if (!activeRemote) rememberLan(url)
         startSessionPolling()
+        // A chat left open across a reconnect resumes its own polling too.
+        if (uiVisible && chatJob?.isActive != true) {
+            openSessionId?.let { startChatPolling(it) }
+        }
     }
 
     private fun startSessionPolling() {
         pollJob?.cancel()
+        // The screen may have gone away while a connection was being adopted;
+        // the background watcher owns polling then, not this view model.
+        if (!uiVisible) return
         pollJob = viewModelScope.launch {
             while (true) {
                 refreshSessions()
@@ -362,6 +378,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _notify.value = enabled
     }
 
+    /**
+     * The activity tells us when it is no longer visible. Its fast poll loops
+     * are pure waste there — the foreground watcher owns background updates at
+     * a much slower cadence — so pause them and resume on return. Background
+     * notifications keep working; only this screen's polling stops.
+     */
+    fun setUiVisible(visible: Boolean) {
+        if (visible == uiVisible) return
+        uiVisible = visible
+        if (!visible) {
+            pollJob?.cancel()
+            chatJob?.cancel()
+            lanProbeJob?.cancel()
+            if (!_connected.value) connectionJob?.cancel()
+            return
+        }
+        if (_connect.value.paired && !_connected.value) startConnectionLoop()
+        if (client != null) {
+            startSessionPolling()
+            openSessionId?.let { startChatPolling(it) }
+        }
+    }
+
     fun openChat(sessionId: String) {
         openSessionId = sessionId
         _entries.value = emptyList()
@@ -374,7 +413,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         loadingOlder = false
         _sendError.value = null
         _sendNotice.value = null
+        startChatPolling(sessionId)
+    }
+
+    /**
+     * The transcript poll loop for the open chat. Split from [openChat] so a
+     * return from the background resumes polling without discarding the
+     * reader's place; the offset continues where the last page ended.
+     */
+    private fun startChatPolling(sessionId: String) {
         chatJob?.cancel()
+        if (!uiVisible) return
         chatJob = viewModelScope.launch {
             while (true) {
                 val c = client ?: break
@@ -452,10 +501,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // silently disappears.
                     val held = result.delivery != "direct"
                     _sendNotice.value = if (held) {
-                        "Sent, but Claude Code is holding this message for cross-session review. " +
-                            "Turn on auto-delivery below, or press Deliver in Claude Desktop."
+                        SendNotice(
+                            "Sent, but Claude Code is holding this message for " +
+                                "cross-session review. Turn on auto-delivery below, or " +
+                                "press Deliver in Claude Desktop.",
+                            held = true,
+                        )
                     } else {
-                        "Delivered to the session."
+                        SendNotice("Delivered to the session.", held = false)
                     }
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
@@ -480,11 +533,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { c.enablePeerInbound(sessionId) }
                 .onSuccess { policy ->
                     if (policy != null) _inbound.value = policy
-                    _sendNotice.value = if (policy?.autoDelivery == true) {
-                        "Auto-delivery is on — messages now go straight to the session."
-                    } else {
-                        "The setting was written, but a higher-priority policy still holds messages."
-                    }
+                    val on = policy?.autoDelivery == true
+                    _sendNotice.value = SendNotice(
+                        if (on) {
+                            "Auto-delivery is on — messages now go straight to the session."
+                        } else {
+                            "The setting was written, but a higher-priority policy still holds messages."
+                        },
+                        held = !on,
+                    )
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
                         delay(12_000)

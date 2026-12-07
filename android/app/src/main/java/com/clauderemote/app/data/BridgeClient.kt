@@ -3,13 +3,11 @@ package com.clauderemote.app.data
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.concurrent.TimeUnit
 
 data class Session(
     val sessionId: String,
@@ -106,17 +104,10 @@ enum class ProbeResult { Ok, Unauthorized, Unreachable }
 class BridgeClient(baseUrl: String, private val token: String) {
 
     private val root = baseUrl.trim().trimEnd('/')
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .build()
-
-    // Candidate probes fail fast: several LAN and tunnel addresses may be
-    // tried in a row while the app is looking for the bridge.
-    private val probeHttp = OkHttpClient.Builder()
-        .connectTimeout(4, TimeUnit.SECONDS)
-        .readTimeout(4, TimeUnit.SECONDS)
-        .build()
+    // Shared with every other client in the app (see Net): one connection
+    // pool, one dispatcher, TLS sessions reused across candidates.
+    private val http = Net.api
+    private val probeHttp = Net.probe
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     /**

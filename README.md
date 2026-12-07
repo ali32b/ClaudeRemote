@@ -154,6 +154,14 @@ raises a notification when a session stops working; tapping it opens that
 session. On Android 13+ the app asks once for the notification permission, and
 the bell in the session list turns the watcher off and on.
 
+Battery is part of the design: the screen and the watcher never poll at the
+same time — while any screen is visible the watcher does no network work at
+all. In the background an idle list backs off to one small request every 45
+seconds, a working session keeps an 8-second cap so "finished" still arrives
+promptly, and failed lookups double their delay up to a minute instead of
+hammering discovery. Every part of the app shares one HTTP connection pool, so
+a poll reuses a warm connection rather than handshaking again.
+
 When a session would hold a message sent from the app — Claude Code's
 cross-session gate — the chat shows a **Delivery held** banner with the reason
 and, unless a managed or repository policy forbids it, an **Enable
@@ -224,11 +232,13 @@ sees it, and only the app can open it. No chat traffic goes through either.
 The app tries its last working LAN address first and only resolves the record
 when it stops answering, so at home it never touches the internet.
 
-Tunnel mode refuses plain bearer auth: requests are HMAC-signed and bodies are
-AES-256-GCM envelopes, so the tunnel edge only sees ciphertext. The app uses
-that signed transport on every path, including the LAN URL, which is why a
-single setup works LAN-first and remotely. Details and troubleshooting:
-[`docs/remote-access.md`](docs/remote-access.md).
+Plain bearer auth is accepted only from the machine itself (loopback); any
+client on the LAN or through the tunnel must use the signed transport:
+requests are HMAC-signed and bodies are AES-256-GCM envelopes, so a token
+sniffed on the network is useless to another host and the tunnel edge only sees
+ciphertext. The app uses that signed transport on every path, including the LAN
+URL, which is why a single setup works LAN-first and remotely. Details and
+troubleshooting: [`docs/remote-access.md`](docs/remote-access.md).
 
 ## Requirements
 

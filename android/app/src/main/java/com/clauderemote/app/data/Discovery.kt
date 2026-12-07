@@ -2,11 +2,9 @@ package com.clauderemote.app.data
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 /**
  * Finds the bridge through the encrypted rendezvous record.
@@ -30,10 +28,7 @@ object Discovery {
         val ts: Long,
     )
 
-    private val http = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(5, TimeUnit.SECONDS)
-        .build()
+    private val http = Net.discovery
 
     // Cloudflare first: on the networks this app targets, dns.google is often
     // unreachable while Cloudflare's DoH endpoint works.

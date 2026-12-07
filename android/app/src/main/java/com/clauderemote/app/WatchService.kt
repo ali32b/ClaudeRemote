@@ -64,36 +64,70 @@ class WatchService : Service() {
         super.onDestroy()
     }
 
+    /**
+     * Background poll loop, shaped around the phone's radio.
+     *
+     * A fixed 4 s poll kept the modem busy all day for no benefit: most of the
+     * time nothing changes. This loop backs off while the session list is
+     * unchanged (up to [IDLE_MAX_MS]) and polls quickly only when something is
+     * actually working, so a finish is still noticed within seconds. While an
+     * activity is visible the UI polls by itself and this loop sleeps — the app
+     * never runs two poll loops at once. Failed lookups back off too, instead
+     * of hammering discovery every few seconds while the bridge is away.
+     */
     private suspend fun watch() {
         val prefs = getSharedPreferences("claude-remote", MODE_PRIVATE)
+        var quietMs = POLL_MIN_MS
+        var retryMs = RETRY_MIN_MS
+        var snapshot = ""
+        // After time in the foreground the first poll refreshes the baseline
+        // without announcing a finish the user already watched happen.
+        var resuming = false
+
         while (currentCoroutineContext().isActive) {
             val token = prefs.getString("token", null)?.trim().orEmpty()
             if (token.isBlank()) {
                 stopSelf()
                 return
             }
+
+            if (AppVisibility.foreground) {
+                resuming = true
+                delay(5_000)
+                continue
+            }
+
             if (client == null) {
                 setWatch("Looking for your bridge…")
                 client = locate(token, prefs.getString("duckName", "").orEmpty(), loadLan(prefs))
                 if (client == null) {
-                    delay(15_000)
+                    delay(retryMs)
+                    retryMs = (retryMs * 2).coerceAtMost(RETRY_MAX_MS)
                     continue
                 }
+                retryMs = RETRY_MIN_MS
             }
             val active = client ?: continue
             val sessions = runCatching { active.sessions() }.getOrNull()
             if (sessions == null) {
                 client = null
                 setWatch("Waiting for your bridge…")
-                delay(6_000)
+                delay(retryMs)
+                retryMs = (retryMs * 2).coerceAtMost(RETRY_MAX_MS)
                 continue
             }
-            for (session in sessions) {
-                if (lastStatus[session.sessionId] == "busy" && session.status == "idle") {
-                    notifyFinished(session)
+            retryMs = RETRY_MIN_MS
+
+            if (!resuming) {
+                for (session in sessions) {
+                    if (lastStatus[session.sessionId] == "busy" && session.status == "idle") {
+                        notifyFinished(session)
+                    }
                 }
             }
+            resuming = false
             lastStatus = sessions.associate { it.sessionId to it.status }.toMutableMap()
+
             val busy = sessions.count { it.status == "busy" }
             setWatch(
                 when {
@@ -102,7 +136,14 @@ class WatchService : Service() {
                     else -> "$busy working · ${sessions.size} live"
                 }
             )
-            delay(4_000)
+
+            val signature = sessions.joinToString("|") { "${it.sessionId}:${it.status}" }
+            val changed = signature != snapshot
+            snapshot = signature
+            quietMs = if (changed) POLL_MIN_MS else (quietMs * 2).coerceAtMost(IDLE_MAX_MS)
+            // Working sessions keep a tight cap so "finished" is prompt; an
+            // idle list settles at the slow interval.
+            delay(if (busy > 0) quietMs.coerceAtMost(BUSY_CAP_MS) else quietMs)
         }
     }
 
@@ -228,6 +269,16 @@ class WatchService : Service() {
         private const val CHANNEL_EVENTS = "events"
         private const val WATCH_ID = 7
         const val EXTRA_SESSION_ID = "com.clauderemote.app.SESSION_ID"
+
+        // Poll cadence. The first poll after a change is quick; an unchanged
+        // idle list backs off to IDLE_MAX_MS. A working session keeps a short
+        // cap so "finished" still lands within BUSY_CAP_MS. Unreachable
+        // bridges retry with doubling delays instead of a fixed short loop.
+        private const val POLL_MIN_MS = 4_000L
+        private const val BUSY_CAP_MS = 8_000L
+        private const val IDLE_MAX_MS = 45_000L
+        private const val RETRY_MIN_MS = 6_000L
+        private const val RETRY_MAX_MS = 60_000L
 
         fun start(context: Context) {
             context.startForegroundService(Intent(context, WatchService::class.java))

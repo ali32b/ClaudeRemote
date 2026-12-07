@@ -251,8 +251,9 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
             val notice = sendNotice
             if (notice != null) {
                 Text(
-                    notice,
-                    color = Mint,
+                    notice.text,
+                    // A held message is not a success; amber says so.
+                    color = if (notice.held) Amber else Mint,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
@@ -1222,6 +1223,7 @@ private fun EditCard(row: TimelineRow.Edit) {
 @Composable
 private fun StepRow(step: Step) {
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var showAllResult by rememberSaveable { mutableStateOf(false) }
 
     Column(
         Modifier
@@ -1290,15 +1292,32 @@ private fun StepRow(step: Step) {
                     }
                 }
                 step.result?.takeIf { it.isNotBlank() }?.let { result ->
+                    // Tool output is capped so one result cannot fill the
+                    // screen, but the cap is no longer a dead end: long output
+                    // gets a "Show all" toggle, like the Code tab's output pane.
+                    val long = remember(result) {
+                        result.length > 400 || result.count { it == '\n' } >= 6
+                    }
                     Text(
                         result,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         lineHeight = 16.sp,
                         color = TextLo.copy(alpha = 0.75f),
-                        maxLines = 6,
+                        maxLines = if (showAllResult) Int.MAX_VALUE else 6,
                         overflow = TextOverflow.Ellipsis,
                     )
+                    if (long) {
+                        Text(
+                            if (showAllResult) "Show less" else "Show all",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Mint,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(5.dp))
+                                .clickable { showAllResult = !showAllResult }
+                                .padding(vertical = 2.dp, horizontal = 2.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1358,6 +1377,10 @@ private fun parseTimestamp(iso: String?): Long? {
 @Composable
 private fun MessageRow(row: TimelineRow.Message) {
     val isUser = row.role == "user"
+    // Cross-session messages arrive wrapped in Claude Code's safety note. The
+    // "Session message / via bridge" label already says where they came from,
+    // so show only what the peer actually wrote.
+    val body = if (row.isMeta) remember(row.text) { stripPeerWrapper(row.text) } else row.text
 
     Column(
         Modifier.fillMaxWidth(),
@@ -1401,12 +1424,24 @@ private fun MessageRow(row: TimelineRow.Message) {
                     .padding(horizontal = 13.dp, vertical = 11.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                MarkdownBody(row.text, TextHi)
+                MarkdownBody(body, TextHi)
             }
         } else {
-            MarkdownBody(row.text, TextHi)
+            MarkdownBody(body, TextHi)
         }
     }
+}
+
+private const val PEER_HEADER = "Another Claude session sent a message:"
+private const val PEER_FOOTER = "\n\nThis came from another Claude session"
+
+/** Removes the wrapper Claude Code adds around cross-session messages. */
+private fun stripPeerWrapper(text: String): String {
+    var body = text
+    if (body.startsWith(PEER_HEADER)) body = body.removePrefix(PEER_HEADER).trimStart()
+    val footerAt = body.indexOf(PEER_FOOTER)
+    if (footerAt >= 0) body = body.substring(0, footerAt)
+    return body.trim()
 }
 
 /** Renders a message the way the Code tab does: prose, code fences and inline code. */

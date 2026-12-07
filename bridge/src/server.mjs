@@ -62,6 +62,19 @@ function tokenFrom(req, url) {
   return url.searchParams.get('token');
 }
 
+/**
+ * Plain bearer auth sends the pairing token itself. That is fine for a local
+ * curl on the bridge machine, but over an untrusted network a passive sniffer
+ * would capture the token and could then impersonate the app completely. The
+ * Android app never uses bearer auth — it signs and encrypts every request —
+ * so bearer (and the `?token=` query form) is accepted from loopback only.
+ * LAN and tunnel clients must use the signed transport.
+ */
+function isLoopback(req) {
+  const address = req.socket?.remoteAddress ?? '';
+  return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
 export function startServer(config, log = console) {
   const sseClients = new Set();
   const keys = deriveKeys(config.token);
@@ -218,7 +231,8 @@ export function startServer(config, log = console) {
 
     const signed = verifyAuthHeader(req, keys.authKey);
     const bearer = tokenFrom(req, url);
-    const bearerOk = !config.requireSigned && Boolean(bearer) && safeEqual(bearer, config.token);
+    const bearerOk = !config.requireSigned && isLoopback(req) &&
+      Boolean(bearer) && safeEqual(bearer, config.token);
     if (!signed && !bearerOk) {
       sendJson(res, 401, { error: 'unauthorized' });
       return;

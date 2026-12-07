@@ -7,13 +7,18 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.clauderemote.app.AppVisibility
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.WatchService
 import com.clauderemote.app.data.Session
@@ -34,6 +39,35 @@ fun AppRoot(
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
     val context = LocalContext.current
+
+    // Fast polling belongs to a visible screen only. Tell the view model and
+    // the background watcher when we are gone, so exactly one of them talks to
+    // the bridge at a time: the UI on screen, the watcher in the background.
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    AppVisibility.foreground = true
+                    vm.setUiVisible(true)
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    AppVisibility.foreground = false
+                    vm.setUiVisible(false)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        // The observer only sees future events. If the activity is already
+        // started when it is attached, record the current state now — otherwise
+        // the watcher would keep polling behind a visible screen until the
+        // first stop/start cycle.
+        AppVisibility.foreground =
+            lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        if (AppVisibility.foreground) vm.setUiVisible(true)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Pairing is the one-time gate. Once paired, the sessions screen stays up
     // and the connection appears and recovers on its own behind it.

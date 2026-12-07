@@ -24,6 +24,11 @@ once. Send it on every request:
 curl -H "Authorization: Bearer <token>" http://127.0.0.1:8787/api/sessions
 ```
 
+Plain bearer (header or `?token=`) is accepted **only from loopback** — it is a
+convenience for curl on the same machine. Any client reaching the bridge over
+the LAN or a tunnel must use the signed transport (`X-CR-Auth` plus AES-256-GCM
+bodies); the Android app does that on every path.
+
 ## Remote (outbound tunnel)
 
 ```bash
@@ -37,9 +42,10 @@ blocked. An existing HTTP CONNECT proxy works too:
 [`docs/remote-access.md`](../docs/remote-access.md) for the architecture,
 security details and limitations.
 
-Tunnel mode implies `--require-signed`: plain bearer auth is refused even on
-the LAN; requests are HMAC-signed and bodies are AES-256-GCM envelopes keyed
-from the pairing token. The Android app always uses this signed transport, so
+Tunnel mode implies `--require-signed`: plain bearer auth is refused entirely;
+requests are HMAC-signed and bodies are AES-256-GCM envelopes keyed from the
+pairing token. (Even without the tunnel, bearer works only from loopback, so a
+LAN client always signs.) The Android app always uses this signed transport, so
 the same client works locally and remotely. The public URL changes on every
 restart.
 

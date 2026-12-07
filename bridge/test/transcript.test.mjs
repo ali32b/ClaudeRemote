@@ -59,6 +59,20 @@ test('tool results keep their call id so plan results can be hidden', () => {
   assert.equal(blocks[0].id, 'toolu_1');
 });
 
+test('an image inside a tool result is shown, not dropped', () => {
+  const blocks = blocksOf([
+    {
+      type: 'tool_result',
+      tool_use_id: 'toolu_4',
+      content: [
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } },
+        { type: 'text', text: ' screenshot taken' },
+      ],
+    },
+  ]);
+  assert.equal(blocks[0].text, '[image] screenshot taken');
+});
+
 test('ordinary tool calls keep their summary and carry no plan', () => {
   const blocks = blocksOf([
     { type: 'tool_use', id: 'toolu_2', name: 'Read', input: { file_path: 'C:/x/app.kt' } },

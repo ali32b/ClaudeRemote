@@ -158,7 +158,10 @@ tunnels have no time limit.
 
 ## Security
 
-- Tunnel mode **refuses bearer auth**; signed requests are mandatory.
+- Plain bearer auth (the `Authorization` header or a `?token=` query) is
+  accepted **only from loopback** (`127.0.0.1`), so a token sniffed on the LAN
+  cannot be replayed by another host. Tunnel mode refuses it entirely; LAN and
+  tunnel clients must use the signed transport.
 - The app signs and encrypts every authenticated request, on the LAN as well
   as through the tunnel, so LAN-first use works against a bridge started with
   `--tunnel`.
