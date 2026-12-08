@@ -7,6 +7,9 @@
 *.pfx
 *.jks
 *.keystore
+# Release signing passwords (see android/app/build.gradle.kts); the
+# keystore itself lives outside the repo.
+keystore.properties
 secrets/
 tokens/
 *.token
