@@ -1,0 +1,533 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+
+/**
+ * OpenCode support for the bridge.
+ *
+ * OpenCode (the Rune desktop app and the `opencode serve` CLI) keeps its work
+ * in a local HTTP service: JSON under /api, authenticated with HTTP Basic
+ * (`opencode:<password>`), where the password is the one OpenCode itself saved
+ * in ~/.config/opencode/service.json when the desktop paired with it. The
+ * bridge treats that service as a second kind of live session: it lists
+ * OpenCode sessions next to Claude's, serves their messages as the same
+ * transcript shape the app already draws, and forwards a typed prompt to the
+ * session's /api/session/:id/prompt route.
+ *
+ * Everything here is best-effort and read-only until a message is sent: when
+ * no OpenCode service is found the bridge simply reports Claude sessions, and
+ * a service that goes away is retried every few seconds without noise. The
+ * service password never leaves this module — it is not logged and never
+ * reaches the client; only the bridge's own authenticated transport does.
+ */
+
+const MAX_TEXT = 6000;
+const REQUEST_TIMEOUT_MS = 4000;
+const LIST_TTL_MS = 1500;
+const MESSAGE_TTL_MS = 700;
+const REDISCOVER_MS = 15_000;
+// The app's session list stays a list of live work, not an archive: the newest
+// dozen OpenCode sessions are plenty beside the Code tab's live ones.
+const MAX_SESSIONS = 12;
+// One message page is at most 200 on this server; a transcript normally fits
+// in one. Long ones are walked a few pages, then anchored at the newest page.
+const PAGE_SIZE = 200;
+const MAX_PAGES = 8;
+
+function toIso(ms) {
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
+
+function num(value) {
+  return Number.isFinite(value) ? value : 0;
+}
+
+function resultText(content) {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((x) =>
+      typeof x === 'string'
+        ? x
+        : x && (x.type === 'image' || x.type === 'file')
+          ? '[image]'
+          : (x?.text ?? ''),
+    )
+    .join('');
+}
+
+function toolSummary(input) {
+  if (!input || typeof input !== 'object') return '';
+  for (const key of ['command', 'description', 'filePath', 'path', 'pattern', 'query', 'url', 'prompt']) {
+    const value = input[key];
+    if (typeof value === 'string' && value) return value.slice(0, 300);
+  }
+  try {
+    return JSON.stringify(input).slice(0, 300);
+  } catch {
+    return '';
+  }
+}
+
+/** What a tool step's row says on the phone. */
+function toolLabel(name, input) {
+  const str = (key) => (input && typeof input === 'object' && typeof input[key] === 'string'
+    ? input[key]
+    : '');
+  const lower = String(name ?? '').toLowerCase();
+  if (lower === 'bash' || lower === 'shell') return str('command').slice(0, 300) || toolSummary(input);
+  if (lower === 'read' || lower === 'edit' || lower === 'write' || lower === 'multiedit') {
+    return str('filePath').slice(0, 200) || toolSummary(input);
+  }
+  if (lower === 'grep' || lower === 'glob') return str('pattern').slice(0, 120) || toolSummary(input);
+  if (lower === 'webfetch') {
+    const url = str('url');
+    if (!url) return toolSummary(input);
+    try {
+      return new URL(url).host.slice(0, 120);
+    } catch {
+      return url.slice(0, 120);
+    }
+  }
+  return toolSummary(input);
+}
+
+/** One OpenCode message and its parts as a bridge transcript entry. */
+function entryOf(message) {
+  if (!message || typeof message !== 'object') return null;
+  const ts = toIso(num(message.time?.created) || num(message.time?.updated));
+  const id = typeof message.id === 'string' ? message.id : null;
+  if (message.type === 'user') {
+    const text = typeof message.text === 'string' ? message.text : '';
+    if (!text.trim()) return null;
+    return {
+      uuid: id,
+      role: 'user',
+      text: text.slice(0, MAX_TEXT),
+      blocks: [{ type: 'text', name: null, text: text.slice(0, MAX_TEXT) }],
+      ts,
+      isMeta: false,
+    };
+  }
+  if (message.type !== 'assistant') return null;
+  const blocks = [];
+  const content = Array.isArray(message.content) ? message.content : [];
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue;
+    if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
+      blocks.push({ type: 'text', name: null, text: part.text.slice(0, MAX_TEXT) });
+    } else if (part.type === 'tool') {
+      const state = part.state && typeof part.state === 'object' ? part.state : {};
+      const input = state.input && typeof state.input === 'object' ? state.input : null;
+      const name = typeof part.name === 'string' && part.name ? part.name : 'tool';
+      const toolId = typeId(part, id);
+      const desc =
+        input && typeof input.description === 'string' ? input.description.slice(0, 200) : null;
+      blocks.push({
+        type: 'tool_use',
+        id: toolId,
+        name,
+        text: toolLabel(name, input),
+        ...(desc ? { desc } : {}),
+      });
+      const result = [
+        resultText(state.content),
+        typeof state.output === 'string' ? state.output : '',
+      ]
+        .join('')
+        .trim();
+      if (result) {
+        blocks.push({
+          type: 'tool_result',
+          id: toolId,
+          name: null,
+          text: result.slice(0, MAX_TEXT),
+          ...(state.status === 'failed' || state.status === 'error' ? { error: true } : {}),
+        });
+      }
+    } else if (part.type === 'file' || part.type === 'image') {
+      // Kept as a marker for now; the image itself is behind the service's
+      // blob routes and is not fetched by the bridge yet.
+      blocks.push({ type: 'text', name: null, text: '[image]' });
+    }
+  }
+  if (!blocks.length) return null;
+  return {
+    uuid: id,
+    role: 'assistant',
+    text: blocks
+      .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : ''))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, MAX_TEXT),
+    blocks,
+    ts,
+    isMeta: false,
+  };
+}
+
+function typeId(part, messageId) {
+  if (typeof part.id === 'string' && part.id) return part.id;
+  if (typeof part.call_id === 'string' && part.call_id) return part.call_id;
+  return messageId ? `${messageId}:${typeof part.name === 'string' ? part.name : 'tool'}` : null;
+}
+
+export function createOpencode(config = {}, log = console) {
+  const serviceFile =
+    config.opencodeServiceFile || path.join(os.homedir(), '.config', 'opencode', 'service.json');
+  const explicitUrl = (config.opencodeUrl || process.env.OPENCODE_URL || '')
+    .trim()
+    .replace(/\/+$/, '');
+  const explicitPassword = config.opencodePassword || process.env.OPENCODE_PASSWORD || null;
+
+  let connection = null; // { base, auth }
+  let discovering = null;
+  let failedAt = 0;
+  let announced = false;
+  const sessions = { at: 0, list: [] };
+  const messages = new Map(); // id -> { at, data }
+  const marks = new Map(); // session id -> time.updated
+  const pendingChats = new Set();
+
+  function password() {
+    if (explicitPassword) return explicitPassword;
+    try {
+      const saved = JSON.parse(fs.readFileSync(serviceFile, 'utf8'));
+      return typeof saved.password === 'string' && saved.password ? saved.password : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function scanPorts() {
+    return new Promise((resolve) => {
+      const done = (ports) => resolve(ports);
+      try {
+        if (process.platform === 'win32') {
+          const script =
+            "Get-CimInstance Win32_Process -Filter \"Name like 'opencode%'\" | " +
+            'ForEach-Object { Get-NetTCPConnection -OwningProcess $_.ProcessId -State Listen ' +
+            '-ErrorAction SilentlyContinue } | Select-Object -ExpandProperty LocalPort -Unique';
+          execFile(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-Command', script],
+            { windowsHide: true, timeout: 3000 },
+            (err, stdout) => {
+              if (err) return done([]);
+              done(
+                String(stdout)
+                  .split(/\s+/)
+                  .map(Number)
+                  .filter((n) => n > 0 && n < 65536),
+              );
+            },
+          );
+        } else {
+          execFile('lsof', ['-nP', '-iTCP', '-sTCP:LISTEN'], { timeout: 3000 }, (err, stdout) => {
+            if (err) return done([]);
+            const ports = new Set();
+            for (const line of String(stdout).split('\n')) {
+              if (!/opencode/i.test(line)) continue;
+              const m = /:(\d+)\s+\(LISTEN\)/.exec(line) || /:(\d+)$/.exec(line.trim());
+              if (m) ports.add(Number(m[1]));
+            }
+            done([...ports]);
+          });
+        }
+      } catch {
+        done([]);
+      }
+    });
+  }
+
+  async function getJson(base, pathname, auth, timeout) {
+    const res = await fetch(base + pathname, {
+      headers: { authorization: auth, accept: 'application/json' },
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!res.ok) throw new Error(`opencode ${res.status} on ${pathname}`);
+    return res.json();
+  }
+
+  async function discover() {
+    if (connection) return connection;
+    const now = Date.now();
+    if (now - failedAt < REDISCOVER_MS) return null;
+    if (discovering) return discovering;
+    discovering = (async () => {
+      const secret = password();
+      if (!secret) return null;
+      const auth = `Basic ${Buffer.from(`opencode:${secret}`).toString('base64')}`;
+      const bases = [];
+      if (explicitUrl) bases.push(explicitUrl);
+      else {
+        for (const port of [...(await scanPorts()), 28894, 4096]) {
+          const base = `http://127.0.0.1:${port}`;
+          if (!bases.includes(base)) bases.push(base);
+        }
+      }
+      for (const base of bases) {
+        try {
+          const info = await getJson(base, '/api/info', auth, 1500);
+          if (info && typeof info === 'object') {
+            connection = { base, auth };
+            log.log(`[opencode] connected to ${base} (version ${info.version ?? '?'})`);
+            return connection;
+          }
+        } catch {
+          /* try the next candidate */
+        }
+      }
+      failedAt = Date.now();
+      if (!announced) {
+        announced = true;
+        log.log('[opencode] no OpenCode service found; serving Claude sessions only');
+      }
+      return null;
+    })().finally(() => {
+      discovering = null;
+    });
+    return discovering;
+  }
+
+  async function api(method, pathname, body) {
+    const link = await discover();
+    if (!link) {
+      const err = new Error('OpenCode is not running (or has no service password)');
+      err.statusCode = 503;
+      throw err;
+    }
+    const headers = { authorization: link.auth, accept: 'application/json' };
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    let res;
+    try {
+      res = await fetch(link.base + pathname, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (err) {
+      // The service went away (the desktop quit or restarted on a new port):
+      // drop the address and let the next look rediscover it.
+      connection = null;
+      failedAt = 0;
+      const e = new Error('OpenCode is not reachable');
+      e.statusCode = 503;
+      throw e;
+    }
+    if (res.status === 401) {
+      connection = null;
+      const err = new Error('OpenCode rejected its saved password');
+      err.statusCode = 502;
+      throw err;
+    }
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      const err = new Error(`OpenCode request failed (${res.status})${detail ? `: ${detail.slice(0, 160)}` : ''}`);
+      err.statusCode = res.status === 404 ? 404 : 502;
+      throw err;
+    }
+    return res.json();
+  }
+
+  function toPublic(item) {
+    const busyAt = num(item?.time?.busy);
+    const idleAt = num(item?.time?.idle);
+    const busy = busyAt > 0 && busyAt > idleAt;
+    const id = String(item?.id ?? '');
+    return {
+      sessionId: `opencode:${id}`,
+      pid: null,
+      name:
+        typeof item?.title === 'string' && item.title.trim()
+          ? item.title.trim().slice(0, 120)
+          : 'OpenCode session',
+      cwd: typeof item?.location?.directory === 'string' ? item.location.directory : null,
+      status: busy ? 'busy' : 'idle',
+      kind: 'opencode',
+      entrypoint: 'opencode',
+      startedAt: num(item?.time?.created) || null,
+      hostSessionId: null,
+      hasInbox: false,
+      inbound: null,
+    };
+  }
+
+  async function refresh(maxAge = LIST_TTL_MS) {
+    if (Date.now() - sessions.at < maxAge && sessions.list.length) return sessions.list;
+    let page;
+    try {
+      page = await api('GET', '/api/session?limit=50&order=desc&archived=false');
+    } catch (err) {
+      sessions.at = Date.now();
+      sessions.list = [];
+      throw err;
+    }
+    const items = Array.isArray(page?.data) ? page.data : [];
+    for (const item of items.slice(0, 50)) {
+      const id = String(item?.id ?? '');
+      const updated = num(item?.time?.updated);
+      const prev = marks.get(id);
+      if (prev !== undefined && updated !== prev) pendingChats.add(`opencode:${id}`);
+      marks.set(id, updated);
+    }
+    sessions.at = Date.now();
+    sessions.list = items.slice(0, MAX_SESSIONS).map(toPublic);
+    return sessions.list;
+  }
+
+  async function listSessions() {
+    try {
+      return await refresh();
+    } catch {
+      return [];
+    }
+  }
+
+  function drainChats() {
+    const out = [...pendingChats];
+    pendingChats.clear();
+    return out;
+  }
+
+  async function fetchMessages(id) {
+    const cached = messages.get(id);
+    if (cached && Date.now() - cached.at < MESSAGE_TTL_MS) return cached.data;
+    const collected = [];
+    let cursor = null;
+    let pages = 0;
+    do {
+      const query = cursor
+        ? `limit=${PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}`
+        : `limit=${PAGE_SIZE}&order=asc`;
+      const page = await api('GET', `/api/session/${encodeURIComponent(id)}/message?${query}`);
+      const data = Array.isArray(page?.data) ? page.data : [];
+      collected.push(...data);
+      cursor = data.length === PAGE_SIZE && page?.cursor?.next ? page.cursor.next : null;
+      pages += 1;
+    } while (cursor && pages < MAX_PAGES);
+    // A session longer than the walk: make sure the newest page is present so
+    // the live end of the chat is complete, then keep the list in time order.
+    if (cursor) {
+      try {
+        const tail = await api(
+          'GET',
+          `/api/session/${encodeURIComponent(id)}/message?limit=${PAGE_SIZE}&order=desc`,
+        );
+        const newer = Array.isArray(tail?.data) ? tail.data : [];
+        const seen = new Set(collected.map((m) => m?.id));
+        for (const m of newer) if (!seen.has(m?.id)) collected.push(m);
+      } catch {
+        /* best effort */
+      }
+    }
+    const seen = new Set();
+    const data = collected
+      .filter((m) => {
+        const key = m?.id;
+        if (!key) return false;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a, b) =>
+        (num(a?.time?.created) || num(a?.time?.updated)) -
+        (num(b?.time?.created) || num(b?.time?.updated)),
+      );
+    messages.set(id, { at: Date.now(), data });
+    if (messages.size > 24) {
+      const oldest = [...messages.entries()]
+        .sort((a, b) => a[1].at - b[1].at)
+        .slice(0, messages.size - 24);
+      for (const [key] of oldest) messages.delete(key);
+    }
+    return data;
+  }
+
+  /** The session's current transcript as app entries, oldest first. */
+  async function transcript(id, { offset = 0, limit = 300, before = 0 } = {}) {
+    const data = await fetchMessages(id);
+    const list = sessions.list.find((s) => s.sessionId === `opencode:${id}`);
+    const busy = list?.status === 'busy';
+    // While a run is in flight its newest assistant message is still growing.
+    // The app never re-reads an entry it already has (it keys them by uuid),
+    // so showing a half-written message would freeze it at that half: hold it
+    // back until the session settles, exactly as a finished turn arrives. A
+    // prompt queued during the run appends after it, so this is the last
+    // assistant message wherever it sits, not necessarily the last message.
+    let heldId = null;
+    if (busy) {
+      for (let i = data.length - 1; i >= 0; i--) {
+        if (data[i]?.type === 'assistant') {
+          heldId = data[i].id;
+          break;
+        }
+      }
+    }
+    const entries = data
+      .filter((message) => !heldId || message?.id !== heldId)
+      .map(entryOf)
+      .filter(Boolean);
+    const total = entries.length;
+    const cap = Math.max(1, Math.min(Number(limit) || 300, 1000));
+    if (Number.isFinite(before) && before > 0) {
+      const end = Math.min(Math.trunc(before), total);
+      const start = Math.max(0, end - cap);
+      return {
+        entries: entries.slice(start, end),
+        nextOffset: total,
+        beforeOffset: start,
+        size: total,
+        plan: null,
+        inbound: null,
+      };
+    }
+    if (Number.isFinite(offset) && offset < 0) {
+      const start = Math.max(0, total - cap);
+      return {
+        entries: entries.slice(start),
+        nextOffset: total,
+        beforeOffset: start > 0 ? start : 0,
+        size: total,
+        plan: null,
+        inbound: null,
+      };
+    }
+    const from = Math.max(0, Math.min(Math.trunc(offset) || 0, total));
+    const page = entries.slice(from, from + cap);
+    return {
+      entries: page,
+      nextOffset: from + page.length,
+      beforeOffset: -1,
+      size: total,
+      plan: null,
+      inbound: null,
+    };
+  }
+
+  async function send(id, text) {
+    const message = String(text ?? '').trim();
+    if (!message) {
+      const err = new Error('text is required');
+      err.statusCode = 400;
+      throw err;
+    }
+    await api('POST', `/api/session/${encodeURIComponent(id)}/prompt`, { text: message });
+    // Reading it back right away refills the chat the phone is looking at.
+    messages.delete(id);
+    return { delivery: 'direct' };
+  }
+
+  async function ping() {
+    try {
+      await refresh(0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  return { listSessions, drainChats, transcript, send, ping };
+}

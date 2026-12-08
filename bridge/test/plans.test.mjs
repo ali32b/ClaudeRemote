@@ -68,6 +68,8 @@ before(async () => {
     stateDir,
     token: TOKEN,
     claudeDir,
+    // Keep the machine's real OpenCode out of this test.
+    opencodeServiceFile: path.join(stateDir, 'no-opencode-service.json'),
     requireSigned: true,
     pairRemote: false,
   }, { log() {}, error() {} });

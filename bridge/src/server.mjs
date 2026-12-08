@@ -18,6 +18,7 @@ import { deliverMessage } from './inject.mjs';
 import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 import { createPush } from './push.mjs';
+import { createOpencode } from './opencode.mjs';
 import { localHttpUrls } from './rendezvous.mjs';
 
 const CORS = {
@@ -180,6 +181,9 @@ export function startServer(config, log = console) {
   // Instant push is optional; without a service account this object simply
   // never sends and the app's watcher remains the fallback.
   const push = createPush(config, log);
+  // OpenCode's local service, when this computer runs one. It contributes its
+  // sessions to the same list and chat routes; with no service it stays silent.
+  const opencode = createOpencode(config, log);
   let lastSnapshot = '';
   // Transcript signatures (mtime:size) per session, so a chat change can be
   // announced on the event stream instead of the phone polling the file. The
@@ -332,8 +336,11 @@ button above. Pair on your own network — at home, or through your own tunnel.<
     });
   }
 
-  function sessionsWithInbound() {
-    return listSessions(config.claudeDir).map((s) => ({ ...s, inbound: inboundFor(s) }));
+  async function allSessions() {
+    const claude = listSessions(config.claudeDir).map((s) => ({ ...s, inbound: inboundFor(s) }));
+    // OpenCode sessions sit in the same list, marked kind "opencode"; when no
+    // OpenCode service is running this is simply empty and nothing changes.
+    return [...claude, ...(await opencode.listSessions())];
   }
 
   /** Seed the mode cache from the transcript head when a chat first opens. */
@@ -527,8 +534,8 @@ button above. Pair on your own network — at home, or through your own tunnel.<
     });
   }
 
-  function snapshot() {
-    return JSON.stringify({ sessions: sessionsWithInbound() });
+  async function snapshot() {
+    return JSON.stringify({ sessions: await allSessions() });
   }
 
   function sseData(res, data) {
@@ -703,7 +710,7 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
 
       if (req.method === 'GET' && path === '/api/sessions') {
-        sendJson(res, 200, { sessions: sessionsWithInbound() });
+        sendJson(res, 200, { sessions: await allSessions() });
         return;
       }
 
@@ -715,7 +722,7 @@ there again, or restart the bridge.</p></main></body></html>`);
           connection: 'keep-alive',
         });
         res.write('retry: 3000\n\n');
-        res.write(`event: sessions\ndata: ${sseData(res, JSON.parse(snapshot()))}\n\n`);
+        res.write(`event: sessions\ndata: ${sseData(res, JSON.parse(await snapshot()))}\n\n`);
         sseClients.add(res);
         log.log(`[bridge] session stream opened (${sseClients.size} open)`);
         const heartbeat = setInterval(() => {
@@ -839,27 +846,45 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
       const sessionId = decodeURIComponent(m[1]);
       const action = m[2] ?? null;
-      const session = findSession(config.claudeDir, sessionId);
+      // OpenCode sessions are addressed in the app as opencode:<id>; Claude's
+      // keep their plain session id.
+      const opencodeId = sessionId.startsWith('opencode:')
+        ? sessionId.slice('opencode:'.length)
+        : null;
+      let session;
+      if (opencodeId) {
+        session = (await opencode.listSessions()).find((s) => s.sessionId === sessionId) ?? null;
+      } else {
+        session = findSession(config.claudeDir, sessionId);
+      }
       if (!session) {
         sendJson(res, 404, { error: 'no such live session' });
         return;
       }
 
       if (req.method === 'GET' && action === null) {
-        sendJson(res, 200, { session: { ...session, inbound: inboundFor(session) } });
+        sendJson(res, 200, {
+          session: { ...session, inbound: opencodeId ? null : inboundFor(session) },
+        });
         return;
       }
 
       if (req.method === 'GET' && action === 'transcript') {
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
+        const before = Number(url.searchParams.get('before') ?? '0');
+        if (opencodeId) {
+          // The OpenCode service has no file to tail; its module pages the
+          // message list itself and returns the app's transcript shape.
+          sendJson(res, 200, await opencode.transcript(opencodeId, { offset, limit, before }));
+          return;
+        }
         const file = transcriptPathFor(config.claudeDir, session);
         if (!file) {
           sendJson(res, 404, { error: 'transcript not found for this session' });
           return;
         }
         seedMode(session, file);
-        const offset = Number(url.searchParams.get('offset') ?? '0');
-        const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
-        const before = Number(url.searchParams.get('before') ?? '0');
         if (Number.isFinite(before) && before > 0) {
           // One page of older history, walking back from a cursor the client
           // got with an earlier response.
@@ -945,6 +970,15 @@ there again, or restart the bridge.</p></main></body></html>`);
           return;
         }
 
+        if (opencodeId) {
+          // One plain prompt; the service queues it when the session is busy,
+          // exactly as typing in its own window would.
+          await opencode.send(opencodeId, text);
+          log.log(`[bridge] opencode message sent session=${sessionId} chars=${text.length}`);
+          sendJson(res, 200, { ok: true, delivery: 'direct', inbound: null });
+          return;
+        }
+
         const live = liveRecord(config.claudeDir, sessionId);
         if (!live?.socketPath) {
           sendJson(res, 409, { error: 'session has no inbox socket' });
@@ -991,60 +1025,74 @@ there again, or restart the bridge.</p></main></body></html>`);
     }
   });
 
-  const watcher = setInterval(() => {
-    if (closed) return;
-    const sessions = sessionsWithInbound();
-    const snap = JSON.stringify({ sessions });
-    if (snap !== lastSnapshot) {
-      lastSnapshot = snap;
-      broadcast('sessions', JSON.parse(snap));
-    }
-    // The same look notices a session's transcript growing. A phone with a
-    // screen open receives {sessionId} here and fetches only that transcript,
-    // instead of asking the bridge for it every couple of seconds — the poll
-    // disappears and the radio wakes only when there is something to show.
-    // Seeding a previously unseen session parses its whole transcript, so at
-    // most one seed runs per tick.
-    let seedBudget = 1;
-    for (const s of sessions) {
-      const file = transcriptPathFor(config.claudeDir, s);
-      let mark = '';
-      let size = 0;
-      if (file) {
-        try {
-          const st = fs.statSync(file);
-          size = st.size;
-          mark = `${Math.trunc(st.mtimeMs)}:${size}`;
-        } catch {
-          mark = '';
+  let watcherBusy = false;
+  const watcher = setInterval(async () => {
+    if (closed || watcherBusy) return;
+    watcherBusy = true;
+    try {
+      const sessions = await allSessions();
+      const snap = JSON.stringify({ sessions });
+      if (snap !== lastSnapshot) {
+        lastSnapshot = snap;
+        broadcast('sessions', JSON.parse(snap));
+      }
+      // An OpenCode session has no transcript file here: its service reports
+      // when a session's updated time moves, and that is its chat growing.
+      for (const sessionId of opencode.drainChats()) {
+        broadcast('chat', { sessionId });
+      }
+      // Claude's chats are followed on disk, so OpenCode entries are skipped.
+      // The same look notices a session's transcript growing. A phone with a
+      // screen open receives {sessionId} here and fetches only that transcript,
+      // instead of asking the bridge for it every couple of seconds — the poll
+      // disappears and the radio wakes only when there is something to show.
+      // Seeding a previously unseen session parses its whole transcript, so at
+      // most one seed runs per tick.
+      let seedBudget = 1;
+      for (const s of sessions) {
+        if (s.kind === 'opencode') continue;
+        const file = transcriptPathFor(config.claudeDir, s);
+        let mark = '';
+        let size = 0;
+        if (file) {
+          try {
+            const st = fs.statSync(file);
+            size = st.size;
+            mark = `${Math.trunc(st.mtimeMs)}:${size}`;
+          } catch {
+            mark = '';
+          }
+        }
+        const prev = chatMarks.get(s.sessionId);
+        chatMarks.set(s.sessionId, mark);
+        if (prev !== undefined && prev !== mark) {
+          broadcast('chat', { sessionId: s.sessionId });
+        }
+        // Follow the task list even while no chat is open on the phone: the
+        // Code tab keeps writing update_plan calls that must not be missed.
+        if (file && mark && (planCursors.has(s.sessionId) || seedBudget > 0)) {
+          if (followPlans(s.sessionId, file, size)) seedBudget -= 1;
         }
       }
-      const prev = chatMarks.get(s.sessionId);
-      chatMarks.set(s.sessionId, mark);
-      if (prev !== undefined && prev !== mark) {
-        broadcast('chat', { sessionId: s.sessionId });
+      // Sessions end; their marks would otherwise accumulate for the process'
+      // lifetime.
+      if (chatMarks.size > sessions.length) {
+        const live = new Set(sessions.map((s) => s.sessionId));
+        for (const id of chatMarks.keys()) {
+          if (!live.has(id)) chatMarks.delete(id);
+        }
       }
-      // Follow the task list even while no chat is open on the phone: the
-      // Code tab keeps writing update_plan calls that must not be missed.
-      if (file && mark && (planCursors.has(s.sessionId) || seedBudget > 0)) {
-        if (followPlans(s.sessionId, file, size)) seedBudget -= 1;
-      }
+      // One look per second is also exactly what push needs: a busy → idle
+      // transition is noticed here, on the bridge, and sent to the phone. The
+      // phone itself does no background work.
+      push.onSessions(sessions).catch((err) => log.error('[push]', err));
+    } catch (err) {
+      log.error('[bridge] watcher:', err);
+    } finally {
+      watcherBusy = false;
     }
-    // Sessions end; their marks would otherwise accumulate for the process'
-    // lifetime.
-    if (chatMarks.size > sessions.length) {
-      const live = new Set(sessions.map((s) => s.sessionId));
-      for (const id of chatMarks.keys()) {
-        if (!live.has(id)) chatMarks.delete(id);
-      }
-    }
-    // One look per second is also exactly what push needs: a busy → idle
-    // transition is noticed here, on the bridge, and sent to the phone. The
-    // phone itself does no background work.
-    push.onSessions(sessions).catch((err) => log.error('[push]', err));
   }, 1000);
   watcher.unref();
-  lastSnapshot = snapshot();
 
   return new Promise((resolve) => {
     server.listen(config.port, config.host, () => {

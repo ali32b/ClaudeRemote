@@ -166,7 +166,15 @@ test('the send endpoint respects the cross-session gate end to end', async (t) =
   process.env.ProgramFiles = fakeProgramFiles;
 
   const app = await startServer(
-    { token: TOKEN, claudeDir, port: 0, host: '127.0.0.1', requireSigned: false },
+    {
+      token: TOKEN,
+      claudeDir,
+      // Keep the machine's real OpenCode out of this test.
+      opencodeServiceFile: path.join(claudeDir, 'no-opencode-service.json'),
+      port: 0,
+      host: '127.0.0.1',
+      requireSigned: false,
+    },
     quietLog(),
   );
 

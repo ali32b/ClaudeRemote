@@ -23,6 +23,8 @@ export function parseArgs(argv) {
     else if (a === '--pair-remote') opts.pairRemote = true;
     else if (a === '--token') opts.token = next();
     else if (a === '--claude-dir') opts.claudeDir = next();
+    else if (a === '--opencode-url') opts.opencodeUrl = next();
+    else if (a === '--opencode-service') opts.opencodeServiceFile = next();
     else if (a === '--state-dir') opts.stateDir = next();
     else if (a === '--tunnel') opts.tunnel = true;
     else if (a === '--tunnel-proxy') opts.tunnelProxy = next();
@@ -63,6 +65,9 @@ Usage: claude-remote-bridge [options]
                      one-time code; pair at home instead unless you must)
   --token <value>    bearer token (default: stored in ~/.claude-remote/token)
   --claude-dir <p>   Claude data directory (default $CLAUDE_CONFIG_DIR or ~/.claude)
+  --opencode-url <u> OpenCode service URL (default: found automatically on
+                     this computer)
+  --opencode-service <p>  OpenCode service.json (default ~/.config/opencode/service.json)
   --state-dir <p>    where the bridge keeps its token (default ~/.claude-remote)
   --tunnel           start a Cloudflare quick tunnel and print its public URL
   --tunnel-proxy <p> HTTP CONNECT proxy for the tunnel edge (host:port or URL)
@@ -182,6 +187,10 @@ export function loadConfig(argv = process.argv.slice(2)) {
     name: String(args.name || os.hostname() || 'this computer').trim().slice(0, 64),
     pairRemote: Boolean(args.pairRemote),
     claudeDir,
+    // OpenCode's own local service, when this computer runs one. Absent, the
+    // bridge is exactly the Claude-only bridge it was before.
+    opencodeUrl: args.opencodeUrl || process.env.OPENCODE_URL || null,
+    opencodeServiceFile: args.opencodeServiceFile || null,
     stateDir,
     token,
     tokenFile,
