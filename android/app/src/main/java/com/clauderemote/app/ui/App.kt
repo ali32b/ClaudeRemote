@@ -3,6 +3,7 @@ package com.clauderemote.app.ui
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
@@ -89,6 +90,14 @@ fun AppRoot(
         onSessionOpened()
     }
 
+    // System back inside a chat returns to the session list instead of closing
+    // the app; on the list itself back keeps its normal "leave the app" meaning.
+    val closeChat: () -> Unit = {
+        vm.closeChat()
+        route = Route.Sessions
+    }
+    BackHandler(enabled = route is Route.Chat, onBack = closeChat)
+
     // FCM is the battery-free path: Google Play Services wakes the app only
     // when a session finishes, so nothing polls in the background. Builds
     // without a Firebase config keep the foreground watcher, which polls
@@ -139,10 +148,7 @@ fun AppRoot(
             is Route.Chat -> ChatScreen(
                 vm = vm,
                 session = current.session,
-                onBack = {
-                    vm.closeChat()
-                    route = Route.Sessions
-                },
+                onBack = closeChat,
             )
         }
     }
