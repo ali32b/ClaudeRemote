@@ -164,13 +164,6 @@ export function applyPlanDelta(plan, delta) {
   return { ...plan, items };
 }
 
-/** A wrap-up ends the turn, so the Code tab checks off the rest of the list. */
-export function completePlan(plan) {
-  if (!plan || !Array.isArray(plan.items)) return null;
-  if (plan.items.every((i) => i.status === 'completed')) return null;
-  return { ...plan, items: plan.items.map((i) => ({ ...i, status: 'completed' })) };
-}
-
 const MAX_DIFF_LINES = 240;
 const MAX_DIFF_LINE = 300;
 

@@ -49,7 +49,10 @@ before(async () => {
   transcript = path.join(projects, `${SESSION_ID}.jsonl`);
   fs.writeFileSync(transcript, '');
 
-  // The old checklist the app used to be stuck on: a finished 4-step list.
+  // An old 4-step checklist, still in progress when that turn ended. The
+  // wrap-up must leave it exactly as it is: the Code tab's task list survives
+  // the end of a turn. (The bridge used to check every item off here, which
+  // hid the surviving checklist from the phone.)
   append([
     planCall('tu-old', [
       { content: 'Inspect current back handling', status: 'in_progress' },
@@ -179,7 +182,7 @@ test('a plan written while no chat is open replaces the stale checklist', async 
   const first = await page();
   assert.ok(first.plan);
   assert.equal(first.plan.items.length, 4);
-  assert.ok(first.plan.items.every((i) => i.status === 'completed'));
+  assert.deepEqual(statuses(first.plan), ['in_progress', 'pending', 'pending', 'pending']);
 
   // Mid-turn: hundreds of messages, then a brand-new 10-step plan and one
   // advance — all while no client asks for the transcript.
@@ -230,6 +233,19 @@ test('a page read from an older offset returns the same live plan', async () => 
   assert.equal(whole.plan.items.length, 10);
   assert.deepEqual(statuses(whole.plan), [
     'completed', 'in_progress', 'pending', 'pending', 'pending',
+    'pending', 'pending', 'pending', 'pending', 'pending',
+  ]);
+});
+
+test('a wrap-up leaves the checklist standing for the next turn', async () => {
+  // The sequence the phone hit: a turn ends with work left, and the next
+  // turn's advance must move the list from where it really is — not from the
+  // all-completed state the bridge used to invent at every wrap-up.
+  append([wrapUp('tu-end-2'), advanceCall('tu-adv-2')]);
+  const next = await page();
+  assert.ok(next.plan);
+  assert.deepEqual(statuses(next.plan), [
+    'completed', 'completed', 'in_progress', 'pending', 'pending',
     'pending', 'pending', 'pending', 'pending', 'pending',
   ]);
 });

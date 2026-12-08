@@ -13,7 +13,6 @@ import {
   textOf,
   imageByRef,
   applyPlanDelta,
-  completePlan,
 } from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
 import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
@@ -428,8 +427,11 @@ button above. Pair on your own network — at home, or through your own tunnel.<
     for (const e of entries) {
       for (const b of e.blocks ?? []) {
         if (b.type !== 'tool_use') continue;
-        const movesPlan = Boolean(b.plan || b.planDelta) || b.name === 'mcp__ccd_turn__wrap_up';
-        if (!movesPlan) continue;
+        // Only the checklist calls themselves move the plan. A wrap_up ends
+        // the turn but leaves the task list standing — the Code tab keeps
+        // showing the same pending steps into the next turn — so it is not a
+        // plan move and must not check anything off.
+        if (!b.plan && !b.planDelta) continue;
         if (b.plan || b.planDelta) {
           if (!ids) {
             ids = new Set();
@@ -455,14 +457,6 @@ button above. Pair on your own network — at home, or through your own tunnel.<
           // the card keeps moving between full updates instead of freezing
           // at the last whole-list call.
           const next = applyPlanDelta(latest, b.planDelta);
-          if (next) {
-            latest = { ...next, ts: e.ts ?? null };
-            changed = true;
-          }
-        } else if (b.name === 'mcp__ccd_turn__wrap_up') {
-          // The turn is over: the Code tab checks off whatever is left, and
-          // the finished list disappears.
-          const next = completePlan(latest);
           if (next) {
             latest = { ...next, ts: e.ts ?? null };
             changed = true;

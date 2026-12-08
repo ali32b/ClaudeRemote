@@ -8,7 +8,6 @@ import {
   planOf,
   planDeltaOf,
   applyPlanDelta,
-  completePlan,
   askOf,
   turnOf,
   editOf,
@@ -143,18 +142,6 @@ test('a bare plan advance moves the checklist on instead of freezing it', () => 
   ]);
   assert.equal(blocks[0].text, 'Task list');
   assert.deepEqual(blocks[0].planDelta, { advance: true, done: [], start: null });
-});
-
-test('a wrap-up checks off the rest of the list', () => {
-  const plan = planOf('mcp__ccd_turn__update_plan', {
-    items: [
-      { content: 'a', status: 'completed' },
-      { content: 'b', status: 'in_progress' },
-    ],
-  });
-  const done = completePlan(plan);
-  assert.ok(done.items.every((i) => i.status === 'completed'));
-  assert.equal(completePlan(done), null);
 });
 
 test('an errored tool result is flagged so the app can drop its card', () => {
