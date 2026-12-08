@@ -225,6 +225,16 @@ the app finds the bridge by itself — the last working LAN address first, then
 the addresses the bridge publishes — and reconnects automatically after a
 restart or days offline. No URL or connection mode is ever entered.
 
+On Windows, `start-bridge.cmd` (or `start-bridge.ps1`) starts the bridge with
+exactly one instance: a second copy sees the named mutex already held and exits
+instead of starting a duplicate. With no arguments it reads saved flags from
+`bridge/run.args` (git-ignored, one per machine), so your usual options can
+live there once:
+
+```powershell
+.\start-bridge.ps1 --lan --tunnel --warp --ntfy --duckdns <name>
+```
+
 ## Remote access
 
 ```powershell

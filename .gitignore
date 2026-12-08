@@ -17,6 +17,9 @@ android/app/src/main/assets/google-services.json
 
 # ── private notes (machine-specific setup, not for publication) ──
 /feasibility-fa.md
+# Default flags for start-bridge.ps1 on this machine (may name your DuckDNS
+# host or LAN port, so it stays local).
+/bridge/run.args
 
 # ── node ─────────────────────────────────────────────────────────
 node_modules/
