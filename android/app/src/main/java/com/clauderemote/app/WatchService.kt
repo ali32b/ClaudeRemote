@@ -158,15 +158,7 @@ class WatchService : Service() {
                 setShowBadge(false)
             }
         )
-        manager.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_EVENTS,
-                "Session updates",
-                NotificationManager.IMPORTANCE_DEFAULT,
-            ).apply {
-                description = "Tells you when a Claude session finishes working."
-            }
-        )
+        Notifications.ensureChannels(this)
     }
 
     private fun startForegroundNow(text: String) {
@@ -196,15 +188,7 @@ class WatchService : Service() {
             .build()
 
     private fun notifyFinished(session: Session) {
-        val notification = Notification.Builder(this, CHANNEL_EVENTS)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(session.name)
-            .setContentText("Finished working — tap to open")
-            .setAutoCancel(true)
-            .setContentIntent(openApp(session.sessionId))
-            .build()
-        getSystemService(NotificationManager::class.java)
-            .notify(session.sessionId.hashCode(), notification)
+        Notifications.finished(this, session.sessionId, session.name)
     }
 
     private fun openApp(sessionId: String?): PendingIntent {
@@ -222,7 +206,6 @@ class WatchService : Service() {
 
     companion object {
         private const val CHANNEL_WATCH = "watch"
-        private const val CHANNEL_EVENTS = "events"
         private const val WATCH_ID = 7
         const val EXTRA_SESSION_ID = "com.clauderemote.app.SESSION_ID"
 

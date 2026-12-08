@@ -49,6 +49,11 @@
                 <action android:name="com.google.firebase.MESSAGING_EVENT" />
             </intent-filter>
         </service>
+
+        <!-- Receives the finished notification's inline reply text. -->
+        <receiver
+            android:name=".QuickReplyReceiver"
+            android:exported="false" />
     </application>
 
 </manifest>

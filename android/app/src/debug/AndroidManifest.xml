@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Debug builds only: lets adb post a finished notification so the quick
+         reply can be exercised without waiting for a real session to finish. -->
+    <application>
+        <receiver
+            android:name=".DebugNotifyReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.clauderemote.app.DEBUG_NOTIFY" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>
