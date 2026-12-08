@@ -51,8 +51,16 @@ if (config.fcmServiceAccount) {
 }
 if (config.tokenCreated) {
   console.log('');
-  console.log('[bridge] pairing token created (stored in ' + config.tokenFile + '):');
-  console.log('  ' + config.token);
+  if (process.stdout.isTTY) {
+    // Interactive start: show the token once so it can be typed into the
+    // app's manual pairing screen.
+    console.log('[bridge] pairing token created (stored in ' + config.tokenFile + '):');
+    console.log('  ' + config.token);
+  } else {
+    // Autostart redirects this output into a log file; keep the secret out
+    // of it and point at the token file, which is the user's own.
+    console.log('[bridge] pairing token created in ' + config.tokenFile);
+  }
   console.log('');
 } else if (config.tokenFile) {
   console.log(`[bridge] pairing token: ${config.tokenFile}`);

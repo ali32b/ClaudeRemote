@@ -33,9 +33,16 @@ export function acquireInstanceLock(stateDir) {
 
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const fd = fs.openSync(file, 'wx', 0o600);
-      fs.writeFileSync(fd, `${process.pid}\n`);
-      fs.closeSync(fd);
+      // Publish the pid atomically: written aside, then linked into place,
+      // so a concurrent start never sees the empty file that a plain open
+      // leaves between creation and the pid write.
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, `${process.pid}\n`, { mode: 0o600 });
+      try {
+        fs.linkSync(tmp, file);
+      } finally {
+        fs.unlinkSync(tmp);
+      }
     } catch (err) {
       if (err.code !== 'EEXIST') throw err;
       // Somebody else owns the file, or a crash left it behind.

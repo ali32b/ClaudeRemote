@@ -237,6 +237,18 @@ test('a page read from an older offset returns the same live plan', async () => 
   ]);
 });
 
+test('unparseable paging parameters cannot ask for the whole file', async () => {
+  // limit=abc used to flow on as NaN, and NaN made the slice keep every
+  // entry — a full-file read dressed up as a page.
+  const target = `/api/sessions/${SESSION_ID}/transcript?offset=0&limit=abc`;
+  const res = await fetch(base + target, {
+    headers: { 'x-cr-auth': auth('GET', target) },
+  });
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.ok(body.entries.length <= 200, `got ${body.entries.length} entries`);
+});
+
 test('a wrap-up leaves the checklist standing for the next turn', async () => {
   // The sequence the phone hit: a turn ends with work left, and the next
   // turn's advance must move the list from where it really is — not from the

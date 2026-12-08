@@ -549,7 +549,11 @@ button above. Pair on your own network — at home, or through your own tunnel.<
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host ?? 'localhost'}`);
+    // A fixed base: req.url carries the path and query only. Building the
+    // base from the Host header let a malformed Host throw right here —
+    // before auth and outside the try/catch below, which an unhandled
+    // rejection turns into a dead process.
+    const url = new URL(req.url, 'http://localhost');
     const path = url.pathname;
 
     if (req.method === 'OPTIONS') {
@@ -637,8 +641,19 @@ there again, or restart the bridge.</p></main></body></html>`);
       sendJson(res, 401, { error: 'unauthorized' });
       return;
     }
-    // Encrypted responses are opt-in per request; the app enables them for
-    // https URLs (the tunnel). The AAD ties each envelope to its route.
+    // The signature covers the method and URL only, never the body. A
+    // sealed body is therefore mandatory on every authenticated request
+    // that has one: otherwise a party who can replay a captured signature
+    // (the tunnel edge, an on-path proxy) could keep the signature and
+    // swap in a body of its choosing. The app seals everything it sends;
+    // GET and HEAD are bodyless and stay as they are.
+    if (signed && req.method !== 'GET' && req.method !== 'HEAD' &&
+        req.headers['x-cr-enc'] !== 'v1') {
+      sendJson(res, 400, { error: 'sealed body required' });
+      return;
+    }
+    // Encrypted responses are opt-in per request; the AAD ties each
+    // envelope to its route.
     res.crEnc = req.headers['x-cr-enc'] === 'v1'
       ? { key: keys.encKey, aad: aadFor(req) }
       : null;
@@ -865,9 +880,15 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
 
       if (req.method === 'GET' && action === 'transcript') {
-        const offset = Number(url.searchParams.get('offset') ?? '0');
-        const limit = Math.min(Number(url.searchParams.get('limit') ?? '200'), 1000);
-        const before = Number(url.searchParams.get('before') ?? '0');
+        // Unparseable paging parameters fall back instead of flowing on as
+        // NaN: a NaN limit made the slice below read the whole file.
+        const pageNumber = (name, fallback) => {
+          const n = Number(url.searchParams.get(name) ?? '');
+          return Number.isFinite(n) ? n : fallback;
+        };
+        const offset = pageNumber('offset', 0);
+        const limit = Math.min(Math.max(pageNumber('limit', 200), 1), 1000);
+        const before = pageNumber('before', 0);
         if (opencodeId) {
           // The OpenCode service has no file to tail; its module pages the
           // message list itself and returns the app's transcript shape.

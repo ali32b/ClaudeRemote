@@ -2,6 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
@@ -150,4 +151,42 @@ test('a sealed photo is saved and junk is refused', async () => {
 
   const junk = await upload(Buffer.from('not an image'));
   assert.equal(junk.status, 415);
+});
+
+test('a signed request with a plaintext body is refused', async () => {
+  // The signature covers the method and URL, not the body: a captured
+  // signature replayed with fresh bytes must not reach a route.
+  const target = '/api/upload';
+  const res = await fetch(base + target, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      'x-cr-auth': auth('POST', target),
+    },
+    body: JSON.stringify({ data: 'AAAA' }),
+  });
+  assert.equal(res.status, 400);
+  assert.equal((await res.json()).error, 'sealed body required');
+});
+
+test('a malformed Host header cannot take the bridge down', async () => {
+  // Before the fixed base URL, this request threw while building the URL —
+  // pre-auth, outside the route try/catch — and the process exited.
+  const port = app.server.address().port;
+  const status = await new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port, path: '/api/health', headers: { host: '[' } },
+      (res) => {
+        res.resume();
+        res.on('end', () => resolve(res.statusCode));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+  assert.equal(status, 200);
+  const ping = await fetch(`${base}/api/ping`, {
+    headers: { 'x-cr-auth': auth('GET', '/api/ping') },
+  });
+  assert.equal(ping.status, 200);
 });
