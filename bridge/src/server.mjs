@@ -1,6 +1,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import nodePath from 'node:path';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
 import {
   transcriptPathFor,
@@ -16,6 +18,7 @@ import { deliverMessage } from './inject.mjs';
 import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 import { createPush } from './push.mjs';
+import { localHttpUrls } from './rendezvous.mjs';
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -25,6 +28,20 @@ const CORS = {
 
 const MAX_BODY = 200_000;
 const MAX_TEXT = 100_000;
+// Photos travel as one sealed JSON envelope; base64 inflates the image by a
+// third, so the wire limit is larger than the image cap.
+const MAX_UPLOAD_BODY = 12_000_000;
+const MAX_IMAGE_BYTES = 8_000_000;
+const MAX_PAIR_BODY = 4_096;
+
+// The QR/link pairing code is a one-time-ish ticket, not the token: it only
+// lets a device on the same local network (or the owner's tunnel) fetch the
+// token once. It expires, allows a handful of phones, and every failed guess
+// is rate-limited.
+const PAIR_TTL_MS = 30 * 60_000;
+const PAIR_MAX_REDEEMS = 5;
+const PAIR_FAIL_WINDOW_MS = 60_000;
+const PAIR_FAIL_LIMIT = 12;
 
 function hash(s) {
   return crypto.createHash('sha256').update(String(s)).digest();
@@ -48,13 +65,13 @@ function sendJson(res, code, obj) {
   res.end(body);
 }
 
-function readBody(req) {
+function readBody(req, limit = MAX_BODY) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > MAX_BODY) {
+      if (size > limit) {
         reject(Object.assign(new Error('request body too large'), { statusCode: 413 }));
         req.destroy();
       } else {
@@ -64,6 +81,47 @@ function readBody(req) {
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
+}
+
+function sendHtml(res, code, html) {
+  res.writeHead(code, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'x-frame-options': 'DENY',
+    'referrer-policy': 'no-referrer',
+    'content-length': Buffer.byteLength(html),
+  });
+  res.end(html);
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+/** The extension of an image by its magic bytes; null rejects anything else. */
+function imageExtension(buffer) {
+  if (buffer.length > 8 && buffer[0] === 0x89 && buffer.subarray(1, 4).toString('latin1') === 'PNG') {
+    return 'png';
+  }
+  if (buffer.length > 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'jpg';
+  }
+  if (buffer.length > 6 && buffer.subarray(0, 3).toString('latin1') === 'GIF') {
+    return 'gif';
+  }
+  if (
+    buffer.length > 12 &&
+    buffer.subarray(0, 4).toString('latin1') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('latin1') === 'WEBP'
+  ) {
+    return 'webp';
+  }
+  return null;
 }
 
 function tokenFrom(req, url) {
@@ -84,6 +142,36 @@ function tokenFrom(req, url) {
 function isLoopback(req) {
   const address = req.socket?.remoteAddress ?? '';
   return address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
+}
+
+/**
+ * Cloudflare adds these headers at its edge. The pairing ticket stays off the
+ * tunnel by default: an edge that sees it could redeem it and learn the token,
+ * which would defeat the transport's end-to-end property. Pair at home, on the
+ * LAN; --pair-remote opts in when that is impossible.
+ */
+function viaTunnel(req) {
+  return Boolean(
+    req.headers['x-forwarded-for'] ||
+      req.headers['cf-connecting-ip'] ||
+      req.headers['x-real-ip'],
+  );
+}
+
+function pairBlockedPage() {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Pair on your home network</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;
+background:#0b1020;color:#eef2ff;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{width:min(420px,100%);background:#151b31;border:1px solid rgba(255,255,255,.07);
+border-radius:24px;padding:26px}p{color:#9aa6c8}</style></head><body><main>
+<h1>Pair on your home network</h1>
+<p>For safety, the pairing code is not accepted through the tunnel: the tunnel
+edge would be able to see it and learn your token. Connect the phone to the
+same Wi-Fi as the computer and scan the QR again.</p>
+<p>If you truly need to pair remotely, restart the bridge with
+<code>--pair-remote</code> and accept that trade-off.</p></main></body></html>`;
 }
 
 export function startServer(config, log = console) {
@@ -115,6 +203,114 @@ export function startServer(config, log = console) {
   // A session's current permission mode, learned from its transcript. It
   // decides whether an unattested peer message is delivered or parked.
   const sessionModes = new Map();
+
+  // ── pairing & uploads ────────────────────────────────────────────────
+  // The QR code names this computer and carries a short ticket that the app
+  // exchanges for the real pairing token. The ticket lives in memory only and
+  // never survives a bridge restart.
+  const machineName = String(config.name || os.hostname() || 'this computer').slice(0, 64);
+  const uploadsDir = nodePath.join(
+    config.stateDir || nodePath.join(os.homedir(), '.claude-remote'),
+    'uploads',
+  );
+  let pairCode = crypto.randomBytes(16).toString('base64url');
+  let pairCreatedAt = Date.now();
+  let pairRedeems = 0;
+  const pairFailures = new Map();
+
+  function freshPairCode() {
+    if (Date.now() - pairCreatedAt > PAIR_TTL_MS || pairRedeems >= PAIR_MAX_REDEEMS) {
+      pairCode = crypto.randomBytes(16).toString('base64url');
+      pairCreatedAt = Date.now();
+      pairRedeems = 0;
+    }
+    return pairCode;
+  }
+
+  function pairCodeMatches(input) {
+    freshPairCode();
+    return typeof input === 'string' &&
+      input.length === pairCode.length &&
+      safeEqual(input, pairCode);
+  }
+
+  function pairRateLimited(ip) {
+    const now = Date.now();
+    const entry = pairFailures.get(ip);
+    return Boolean(entry && now < entry.resetAt && entry.count >= PAIR_FAIL_LIMIT);
+  }
+
+  function notePairFailure(ip) {
+    const now = Date.now();
+    const entry = pairFailures.get(ip);
+    if (!entry || now >= entry.resetAt) {
+      pairFailures.set(ip, { count: 1, resetAt: now + PAIR_FAIL_WINDOW_MS });
+    } else {
+      entry.count += 1;
+    }
+    // The map only lives for a single failure window per address.
+    if (pairFailures.size > 64) {
+      for (const [key, value] of pairFailures) {
+        if (now >= value.resetAt) pairFailures.delete(key);
+      }
+    }
+  }
+
+  function pairOrigin(req) {
+    const forwarded = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+    const proto = forwarded === 'https' ? 'https' : 'http';
+    return `${proto}://${req.headers.host || `localhost:${config.port}`}`;
+  }
+
+  function deepLink(origin, code) {
+    return `clauderemote://pair?url=${encodeURIComponent(origin)}` +
+      `&code=${encodeURIComponent(code)}&name=${encodeURIComponent(machineName)}`;
+  }
+
+  function pairPage(req, code) {
+    const origin = pairOrigin(req);
+    const link = deepLink(origin, code);
+    const machine = escapeHtml(machineName);
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Pair ClaudeRemote</title>
+<style>
+:root{--ink:#0b1020;--card:#151b31;--hi:#eef2ff;--lo:#9aa6c8;--accent:#7c9cff;--violet:#9b7cff}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;
+  background:radial-gradient(90% 60% at 85% 0%,rgba(155,124,255,.28),transparent 60%),
+             radial-gradient(70% 50% at 0% 100%,rgba(124,156,255,.18),transparent 60%),var(--ink);
+  color:var(--hi);font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{width:min(420px,100%);background:rgba(21,27,49,.94);border:1px solid rgba(255,255,255,.07);
+  border-radius:26px;padding:28px 26px 24px;box-shadow:0 24px 80px rgba(0,0,0,.45)}
+.mark{width:52px;height:52px;border-radius:16px;display:grid;place-items:center;font-weight:700;
+  letter-spacing:.5px;color:#0b1020;background:linear-gradient(135deg,var(--accent),var(--violet))}
+h1{font-size:24px;line-height:1.25;margin:18px 0 8px}
+p{margin:0 0 14px;color:var(--lo);font-size:15px}
+strong{color:var(--hi);font-weight:600}
+.go{display:block;text-align:center;text-decoration:none;color:#0b1020;font-weight:600;
+  padding:15px 18px;border-radius:16px;margin:20px 0 14px;
+  background:linear-gradient(135deg,var(--accent),var(--violet))}
+.small{font-size:13px;color:var(--lo);opacity:.85;margin:0}
+.small a{color:var(--accent)}
+.fa{direction:rtl;text-align:right;font-size:13px;color:var(--lo);margin-top:16px;
+  border-top:1px solid rgba(255,255,255,.07);padding-top:14px}
+</style></head><body><main>
+<div class="mark">CR</div>
+<h1>Pair this phone</h1>
+<p>This link pairs <strong>${machine}</strong> with ClaudeRemote. It expires in
+30 minutes and never contains your pairing token.</p>
+<a class="go" href="${escapeHtml(link)}">Open ClaudeRemote</a>
+<p class="small">Nothing happened? Make sure the app is installed, then tap the
+button above. Pair on your own network — at home, or through your own tunnel.</p>
+<p class="fa">در گوشی، دکمهٔ بالا را بزنید تا برنامه باز شود و خودکار جفت شود.
+این لینک ۳۰ دقیقه معتبر است و توکن واقعی داخلش نیست.</p>
+</main>
+<script>setTimeout(function(){location.href=${JSON.stringify(link)};},500);</script>
+</body></html>`;
+  }
 
   function noteMode(sessionId, mode) {
     if (typeof mode === 'string' && mode) sessionModes.set(sessionId, mode);
@@ -295,7 +491,73 @@ export function startServer(config, log = console) {
     }
 
     if (req.method === 'GET' && path === '/api/health') {
-      sendJson(res, 200, { ok: true, service: 'claude-remote-bridge', version: '0.1.0' });
+      sendJson(res, 200, { ok: true, service: 'claude-remote-bridge', version: '0.3.0' });
+      return;
+    }
+
+    // QR pairing is reachable without a token — that is its whole job. The
+    // page only renders for a live ticket, and redemption is rate-limited.
+    if (req.method === 'GET' && (path === '/pair' || path === '/pair/')) {
+      const code = url.searchParams.get('c') || url.searchParams.get('code') || '';
+      if (viaTunnel(req) && !config.pairRemote) {
+        sendHtml(res, 403, pairBlockedPage());
+      } else if (pairCodeMatches(code)) {
+        sendHtml(res, 200, pairPage(req, code));
+      } else {
+        sendHtml(res, 403, `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><title>Pairing link expired</title>
+<style>body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;
+background:#0b1020;color:#eef2ff;font:16px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+main{width:min(420px,100%);background:#151b31;border:1px solid rgba(255,255,255,.07);
+border-radius:24px;padding:26px}p{color:#9aa6c8}</style></head><body><main>
+<h1>Pairing link expired</h1>
+<p>Open the terminal where the bridge is running and scan the QR code printed
+there again, or restart the bridge.</p></main></body></html>`);
+      }
+      return;
+    }
+
+    if (req.method === 'POST' && path === '/pair/redeem') {
+      if (viaTunnel(req) && !config.pairRemote) {
+        sendJson(res, 403, { error: 'pair on the same network, or start the bridge with --pair-remote' });
+        return;
+      }
+      const ip = req.socket?.remoteAddress ?? 'unknown';
+      if (pairRateLimited(ip)) {
+        sendJson(res, 429, { error: 'too many attempts; wait a minute' });
+        return;
+      }
+      let raw;
+      try {
+        raw = await readBody(req, MAX_PAIR_BODY);
+      } catch (err) {
+        sendJson(res, err?.statusCode ?? 400, { error: 'pairing request too large' });
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(raw || '{}');
+      } catch {
+        sendJson(res, 400, { error: 'body must be JSON' });
+        return;
+      }
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+      if (!pairCodeMatches(code)) {
+        notePairFailure(ip);
+        sendJson(res, 403, { error: 'pairing code is invalid or expired' });
+        return;
+      }
+      pairRedeems += 1;
+      const lan = config.host === '0.0.0.0' ? localHttpUrls(config.port) : [];
+      log.log(`[bridge] paired with a new device (${pairRedeems}/${PAIR_MAX_REDEEMS} for this code)`);
+      sendJson(res, 200, {
+        ok: true,
+        token: config.token,
+        name: machineName,
+        lan,
+        origin: pairOrigin(req),
+      });
       return;
     }
 
@@ -317,7 +579,60 @@ export function startServer(config, log = console) {
       // Cheap authenticated probe: lets the app check a LAN or tunnel
       // candidate before switching the live client over to it.
       if (req.method === 'GET' && path === '/api/ping') {
-        sendJson(res, 200, { ok: true, service: 'claude-remote-bridge' });
+        sendJson(res, 200, {
+          ok: true,
+          service: 'claude-remote-bridge',
+          name: machineName,
+          version: '0.3.0',
+        });
+        return;
+      }
+
+      // A photo picked in the app: one sealed envelope, saved under the user's
+      // own state directory. The prompt then carries the local path, which is
+      // exactly what a Code session can read. The file name is generated here;
+      // nothing the phone sends reaches the filesystem path.
+      if (req.method === 'POST' && path === '/api/upload') {
+        let raw = await readBody(req, MAX_UPLOAD_BODY);
+        if (res.crEnc) {
+          const envelope = JSON.parse(raw || '{}');
+          if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+          raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+        }
+        let payload;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        const data = typeof payload.data === 'string' ? payload.data : '';
+        if (!data) {
+          sendJson(res, 400, { error: 'image data is required' });
+          return;
+        }
+        const bytes = Buffer.from(data, 'base64');
+        if (!bytes.length) {
+          sendJson(res, 400, { error: 'image data is empty' });
+          return;
+        }
+        if (bytes.length > MAX_IMAGE_BYTES) {
+          sendJson(res, 413, { error: 'image is larger than 8 MB' });
+          return;
+        }
+        const extension = imageExtension(bytes);
+        if (!extension) {
+          sendJson(res, 415, { error: 'unsupported image type (png, jpg, gif, webp)' });
+          return;
+        }
+        fs.mkdirSync(uploadsDir, { recursive: true, mode: 0o700 });
+        const file = nodePath.join(
+          uploadsDir,
+          `${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${extension}`,
+        );
+        fs.writeFileSync(file, bytes, { mode: 0o600 });
+        log.log(`[bridge] photo saved: ${file} (${bytes.length} bytes)`);
+        sendJson(res, 200, { ok: true, path: file });
         return;
       }
 
@@ -656,6 +971,14 @@ export function startServer(config, log = console) {
       log.log(`[bridge] listening on http://${config.host}:${config.port}`);
       resolve({
         server,
+        pairing: {
+          get code() {
+            return freshPairCode();
+          },
+          get name() {
+            return machineName;
+          },
+        },
         close() {
           closed = true;
           clearInterval(watcher);

@@ -18,7 +18,9 @@ export function parseArgs(argv) {
     const next = () => argv[++i];
     if (a === '--host') opts.host = next();
     else if (a === '--port') opts.port = Number(next());
+    else if (a === '--name') opts.name = next();
     else if (a === '--lan') opts.host = '0.0.0.0';
+    else if (a === '--pair-remote') opts.pairRemote = true;
     else if (a === '--token') opts.token = next();
     else if (a === '--claude-dir') opts.claudeDir = next();
     else if (a === '--state-dir') opts.stateDir = next();
@@ -54,8 +56,11 @@ export function printUsage() {
 Usage: claude-remote-bridge [options]
 
   --port <n>         HTTP port (default 8787)
+  --name <label>     this computer's name in the app (default: its hostname)
   --host <addr>      bind address (default 127.0.0.1, localhost only)
   --lan              shorthand for --host 0.0.0.0 (exposes to your LAN)
+  --pair-remote      allow QR pairing through the tunnel (the edge can see the
+                     one-time code; pair at home instead unless you must)
   --token <value>    bearer token (default: stored in ~/.claude-remote/token)
   --claude-dir <p>   Claude data directory (default $CLAUDE_CONFIG_DIR or ~/.claude)
   --state-dir <p>    where the bridge keeps its token (default ~/.claude-remote)
@@ -72,6 +77,10 @@ Usage: claude-remote-bridge [options]
                      for networks where Google is blocked
   --no-push          never send push, even if a service account exists
   --require-signed   reject plain bearer auth; require the encrypted transport
+
+Pairing is one scan: on startup the bridge prints a QR code that pairs the
+app in one tap (any camera app). The code is single-network friendly, expires
+after 30 minutes, and never contains the pairing token.
 
 With --duckdns, save your DuckDNS account token in
 ~/.claude-remote/duckdns-token (or set DUCKDNS_TOKEN). The published TXT
@@ -170,6 +179,8 @@ export function loadConfig(argv = process.argv.slice(2)) {
   return {
     host: args.host,
     port: args.port || 8787,
+    name: String(args.name || os.hostname() || 'this computer').trim().slice(0, 64),
+    pairRemote: Boolean(args.pairRemote),
     claudeDir,
     stateDir,
     token,

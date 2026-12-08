@@ -6,6 +6,7 @@ import { startEdgeForwarder } from '../src/edge-proxy.mjs';
 import { startAether } from '../src/aether.mjs';
 import { localHttpUrls, startNtfyPublisher, startRendezvousPublisher } from '../src/rendezvous.mjs';
 import { listSessions } from '../src/sessions.mjs';
+import { terminalQr } from '../src/qr.mjs';
 
 let config;
 try {
@@ -173,6 +174,31 @@ if (config.tunnel) {
   }
   console.log('');
 }
+
+// One scan is the whole setup. The QR carries a short-lived ticket, never the
+// pairing token; the app exchanges it at /pair/redeem and stores the token
+// itself. LAN is preferred so pairing works with no internet at all.
+function printPairing() {
+  const code = app.pairing.code;
+  const lan = exposesLan ? localHttpUrls(config.port) : [];
+  const tunnelUrl = tunnel?.url ?? null;
+  const base = lan[0] || tunnelUrl || `http://127.0.0.1:${config.port}`;
+  const link = `${base}/pair?c=${code}`;
+  console.log('');
+  console.log(`[bridge] this computer: ${app.pairing.name}`);
+  console.log('[bridge] pair a phone — open this link there, or scan it in any camera app:');
+  const qr = terminalQr(link);
+  if (qr) console.log(qr);
+  console.log(`  ${link}`);
+  if (tunnelUrl && base !== tunnelUrl) {
+    console.log('[bridge] away from home, pair through the tunnel:');
+    console.log(`  ${tunnelUrl}/pair?c=${code}`);
+  }
+  console.log('[bridge] the code expires in 30 minutes or after 5 phones; restart for a fresh one.');
+  console.log('');
+}
+
+printPairing();
 
 async function shutdown() {
   if (stopping) return;

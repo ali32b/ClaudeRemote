@@ -1,6 +1,6 @@
 {
   "name": "claude-remote-bridge",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Local bridge between Claude Desktop Code sessions and the ClaudeRemote Android app",
@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node bin/claude-remote-bridge.mjs",
-    "test": "node --test test/rendezvous.test.mjs test/transcript.test.mjs test/policy.test.mjs test/send.test.mjs test/push.test.mjs"
+    "test": "node --test test/rendezvous.test.mjs test/transcript.test.mjs test/policy.test.mjs test/send.test.mjs test/push.test.mjs test/pairing.test.mjs"
   },
   "engines": {
     "node": ">=20"
