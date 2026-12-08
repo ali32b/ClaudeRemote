@@ -7,7 +7,12 @@ import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
 import com.clauderemote.app.data.InboundPolicy
+import com.clauderemote.app.data.Machine
+import com.clauderemote.app.data.Machines
 import com.clauderemote.app.data.Net
+import com.clauderemote.app.data.PairHandshake
+import com.clauderemote.app.data.PairLink
+import com.clauderemote.app.data.PairNotice
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
@@ -24,6 +29,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 data class ConnectState(
@@ -35,7 +41,12 @@ data class ConnectState(
 )
 
 /**
- * A send result shown above the composer. `held` means Claude Code parked the
+ * The pair-once screen's second mode. The token form stays for anyone who
+ * already has the token in hand; the QR form is the one that needs no typing.
+ */
+enum class ConnectMode { Qr, Token }
+
+/** A send result shown above the composer. `held` means Claude Code parked the
  * prompt for cross-session review; it is drawn in amber so it does not read as
  * a success.
  */
@@ -45,18 +56,45 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("claude-remote", Context.MODE_PRIVATE)
 
-    private val savedToken = prefs.getString("token", null)?.trim().orEmpty()
+    private var machines: List<Machine> = Machines.load(prefs)
+    private var activeMachineId: String? = Machines.activeId(prefs, machines)
+
+    private val _machines = MutableStateFlow(machines)
+    val machineList: StateFlow<List<Machine>> = _machines.asStateFlow()
+
+    private val _activeMachine = MutableStateFlow(activeMachineId)
+    val activeMachine: StateFlow<String?> = _activeMachine.asStateFlow()
+
     private val savedDuckName = prefs.getString("duckName", null)?.trim().orEmpty()
     private val knownLan = LinkedHashSet<String>()
 
+    /**
+     * "Disconnect" hides the saved machine without forgetting it, and must
+     * survive a relaunch — otherwise the next cold start would reconnect on
+     * its own and the button would mean nothing.
+     */
+    private var disconnected = prefs.getBoolean("disconnected", false)
+
     private val _connect = MutableStateFlow(
         ConnectState(
-            token = savedToken,
+            token = activeMachine()?.token.orEmpty(),
             duckName = savedDuckName,
-            paired = savedToken.isNotBlank(),
+            paired = activeMachine() != null && !disconnected,
         )
     )
     val connect: StateFlow<ConnectState> = _connect.asStateFlow()
+
+    private val _mode = MutableStateFlow(
+        if (activeMachine() == null) ConnectMode.Qr else ConnectMode.Token
+    )
+    val connectMode: StateFlow<ConnectMode> = _mode.asStateFlow()
+
+    /** The last pairing outcome, shown on the connect screen and in the sheet. */
+    private val _pairNotice = MutableStateFlow<PairNotice?>(null)
+    val pairNotice: StateFlow<PairNotice?> = _pairNotice.asStateFlow()
+
+    private val _pairBusy = MutableStateFlow(false)
+    val pairBusy: StateFlow<Boolean> = _pairBusy.asStateFlow()
 
     private val _connected = MutableStateFlow(false)
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
@@ -114,7 +152,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         knownLan.addAll(loadLan())
-        if (savedToken.isNotBlank()) startConnectionLoop()
+        // A saved machine reconnects by itself on launch; the one exception is
+        // a deliberate Disconnect, which must stay disconnected until the user
+        // pairs or switches again.
+        if (activeMachine() != null && !disconnected) startConnectionLoop()
+    }
+
+    private fun activeMachine(): Machine? =
+        machines.firstOrNull { it.id == activeMachineId } ?: machines.firstOrNull()
+
+    /** True while a QR/ticket redemption is in flight, to keep buttons still. */
+    private var pairing = false
+
+    fun setConnectMode(mode: ConnectMode) {
+        _mode.value = mode
+        _pairNotice.value = null
     }
 
     fun updateToken(value: String) {
@@ -125,8 +177,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _connect.value = _connect.value.copy(duckName = value, error = null)
     }
 
+    fun dismissPairNotice() {
+        _pairNotice.value = null
+    }
+
     /**
-     * The one and only setup step. The token (and optional stable name) are
+     * The "Add a computer" screen starts from a blank form: the token field
+     * there is for the *new* computer, and prefilling the active one would
+     * make an accidental tap re-target a computer that is already paired.
+     */
+    fun startAddingComputer() {
+        _mode.value = ConnectMode.Qr
+        _pairNotice.value = null
+        _connect.value = _connect.value.copy(
+            token = "",
+            duckName = "",
+            busy = false,
+            error = null,
+        )
+    }
+
+    /**
+     * The token form's one setup step. The token (and optional stable name) are
      * saved before the first connection attempt, so the app can reconnect by
      * itself from then on — even after days with the bridge off.
      */
@@ -143,22 +215,226 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _connect.value = current.copy(error = "Enter a valid DuckDNS name, or leave it empty")
             return
         }
-        prefs.edit()
-            .putString("token", token)
-            .putString("duckName", name ?: "")
-            .apply()
-        _connect.value = current.copy(
+        // Typing the token again should not silently add a second copy of a
+        // computer that is already paired with that token.
+        val existing = machines.firstOrNull { it.token == token }
+        val target = if (existing != null) {
+            updateMachine(
+                existing.copy(duckName = name ?: existing.duckName),
+                activate = true,
+            )
+        } else {
+            val machine = Machine(
+                id = UUID.randomUUID().toString(),
+                name = "My computer",
+                token = token,
+                duckName = name ?: "",
+                lanUrls = emptyList(),
+                origin = null,
+            )
+            addMachine(machine)
+            machine
+        }
+        activate(target)
+        _connect.value = ConnectState(
             token = token,
-            duckName = name ?: "",
+            duckName = target.duckName,
             paired = true,
             busy = false,
             error = null,
         )
+        resetConnection()
         lastResolveAt = 0
         startConnectionLoop()
     }
 
+    /**
+     * Redeems a scanned ticket and adopts whatever computer answered. The
+     * ticket is single-role: it becomes the active machine as soon as the
+     * answer arrives, so the sessions list is live a moment later.
+     */
+    fun redeemPair(link: PairLink) {
+        if (pairing) return
+        pairing = true
+        _pairBusy.value = true
+        _pairNotice.value = null
+        viewModelScope.launch {
+            val started = System.currentTimeMillis()
+            try {
+                val result = PairHandshake.redeem(link.origin, link.code, link.name)
+                if (result == null) {
+                    _pairNotice.value = PairNotice(
+                        "That pairing code did not work — it may have expired. Scan the " +
+                            "code in the bridge window again, or type the token by hand.",
+                        failed = true,
+                    )
+                    return@launch
+                }
+                adoptPairing(result)
+                _pairNotice.value = PairNotice(
+                    if (result.name.isNotBlank()) "Paired with ${result.name}." else "Paired.",
+                    failed = false,
+                )
+            } finally {
+                // Leave the spinner visible long enough to read, so a fast
+                // grant does not flash the sheet.
+                val elapsed = System.currentTimeMillis() - started
+                if (elapsed < 400) delay(400 - elapsed)
+                pairing = false
+                _pairBusy.value = false
+            }
+        }
+    }
+
+    private fun adoptPairing(result: com.clauderemote.app.data.PairResult) {
+        val existing = machines.firstOrNull { it.token == result.token }
+        val lan = (result.lan + if (Discovery.isLanUrl(result.origin)) listOf(result.origin) else emptyList())
+            .filter { Discovery.isLanUrl(it) }
+            .distinct()
+        val machine = if (existing != null) {
+            updateMachine(
+                existing.copy(
+                    name = result.name.ifBlank { existing.name },
+                    token = result.token,
+                    lanUrls = (lan + existing.lanUrls).distinct().take(3),
+                    origin = result.origin,
+                ),
+                activate = true,
+            )
+        } else {
+            val machine = Machine(
+                id = UUID.randomUUID().toString(),
+                name = result.name.ifBlank { "My computer" },
+                token = result.token,
+                duckName = "",
+                lanUrls = lan,
+                origin = result.origin,
+            )
+            addMachine(machine)
+            machine
+        }
+        // The ticket was just answered from this address over the channel it
+        // names, so activate() seeds the connection loop with its LAN urls.
+        activate(machine)
+        _connect.value = ConnectState(
+            token = machine.token,
+            duckName = machine.duckName,
+            paired = true,
+            busy = false,
+            error = null,
+        )
+        _mode.value = ConnectMode.Token
+        resetConnection()
+        lastResolveAt = 0
+        startConnectionLoop()
+    }
+
+    /** Switches the live connection to another saved computer. */
+    fun switchMachine(id: String) {
+        val machine = machines.firstOrNull { it.id == id } ?: return
+        if (machine.id == activeMachineId && client != null) return
+        activate(machine)
+        _connect.value = ConnectState(
+            token = machine.token,
+            duckName = machine.duckName,
+            paired = true,
+            busy = false,
+            error = null,
+        )
+        _pairNotice.value = null
+        resetConnection()
+        lastResolveAt = 0
+        startConnectionLoop()
+    }
+
+    /**
+     * Removes a computer. Removing the active one promotes the next saved
+     * computer, and removing the last returns to the pair-once screen.
+     */
+    fun removeMachine(id: String) {
+        val remaining = machines.filterNot { it.id == id }
+        val removedActive = id == activeMachineId
+        machines = remaining
+        _machines.value = remaining
+        Machines.save(prefs, remaining)
+        val next = Machines.activeId(prefs, remaining)
+        activeMachineId = next
+        _activeMachine.value = next
+        Machines.setActive(prefs, next)
+        Machines.mirror(prefs, remaining.firstOrNull { it.id == next })
+        if (!removedActive) return
+        resetConnection()
+        val target = remaining.firstOrNull { it.id == next }
+        if (target == null) {
+            _connect.value = ConnectState() // unpaired
+            _mode.value = ConnectMode.Qr
+        } else {
+            _connect.value = ConnectState(
+                token = target.token,
+                duckName = target.duckName,
+                paired = true,
+            )
+            knownLan.clear()
+            knownLan.addAll(target.lanUrls)
+            // The new computer's real addresses replace any the old one left
+            // behind in the legacy mirror.
+            prefs.edit().putString("lanUrls", JSONArray(target.lanUrls).toString()).apply()
+            lastResolveAt = 0
+            startConnectionLoop()
+        }
+    }
+
+    private fun addMachine(machine: Machine) {
+        machines = machines + machine
+        _machines.value = machines
+        Machines.save(prefs, machines)
+    }
+
+    private fun updateMachine(machine: Machine, activate: Boolean): Machine {
+        machines = machines.map { if (it.id == machine.id) machine else it }
+        _machines.value = machines
+        Machines.save(prefs, machines)
+        if (activate) this.activeMachineId = machine.id
+        return machine
+    }
+
+    /**
+     * Makes [machine] the active one: the machines list, the active id and the
+     * legacy keys the watcher/finder/push paths read all move together.
+     */
+    private fun activate(machine: Machine) {
+        activeMachineId = machine.id
+        _activeMachine.value = machine.id
+        Machines.setActive(prefs, machine.id)
+        Machines.mirror(prefs, machine)
+        // Pairing or switching is a deliberate "connect", so it also undoes a
+        // previous Disconnect and starts from this computer's known addresses
+        // instead of whatever the last one left behind.
+        if (disconnected) {
+            disconnected = false
+            prefs.edit().putBoolean("disconnected", false).apply()
+        }
+        knownLan.clear()
+        knownLan.addAll(machine.lanUrls)
+    }
+
     fun disconnect() {
+        val machine = activeMachine()
+        if (machine != null) {
+            // "Disconnect" means stop watching, not forget the computer: the
+            // saved token stays so a later Pair brings it straight back.
+            Machines.mirror(prefs, null)
+        }
+        resetConnection()
+        // Persisted so a relaunch does not quietly reconnect to the machine
+        // the user just disconnected from; a later Pair clears it.
+        disconnected = true
+        prefs.edit().putBoolean("disconnected", true).apply()
+        _connect.value = _connect.value.copy(paired = false, busy = false)
+    }
+
+    /** Stops every live loop and forgets the connected client, no storage change. */
+    private fun resetConnection() {
         connectionJob?.cancel()
         pollJob?.cancel()
         chatJob?.cancel()
@@ -166,12 +442,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         lanProbeJob?.cancel()
         streamJob?.cancel()
         client = null
+        connectionJob = null
+        openSessionId = null
         activeRemote = false
         _connected.value = false
         _sessions.value = emptyList()
         _entries.value = emptyList()
+        _plan.value = null
         _sessionsError.value = null
-        _connect.value = _connect.value.copy(paired = false, busy = false)
     }
 
     /**
@@ -294,6 +572,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sessionsError.value = null
         _connect.value = _connect.value.copy(error = null, busy = false)
         _connected.value = true
+        rememberOrigin(url)
         if (!activeRemote) rememberLan(url)
         startSessionPolling()
         // A chat left open across a reconnect resumes its own polling too.
@@ -305,6 +584,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (_notify.value) {
             viewModelScope.launch { PushRegistrar.registerOn(getApplication<Application>(), candidate) }
         }
+        refreshMachineName(candidate)
+    }
+
+    /**
+     * A machine paired by token starts out as "My computer". The bridge knows
+     * its own name, so ask it once per connection — the switcher reads much
+     * better with real names, and a name from the QR ticket is authoritative.
+     */
+    private fun refreshMachineName(candidate: BridgeClient) {
+        val machine = activeMachine() ?: return
+        if (machine.name != "My computer" && machine.name.isNotBlank()) return
+        viewModelScope.launch {
+            val meta = candidate.info() ?: return@launch
+            val current = machines.firstOrNull { it.id == machine.id } ?: return@launch
+            if (current.name != "My computer") return@launch
+            updateMachine(current.copy(name = meta.name), activate = false)
+        }
+    }
+
+    /** Records where the active machine answered last, for the switcher. */
+    private fun rememberOrigin(url: String) {
+        val machine = activeMachine() ?: return
+        if (machine.origin == url) return
+        updateMachine(machine.copy(origin = url), activate = false)
     }
 
     private fun startSessionPolling() {
@@ -443,6 +746,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         knownLan.clear()
         knownLan.addAll(lan)
         prefs.edit().putString("lanUrls", JSONArray(lan).toString()).apply()
+        // The machines list carries the same addresses, for the next time this
+        // computer becomes active again.
+        val machine = activeMachine() ?: return
+        if (machine.lanUrls == lan) return
+        updateMachine(machine.copy(lanUrls = lan), activate = false)
     }
 
     private fun loadLan(): List<String> {

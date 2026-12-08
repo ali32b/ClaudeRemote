@@ -66,6 +66,20 @@ object Discovery {
             (first == 172 && second in 16..31)
     }
 
+    /**
+     * True for an address the app will redeem a QR pairing ticket against: a
+     * plain-HTTP LAN bridge or a Cloudflare quick tunnel. A hand-crafted
+     * `clauderemote://` link cannot point the redemption at an arbitrary host.
+     */
+    fun isPairOrigin(url: String): Boolean {
+        val uri = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        if (uri.userInfo != null) return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        if (scheme == "http" && isLanUrl(url)) return true
+        return scheme == "https" && host.endsWith(".trycloudflare.com")
+    }
+
     suspend fun resolve(token: String, nameInput: String): Rendezvous = withContext(Dispatchers.IO) {
         val host = normalizeName(nameInput) ?: throw IllegalArgumentException("Invalid DuckDNS name")
         val aad = "rdv-v1|$host"

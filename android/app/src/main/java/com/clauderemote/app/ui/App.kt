@@ -23,10 +23,12 @@ import com.clauderemote.app.AppVisibility
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.PushRegistrar
 import com.clauderemote.app.WatchService
+import com.clauderemote.app.data.PairLink
 import com.clauderemote.app.data.Session
 
 sealed interface Route {
     data object Connect : Route
+    data object AddMachine : Route
     data object Sessions : Route
     data class Chat(val session: Session) : Route
 }
@@ -36,10 +38,13 @@ fun AppRoot(
     vm: AppViewModel,
     openSessionId: String? = null,
     onSessionOpened: () -> Unit = {},
+    pairLink: PairLink? = null,
+    onPairHandled: () -> Unit = {},
 ) {
     val connectState by vm.connect.collectAsStateWithLifecycle()
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
+    val pairNotice by vm.pairNotice.collectAsStateWithLifecycle()
     val context = LocalContext.current
 
     // Fast polling belongs to a visible screen only. Tell the view model and
@@ -81,6 +86,21 @@ fun AppRoot(
         route = if (connectState.paired) Route.Sessions else Route.Connect
     }
 
+    // A scanned QR arrives as clauderemote://pair?... — from a cold start or
+    // while the app is already open (singleTop). The link is redeemed once and
+    // handed back so a recomposition cannot redeem the same ticket again.
+    LaunchedEffect(pairLink) {
+        val link = pairLink ?: return@LaunchedEffect
+        vm.redeemPair(link)
+        onPairHandled()
+    }
+
+    // A successful pairing adopts a computer, so the sessions screen is where
+    // the user lands — whether they started at Connect or at Add a computer.
+    LaunchedEffect(pairNotice) {
+        if (pairNotice?.failed == false) route = Route.Sessions
+    }
+
     // A tapped "finished" notification opens that session directly.
     LaunchedEffect(openSessionId, sessions, connectState.paired) {
         val id = openSessionId ?: return@LaunchedEffect
@@ -96,7 +116,9 @@ fun AppRoot(
         vm.closeChat()
         route = Route.Sessions
     }
-    BackHandler(enabled = route is Route.Chat, onBack = closeChat)
+    BackHandler(enabled = route is Route.Chat || route is Route.AddMachine) {
+        if (route is Route.Chat) closeChat() else route = Route.Sessions
+    }
 
     // FCM is the battery-free path: Google Play Services wakes the app only
     // when a session finishes, so nothing polls in the background. Builds
@@ -138,12 +160,18 @@ fun AppRoot(
     Crossfade(targetState = route, label = "route") { current ->
         when (current) {
             Route.Connect -> ConnectScreen(vm)
+            Route.AddMachine -> ConnectScreen(
+                vm = vm,
+                adding = true,
+                onBack = { route = Route.Sessions },
+            )
             Route.Sessions -> SessionsScreen(
                 vm = vm,
                 notifyEnabled = notifyEnabled,
                 onToggleNotify = { vm.setNotificationsEnabled(!notifyEnabled) },
                 onOpen = { route = Route.Chat(it) },
                 onDisconnect = { vm.disconnect() },
+                onAddComputer = { route = Route.AddMachine },
             )
             is Route.Chat -> ChatScreen(
                 vm = vm,

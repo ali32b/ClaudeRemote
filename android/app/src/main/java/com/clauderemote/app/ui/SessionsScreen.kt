@@ -20,24 +20,40 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
@@ -47,6 +63,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
+import com.clauderemote.app.data.Machine
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.ui.theme.Accent
 import com.clauderemote.app.ui.theme.Amber
@@ -58,8 +75,10 @@ import com.clauderemote.app.ui.theme.Mint
 import com.clauderemote.app.ui.theme.Rose
 import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionsScreen(
     vm: AppViewModel,
@@ -67,12 +86,30 @@ fun SessionsScreen(
     onToggleNotify: () -> Unit,
     onOpen: (Session) -> Unit,
     onDisconnect: () -> Unit,
+    onAddComputer: () -> Unit,
 ) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val error by vm.sessionsError.collectAsStateWithLifecycle()
     val connected by vm.connected.collectAsStateWithLifecycle()
+    val machines by vm.machineList.collectAsStateWithLifecycle()
+    val activeId by vm.activeMachine.collectAsStateWithLifecycle()
+    val pairNotice by vm.pairNotice.collectAsStateWithLifecycle()
+    val pairBusy by vm.pairBusy.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val busyCount = sessions.count { it.status == "busy" }
+    val active = machines.firstOrNull { it.id == activeId } ?: machines.firstOrNull()
+
+    var showMachines by remember { mutableStateOf(false) }
+    var pendingRemove by remember { mutableStateOf<Machine?>(null) }
+    val sheetState = rememberModalBottomSheetState()
+
+    // A success notice is a confirmation, not a record — let it fade by itself.
+    LaunchedEffect(pairNotice) {
+        if (pairNotice?.failed == false) {
+            delay(4000)
+            vm.dismissPairNotice()
+        }
+    }
 
     Box(
         Modifier
@@ -92,10 +129,20 @@ fun SessionsScreen(
             ) {
                 Column(Modifier.weight(1f)) {
                     Text("Sessions", style = MaterialTheme.typography.headlineMedium, color = TextHi)
+                    Spacer(Modifier.height(6.dp))
+                    MachinePill(
+                        name = active?.name ?: "My computer",
+                        connected = connected,
+                        pairing = pairBusy,
+                        onClick = { showMachines = true },
+                    )
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         "$busyCount working · ${sessions.size} live",
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.bodySmall,
                         color = TextLo,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 IconButton(onClick = { scope.launch { vm.refreshSessions() } }) {
@@ -122,6 +169,20 @@ fun SessionsScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
+                if (pairBusy) {
+                    item { NoticeCard("Pairing…", "Exchanging the code from your PC for a token.", Amber) }
+                }
+                val notice = pairNotice
+                if (notice != null) {
+                    item {
+                        NoticeCard(
+                            title = if (notice.failed) "Pairing failed" else "Paired",
+                            message = notice.text,
+                            color = if (notice.failed) Rose else Mint,
+                            onDismiss = vm::dismissPairNotice,
+                        )
+                    }
+                }
                 val err = error
                 if (!connected) {
                     item { ConnectingCard(err) }
@@ -136,6 +197,225 @@ fun SessionsScreen(
                 }
             }
         }
+    }
+
+    if (showMachines) {
+        ModalBottomSheet(
+            onDismissRequest = { showMachines = false },
+            sheetState = sheetState,
+            containerColor = InkSurface,
+        ) {
+            Column(Modifier.padding(bottom = 28.dp)) {
+                Text(
+                    "Computers",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextHi,
+                    modifier = Modifier.padding(horizontal = 22.dp),
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Sessions open on the active computer.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextLo,
+                    modifier = Modifier.padding(horizontal = 22.dp),
+                )
+                Spacer(Modifier.height(14.dp))
+                for (machine in machines) {
+                    MachineRow(
+                        machine = machine,
+                        active = machine.id == active?.id,
+                        connected = connected,
+                        onSelect = {
+                            showMachines = false
+                            vm.switchMachine(machine.id)
+                        },
+                        onRemove = { pendingRemove = machine },
+                    )
+                }
+                HorizontalDivider(color = Line, modifier = Modifier.padding(vertical = 6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            showMachines = false
+                            onAddComputer()
+                        }
+                        .padding(horizontal = 22.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(Icons.Filled.Add, contentDescription = null, tint = Accent)
+                    Spacer(Modifier.width(14.dp))
+                    Text(
+                        "Add a computer",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextHi,
+                    )
+                }
+            }
+        }
+    }
+
+    val target = pendingRemove
+    if (target != null) {
+        AlertDialog(
+            onDismissRequest = { pendingRemove = null },
+            containerColor = InkSurface,
+            title = { Text("Remove ${target.name}?", color = TextHi) },
+            text = {
+                Text(
+                    if (target.id == active?.id) {
+                        "This disconnects from it and forgets its token on this phone. " +
+                            "You can pair again with a new QR code."
+                    } else {
+                        "Its pairing token is forgotten on this phone. The computer itself is unchanged."
+                    },
+                    color = TextLo,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingRemove = null
+                        if (machines.size <= 1) showMachines = false
+                        vm.removeMachine(target.id)
+                    }
+                ) {
+                    Text("Remove", color = Rose)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemove = null }) {
+                    Text("Cancel", color = TextLo)
+                }
+            },
+        )
+    }
+}
+
+/** The active computer, and the way to the others. */
+@Composable
+private fun MachinePill(
+    name: String,
+    connected: Boolean,
+    pairing: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .background(InkSurface, RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+            .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (pairing) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(10.dp),
+                strokeWidth = 1.5.dp,
+                color = Accent,
+            )
+        } else {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .background(if (connected) Mint else Amber, CircleShape)
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            name,
+            style = MaterialTheme.typography.labelLarge,
+            color = TextHi,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 150.dp),
+        )
+        Icon(
+            Icons.Filled.KeyboardArrowDown,
+            contentDescription = "Switch computer",
+            tint = TextLo,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+}
+
+@Composable
+private fun MachineRow(
+    machine: Machine,
+    active: Boolean,
+    connected: Boolean,
+    onSelect: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    val subtitle = when {
+        active && connected -> "Connected"
+        active -> "Connecting…"
+        else -> machineAddress(machine)
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect)
+            .padding(start = 22.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(10.dp)
+                .background(
+                    when {
+                        active && connected -> Mint
+                        active -> Amber
+                        else -> Line
+                    },
+                    CircleShape,
+                )
+        )
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                machine.name,
+                style = MaterialTheme.typography.titleMedium,
+                color = TextHi,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = TextLo,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (active) {
+            Icon(
+                Icons.Filled.Check,
+                contentDescription = "Active computer",
+                tint = Accent,
+                modifier = Modifier.padding(horizontal = 12.dp),
+            )
+        } else {
+            IconButton(onClick = onRemove) {
+                Icon(
+                    Icons.Filled.Delete,
+                    contentDescription = "Remove ${machine.name}",
+                    tint = TextLo,
+                )
+            }
+        }
+    }
+}
+
+private fun machineAddress(machine: Machine): String {
+    val origin = machine.origin
+        ?.removePrefix("https://")
+        ?.removePrefix("http://")
+        ?.trimEnd('/')
+    return when {
+        !origin.isNullOrBlank() -> origin
+        machine.duckName.isNotBlank() -> machine.duckName
+        else -> "Paired"
     }
 }
 
@@ -251,16 +531,30 @@ private fun ConnectingCard(message: String?) {
 }
 
 @Composable
-private fun NoticeCard(title: String, message: String, color: Color) {
+private fun NoticeCard(
+    title: String,
+    message: String,
+    color: Color,
+    onDismiss: (() -> Unit)? = null,
+) {
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.10f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, style = MaterialTheme.typography.titleMedium, color = color)
-            Spacer(Modifier.height(4.dp))
-            Text(message, style = MaterialTheme.typography.bodyMedium, color = TextLo)
+        Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text(title, style = MaterialTheme.typography.titleMedium, color = color)
+                Spacer(Modifier.height(4.dp))
+                Text(message, style = MaterialTheme.typography.bodyMedium, color = TextLo)
+            }
+            if (onDismiss != null) {
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Filled.Close, contentDescription = "Dismiss", tint = TextLo)
+                }
+            } else {
+                Spacer(Modifier.width(12.dp))
+            }
         }
     }
 }

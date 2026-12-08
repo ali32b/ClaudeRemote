@@ -104,6 +104,14 @@ data class TranscriptEntry(
 
 enum class ProbeResult { Ok, Unauthorized, Unreachable }
 
+/** What a QR pairing redemption returns: the bridge's token and its own name. */
+data class PairResult(
+    val token: String,
+    val name: String,
+    val lan: List<String>,
+    val origin: String,
+)
+
 class BridgeClient(baseUrl: String, private val token: String) {
 
     private val root = baseUrl.trim().trimEnd('/')
@@ -175,6 +183,16 @@ class BridgeClient(baseUrl: String, private val token: String) {
     }
 
     suspend fun sessions(): List<Session> = parseSessions(call("GET", "/api/sessions"))
+
+    /** The bridge's own name, for the machine switcher and after pairing. */
+    suspend fun info(): Meta? {
+        val o = runCatching { JSONObject(call("GET", "/api/ping")) }.getOrNull() ?: return null
+        if (!o.optBoolean("ok")) return null
+        return Meta(
+            name = o.optString("name").trim().ifBlank { "My computer" },
+            version = o.optString("version").ifBlank { null },
+        )
+    }
 
     private fun parseSessions(text: String): List<Session> {
         val arr = JSONObject(text).optJSONArray("sessions") ?: JSONArray()
