@@ -1,7 +1,17 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
-import { transcriptPathFor, readFrom, readTail, readBefore, readHeadMode, textOf } from './transcript.mjs';
+import {
+  transcriptPathFor,
+  readFrom,
+  readTail,
+  readBefore,
+  readHeadMode,
+  textOf,
+  applyPlanDelta,
+  completePlan,
+} from './transcript.mjs';
 import { deliverMessage } from './inject.mjs';
 import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
@@ -83,6 +93,10 @@ export function startServer(config, log = console) {
   // never sends and the app's watcher remains the fallback.
   const push = createPush(config, log);
   let lastSnapshot = '';
+  // Transcript signatures (mtime:size) per session, so a chat change can be
+  // announced on the event stream instead of the phone polling the file. The
+  // first look at a session only seeds this map — it does not wake anyone.
+  const chatMarks = new Map();
   let closed = false;
   // The Code tab's task list is recorded as repeated update_plan calls. Keep
   // the newest one per session and hide the raw calls from the transcript, so
@@ -94,6 +108,10 @@ export function startServer(config, log = console) {
   // recap-only calls are internal and drop out entirely.
   const turnResultIds = new Map();
   const turnHiddenIds = new Map();
+  // A wrap-up call can be refused (e.g. an action the app cannot offer right
+  // now). Its input still looks like a question, so remember the call and
+  // drop it once its error result arrives — a refusal asked nothing.
+  const turnErrorIds = new Map();
   // A session's current permission mode, learned from its transcript. It
   // decides whether an unattested peer message is delivered or parked.
   const sessionModes = new Map();
@@ -127,8 +145,19 @@ export function startServer(config, log = console) {
   function noteTurns(sessionId, entries) {
     let resultIds = turnResultIds.get(sessionId);
     let hiddenIds = turnHiddenIds.get(sessionId);
+    let errorIds = turnErrorIds.get(sessionId);
     for (const e of entries) {
       for (const b of e.blocks ?? []) {
+        if (b.type === 'tool_result' && b.error && b.id && resultIds?.has(b.id)) {
+          // The wrap-up call was refused, so the question it described never
+          // went to the user; drop both the call and this result.
+          if (!errorIds) {
+            errorIds = new Set();
+            turnErrorIds.set(sessionId, errorIds);
+          }
+          errorIds.add(b.id);
+          continue;
+        }
         if (b.type !== 'tool_use' || b.name !== 'mcp__ccd_turn__wrap_up' || !b.id) continue;
         if (!resultIds) {
           resultIds = new Set();
@@ -149,12 +178,13 @@ export function startServer(config, log = console) {
   function hideTurnCalls(sessionId, entries) {
     const resultIds = turnResultIds.get(sessionId);
     const hiddenIds = turnHiddenIds.get(sessionId);
-    if (!resultIds?.size) return entries;
+    const errorIds = turnErrorIds.get(sessionId);
+    if (!resultIds?.size && !errorIds?.size) return entries;
     return entries.map((e) => {
       const blocks = (e.blocks ?? []).filter(
         (b) =>
-          !(b.type === 'tool_result' && b.id && resultIds.has(b.id)) &&
-          !(b.type === 'tool_use' && b.id && hiddenIds?.has(b.id)),
+          !(b.type === 'tool_result' && b.id && resultIds?.has(b.id)) &&
+          !(b.type === 'tool_use' && b.id && (hiddenIds?.has(b.id) || errorIds?.has(b.id))),
       );
       return blocks.length === (e.blocks ?? []).length
         ? e
@@ -163,12 +193,14 @@ export function startServer(config, log = console) {
   }
 
   function notePlans(sessionId, entries, keepNewest = false) {
-    let latest = null;
     let ids = planCallIds.get(sessionId);
-    for (const e of entries) {
-      for (const b of e.blocks ?? []) {
-        if (b.type === 'tool_use' && b.plan) {
-          latest = { ...b.plan, ts: e.ts ?? null };
+    // Backwards pages may hold an older checklist and stale adjustments; only
+    // collect their call ids (so they stay hidden), never touch the newest
+    // plan already cached.
+    if (keepNewest) {
+      for (const e of entries) {
+        for (const b of e.blocks ?? []) {
+          if (b.type !== 'tool_use' || !(b.plan || b.planDelta)) continue;
           if (!ids) {
             ids = new Set();
             planCallIds.set(sessionId, ids);
@@ -176,10 +208,44 @@ export function startServer(config, log = console) {
           if (b.id) ids.add(b.id);
         }
       }
+      return;
     }
-    // Backwards pages may hold an older checklist; only collect its call ids,
-    // never let it replace the newest plan already cached.
-    if (latest && !(keepNewest && plans.has(sessionId))) plans.set(sessionId, latest);
+    let latest = plans.get(sessionId) ?? null;
+    let changed = false;
+    for (const e of entries) {
+      for (const b of e.blocks ?? []) {
+        if (b.type !== 'tool_use') continue;
+        if (b.plan || b.planDelta) {
+          if (!ids) {
+            ids = new Set();
+            planCallIds.set(sessionId, ids);
+          }
+          if (b.id) ids.add(b.id);
+        }
+        if (b.plan) {
+          latest = { ...b.plan, ts: e.ts ?? null };
+          changed = true;
+        } else if (b.planDelta) {
+          // A bare advance/done/start applies to the checklist on screen, so
+          // the card keeps moving between full updates instead of freezing
+          // at the last whole-list call.
+          const next = applyPlanDelta(latest, b.planDelta);
+          if (next) {
+            latest = { ...next, ts: e.ts ?? null };
+            changed = true;
+          }
+        } else if (b.name === 'mcp__ccd_turn__wrap_up') {
+          // The turn is over: the Code tab checks off whatever is left, and
+          // the finished list disappears.
+          const next = completePlan(latest);
+          if (next) {
+            latest = { ...next, ts: e.ts ?? null };
+            changed = true;
+          }
+        }
+      }
+    }
+    if (latest && changed) plans.set(sessionId, latest);
   }
 
   function hidePlanCalls(sessionId, entries) {
@@ -188,7 +254,7 @@ export function startServer(config, log = console) {
     return entries.map((e) => {
       const blocks = (e.blocks ?? []).filter(
         (b) =>
-          !(b.type === 'tool_use' && b.plan) &&
+          !(b.type === 'tool_use' && (b.plan || b.planDelta)) &&
           !(b.type === 'tool_result' && b.id && ids.has(b.id)),
       );
       // Keep the flat text consistent too: older clients fall back to it when
@@ -270,6 +336,7 @@ export function startServer(config, log = console) {
         res.write('retry: 3000\n\n');
         res.write(`event: sessions\ndata: ${sseData(res, JSON.parse(snapshot()))}\n\n`);
         sseClients.add(res);
+        log.log(`[bridge] session stream opened (${sseClients.size} open)`);
         const heartbeat = setInterval(() => {
           try {
             res.write(': ping\n\n');
@@ -277,9 +344,17 @@ export function startServer(config, log = console) {
             /* closed */
           }
         }, 20_000);
-        req.on('close', () => {
+        // A write into a socket that died without a close event emits 'error'
+        // asynchronously; with no listener Node would take the bridge down.
+        res.on('error', () => {
           clearInterval(heartbeat);
           sseClients.delete(res);
+        });
+        req.on('close', () => {
+          clearInterval(heartbeat);
+          if (sseClients.delete(res)) {
+            log.log(`[bridge] session stream closed (${sseClients.size} open)`);
+          }
         });
         return;
       }
@@ -538,6 +613,35 @@ export function startServer(config, log = console) {
     if (snap !== lastSnapshot) {
       lastSnapshot = snap;
       broadcast('sessions', JSON.parse(snap));
+    }
+    // The same look notices a session's transcript growing. A phone with a
+    // screen open receives {sessionId} here and fetches only that transcript,
+    // instead of asking the bridge for it every couple of seconds — the poll
+    // disappears and the radio wakes only when there is something to show.
+    for (const s of sessions) {
+      const file = transcriptPathFor(config.claudeDir, s);
+      let mark = '';
+      if (file) {
+        try {
+          const st = fs.statSync(file);
+          mark = `${Math.trunc(st.mtimeMs)}:${st.size}`;
+        } catch {
+          mark = '';
+        }
+      }
+      const prev = chatMarks.get(s.sessionId);
+      chatMarks.set(s.sessionId, mark);
+      if (prev !== undefined && prev !== mark) {
+        broadcast('chat', { sessionId: s.sessionId });
+      }
+    }
+    // Sessions end; their marks would otherwise accumulate for the process'
+    // lifetime.
+    if (chatMarks.size > sessions.length) {
+      const live = new Set(sessions.map((s) => s.sessionId));
+      for (const id of chatMarks.keys()) {
+        if (!live.has(id)) chatMarks.delete(id);
+      }
     }
     // One look per second is also exactly what push needs: a busy → idle
     // transition is noticed here, on the bridge, and sent to the phone. The

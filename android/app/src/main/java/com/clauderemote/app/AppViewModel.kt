@@ -7,12 +7,14 @@ import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
 import com.clauderemote.app.data.InboundPolicy
+import com.clauderemote.app.data.Net
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,7 +22,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import java.util.concurrent.ConcurrentHashMap
 
 data class ConnectState(
     val token: String = "",
@@ -92,6 +96,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var connectionJob: Job? = null
     private var noticeJob: Job? = null
     private var lanProbeJob: Job? = null
+    private var streamJob: Job? = null
+    private var lastStreamAttemptAt = 0L
+    // One conflated "transcript changed" signal per open session, fed by the
+    // event stream. A wake sent while no fetch is waiting stays here, so a
+    // change is never lost between two fetches.
+    private val chatKicks = ConcurrentHashMap<String, Channel<Unit>>()
     private var offset = 0L
     private var beforeOffset = -1L
     private var loadingOlder = false
@@ -154,6 +164,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatJob?.cancel()
         noticeJob?.cancel()
         lanProbeJob?.cancel()
+        streamJob?.cancel()
         client = null
         activeRemote = false
         _connected.value = false
@@ -202,11 +213,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val token = state.token.trim()
         if (token.isBlank()) return Attempt.Unpaired
         var rejected = false
+        // LAN addresses cannot answer over cellular; trying them there is only
+        // radio time (each probe may wait out its connect timeout).
+        val onWifi = Net.hasWifi(getApplication())
 
-        for (url in knownLan.toList()) {
-            when (val result = tryCandidate(token, url)) {
-                Candidate.Connected -> return Attempt.Connected
-                is Candidate.Failed -> rejected = rejected || result.unauthorized
+        if (onWifi) {
+            for (url in knownLan.toList()) {
+                when (val result = tryCandidate(token, url)) {
+                    Candidate.Connected -> return Attempt.Connected
+                    is Candidate.Failed -> rejected = rejected || result.unauthorized
+                }
             }
         }
 
@@ -219,10 +235,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val rendezvous = resolveChannels(token, state.duckName)
         val lan = rendezvous.flatMap { it.lan }.filter { Discovery.isLanUrl(it) }.distinct()
         knownLan.addAll(lan)
-        for (url in lan) {
-            when (val result = tryCandidate(token, url)) {
-                Candidate.Connected -> return Attempt.Connected
-                is Candidate.Failed -> rejected = rejected || result.unauthorized
+        if (onWifi) {
+            for (url in lan) {
+                when (val result = tryCandidate(token, url)) {
+                    Candidate.Connected -> return Attempt.Connected
+                    is Candidate.Failed -> rejected = rejected || result.unauthorized
+                }
             }
         }
         for (record in rendezvous) {
@@ -291,33 +309,98 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun startSessionPolling() {
         pollJob?.cancel()
+        // A stream opened against an older client must not outlive the switch.
+        streamJob?.cancel()
+        lastStreamAttemptAt = 0
         // The screen may have gone away while a connection was being adopted;
         // the background watcher owns polling then, not this view model.
         if (!uiVisible) return
         pollJob = viewModelScope.launch {
+            var quietMs = SESSION_POLL_FAST_MS
+            var signature = ""
             while (true) {
-                refreshSessions()
+                // With the stream live its events are the source of truth; a
+                // timer fetch here would only duplicate what it already
+                // delivers. Without a stream this loop does the looking.
+                if (streamJob?.isActive != true && !refreshSessions()) {
+                    // The connection loop owns recovery and adopt() restarts
+                    // this loop; nothing more should touch the dead client.
+                    chatJob?.cancel()
+                    streamJob?.cancel()
+                    break
+                }
                 maybeProbeLan()
-                delay(2_000)
+                maybeStartSessionStream()
+                val sessions = _sessions.value
+                val busy = sessions.any { it.status == "busy" }
+                val nowSignature = sessions.joinToString("|") { "${it.sessionId}:${it.status}" }
+                val changed = nowSignature != signature
+                signature = nowSignature
+                val streamed = streamJob?.isActive == true
+                val idleCap = when {
+                    // With a live stream updates arrive on their own; the
+                    // poll loop is only a liveness check.
+                    streamed -> SESSION_POLL_STREAMED_MS
+                    !activeRemote -> SESSION_POLL_FAST_MS
+                    else -> SESSION_POLL_IDLE_MS
+                }
+                quietMs = if (!streamed && (busy || changed)) {
+                    SESSION_POLL_FAST_MS
+                } else {
+                    (quietMs * 2).coerceAtMost(idleCap)
+                }
+                delay(quietMs)
             }
         }
     }
 
-    suspend fun refreshSessions() {
+    /**
+     * The live stream is the primary source while the screen is open; the poll
+     * loop above stays as the safety net. A stream that ended (a network
+     * switch, a closed tunnel) is retried at most once a minute, so a bridge
+     * without /api/events is not hammered and a flaky link keeps its polling.
+     */
+    private fun maybeStartSessionStream() {
+        if (!uiVisible || client == null || streamJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        if (now - lastStreamAttemptAt < STREAM_RETRY_MS) return
         val c = client ?: return
-        runCatching { c.sessions() }
+        lastStreamAttemptAt = now
+        streamJob = viewModelScope.launch {
+            runCatching {
+                c.streamSessions(
+                    onChat = { id ->
+                        chatKicks.computeIfAbsent(id) { Channel(Channel.CONFLATED) }
+                            .trySend(Unit)
+                    },
+                ) { sessions ->
+                    _sessions.value = sessions
+                    _sessionsError.value = null
+                    _connected.value = true
+                }
+            }
+        }
+    }
+
+    /** One session-list look; false means it failed and the caller should check the stream. */
+    suspend fun refreshSessions(): Boolean {
+        val c = client ?: return false
+        return runCatching { c.sessions() }
             .onSuccess {
                 _sessions.value = it
                 _sessionsError.value = null
                 _connected.value = true
             }
             .onFailure {
-                if (_connected.value) {
+                // While the live stream is healthy it is the source of truth;
+                // one failed safety poll must not take the screen down.
+                if (streamJob?.isActive != true) {
                     _connected.value = false
                     _sessionsError.value = "Waiting for your bridge…"
                     startConnectionLoop()
                 }
             }
+            .isSuccess
     }
 
     /**
@@ -327,6 +410,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun maybeProbeLan() {
         if (!activeRemote || knownLan.isEmpty() || lanProbeJob?.isActive == true) return
+        // With no Wi-Fi connected a LAN address cannot answer; the probe would
+        // just hold the radio awake for nothing.
+        if (!Net.hasWifi(getApplication())) return
         val now = System.currentTimeMillis()
         if (now - lastLanProbeAt < LAN_PROBE_INTERVAL_MS) return
         lastLanProbeAt = now
@@ -396,6 +482,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             pollJob?.cancel()
             chatJob?.cancel()
             lanProbeJob?.cancel()
+            streamJob?.cancel()
             if (!_connected.value) connectionJob?.cancel()
             return
         }
@@ -430,29 +517,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatJob?.cancel()
         if (!uiVisible) return
         chatJob = viewModelScope.launch {
+            var quietMs = CHAT_POLL_FAST_MS
             while (true) {
                 val c = client ?: break
-                runCatching { c.transcript(sessionId, offset) }.onSuccess { page ->
-                    if (page.nextOffset < offset) {
-                        offset = 0
-                        _entries.value = emptyList()
-                    } else {
-                        if (page.entries.isNotEmpty()) {
-                            val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
-                            val fresh = HashSet<String>()
-                            val added = page.entries.filter {
-                                val key = entryKey(it)
-                                key !in known && fresh.add(key)
+                var fresh = false
+                val ok = runCatching { c.transcript(sessionId, offset) }
+                    .onSuccess { page ->
+                        if (page.nextOffset < offset) {
+                            offset = 0
+                            _entries.value = emptyList()
+                            fresh = true
+                        } else {
+                            if (page.entries.isNotEmpty()) {
+                                val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
+                                val seen = HashSet<String>()
+                                val added = page.entries.filter {
+                                    val key = entryKey(it)
+                                    key !in known && seen.add(key)
+                                }
+                                if (added.isNotEmpty()) {
+                                    _entries.value = _entries.value + added
+                                    fresh = true
+                                }
                             }
-                            if (added.isNotEmpty()) _entries.value = _entries.value + added
+                            offset = page.nextOffset
                         }
-                        offset = page.nextOffset
+                        if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
+                        page.plan?.let { _plan.value = it }
+                        page.inbound?.let { _inbound.value = it }
                     }
-                    if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
-                    page.plan?.let { _plan.value = it }
-                    page.inbound?.let { _inbound.value = it }
+                    .isSuccess
+                if (!ok) break
+                if (streamJob?.isActive == true) {
+                    // The bridge watches this transcript itself and announces
+                    // every change on the stream, so there is nothing to poll
+                    // for: wait for that announcement instead. The timeout is
+                    // a safety net — an older bridge never sends chat events,
+                    // and a dead stream ends this wait and falls back to the
+                    // cadence below.
+                    val kick = chatKicks.computeIfAbsent(sessionId) {
+                        Channel(Channel.CONFLATED)
+                    }
+                    withTimeoutOrNull(CHAT_STREAM_IDLE_MS) { kick.receive() }
+                    continue
                 }
-                delay(1_500)
+                val busy = _sessions.value.any {
+                    it.sessionId == sessionId && it.status == "busy"
+                }
+                val idleCap = if (activeRemote) CHAT_POLL_IDLE_MS else CHAT_POLL_FAST_MS
+                quietMs = if (busy || fresh) {
+                    CHAT_POLL_FAST_MS
+                } else {
+                    (quietMs * 2).coerceAtMost(idleCap)
+                }
+                delay(quietMs)
             }
         }
     }
@@ -488,6 +606,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun closeChat() {
         chatJob?.cancel()
         chatJob = null
+        openSessionId?.let { chatKicks.remove(it) }
         openSessionId = null
     }
 
@@ -519,6 +638,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     noticeJob = viewModelScope.launch {
                         delay(if (held) 20_000 else 8_000)
                         _sendNotice.value = null
+                    }
+                    // A sent prompt starts a turn. Poll fast now instead of
+                    // waiting out an idle backoff on the current session.
+                    if (uiVisible) {
+                        startSessionPolling()
+                        startChatPolling(sessionId)
                     }
                 }
                 .onFailure { _sendError.value = it.message ?: "Send failed" }
@@ -568,6 +693,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val RETRY_MS = 12_000L
         const val RESOLVE_MIN_INTERVAL_MS = 60_000L
-        const val LAN_PROBE_INTERVAL_MS = 30_000L
+        const val LAN_PROBE_INTERVAL_MS = 60_000L
+
+        // Foreground poll cadence. Busy or changing state polls fast; a quiet
+        // screen backs off — but only through the tunnel, where every request
+        // costs radio time. On the LAN the fast cadence is cheap and stays.
+        const val SESSION_POLL_FAST_MS = 2_000L
+        const val SESSION_POLL_IDLE_MS = 10_000L
+        // While the SSE stream is live the poll loop only verifies liveness.
+        const val SESSION_POLL_STREAMED_MS = 30_000L
+        const val STREAM_RETRY_MS = 60_000L
+        const val CHAT_POLL_FAST_MS = 1_500L
+        const val CHAT_POLL_IDLE_MS = 8_000L
+        // While streamed, a chat is fetched only when the bridge says its
+        // transcript changed; this long timeout just keeps a safety refresh.
+        const val CHAT_STREAM_IDLE_MS = 60_000L
     }
 }

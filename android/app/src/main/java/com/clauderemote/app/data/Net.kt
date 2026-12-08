@@ -1,5 +1,8 @@
 package com.clauderemote.app.data
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
 
@@ -33,4 +36,28 @@ internal object Net {
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Long-lived event streams. The bridge sends a heartbeat every 20 s, so a
+     * read this quiet means the link died and the stream should fall back.
+     */
+    val stream: OkHttpClient = base.newBuilder()
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Whether any Wi-Fi network is connected. Wi-Fi can be behind a VPN or be
+     * non-default (captive portal, no internet) and still carry LAN traffic, so
+     * every connected network is checked, not just the active one. Errs on the
+     * side of true: trying a LAN address only costs time, never correctness.
+     */
+    fun hasWifi(context: Context): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return true
+        return runCatching {
+            manager.allNetworks.any { network ->
+                manager.getNetworkCapabilities(network)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            }
+        }.getOrDefault(true)
+    }
 }

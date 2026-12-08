@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -145,14 +146,39 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
             last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
         }.collect { atEnd -> if (atEnd) follow = true }
     }
-    LaunchedEffect(timeline.size, entries.size) {
-        if (follow && !readingHistory && timeline.isNotEmpty()) {
-            // Jumping is what keeps a live tail live: scrolling to the last row
-            // clamps at the end of the content, so the newest entry is visible.
-            // entries.size matters too: while Claude works, new tool calls land
-            // inside the last activity group without adding a row, and a live
-            // tail should still follow them.
-            listState.scrollToItem(timeline.lastIndex)
+    LaunchedEffect(follow, listState, timeline.size, entries.size) {
+        if (!follow || timeline.isEmpty()) return@LaunchedEffect
+        if (!readingHistory) {
+            // Ask for the newest row before the frame that lays it out, not
+            // after it: a scrollBy here would run only once the new message
+            // has already been drawn below the fold. Offset 0 is the exact,
+            // documented request — the row's top goes to the viewport top, and
+            // the list clamps it to the true content end. A big offset is a
+            // trap: a negative one asks for a position above the content, so
+            // the list searches backwards to fill the viewport, which reads as
+            // random jumps into history.
+            listState.requestScrollToItem(timeline.lastIndex)
+        }
+        // Then keep watching the layout while the tail is followed: a row can
+        // grow after the frame that added it — a group gains a step, the plan
+        // card above the list appears or grows, the keyboard resizes the
+        // viewport — and each of those moves the true end below the fold until
+        // something else triggers a scroll. When the newest row is already on
+        // screen, scroll forward by exactly how far it hangs below the end.
+        snapshotFlow { listState.layoutInfo }.collect { info ->
+            if (!follow || readingHistory) return@collect
+            val total = info.totalItemsCount
+            if (total == 0) return@collect
+            val last = info.visibleItemsInfo.lastOrNull()
+            if (last == null || last.index < total - 1) {
+                // The newest row is not composed yet; this request is applied
+                // at the next measure.
+                listState.requestScrollToItem(total - 1)
+            } else {
+                val end = info.viewportEndOffset - info.afterContentPadding
+                val below = last.offset + last.size - end
+                if (below > 1) listState.scrollBy(below.toFloat())
+            }
         }
     }
 
@@ -1012,7 +1038,18 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                 "tool_result" -> {
                     val at = block.id?.let { questionAt[it] }
                     val question = at?.let { rows.getOrNull(it) as? TimelineRow.Question }
-                    if (question != null && at != null) {
+                    if (block.error && at != null && block.id != null) {
+                        // A refused wrap-up (or a failed ask) never asked
+                        // anything, so the error text is not its answer: drop
+                        // the card instead of leaving a question the user
+                        // cannot sensibly answer.
+                        rows.removeAt(at)
+                        questionAt.remove(block.id)
+                        for (key in questionAt.keys.toList()) {
+                            val pos = questionAt[key] ?: continue
+                            if (pos > at) questionAt[key] = pos - 1
+                        }
+                    } else if (question != null && at != null) {
                         rows[at] = question.copy(answer = block.text)
                     } else if (block.id != null && (block.id in planIds || block.id in editIds)) {
                         // Plan and edit results are noise: the call itself is
@@ -1061,7 +1098,6 @@ private fun ActivityGroup(
             .fillMaxWidth()
             .background(InkSurface, RoundedCornerShape(12.dp))
             .border(1.dp, Line, RoundedCornerShape(12.dp))
-            .animateContentSize()
     ) {
         Row(
             Modifier
@@ -1078,7 +1114,7 @@ private fun ActivityGroup(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                actionLabel(latest),
+                actionLabel(latest, live),
                 style = MaterialTheme.typography.labelMedium,
                 color = TextHi,
                 maxLines = 1,
@@ -1106,7 +1142,9 @@ private fun ActivityGroup(
                 Modifier.padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                steps.forEach { StepRow(it) }
+                steps.forEachIndexed { index, step ->
+                    StepRow(step, live = live && index == steps.lastIndex)
+                }
             }
         }
     }
@@ -1221,7 +1259,7 @@ private fun EditCard(row: TimelineRow.Edit) {
 }
 
 @Composable
-private fun StepRow(step: Step) {
+private fun StepRow(step: Step, live: Boolean) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showAllResult by rememberSaveable { mutableStateOf(false) }
 
@@ -1246,7 +1284,7 @@ private fun StepRow(step: Step) {
             )
             Spacer(Modifier.width(7.dp))
             Text(
-                actionLabel(step),
+                actionLabel(step, live),
                 style = MaterialTheme.typography.labelMedium,
                 color = TextHi,
                 maxLines = 1,
@@ -1334,22 +1372,80 @@ private fun actionIcon(name: String?): ImageVector = when (name) {
     else -> Icons.Filled.Build
 }
 
-private fun actionLabel(step: Step?): String {
+/**
+ * A step row's wording, following the Code tab: present tense while the step
+ * runs, past tense once its result is in, and the concrete thing it touched —
+ * the search pattern, the file with its line span, the command — rather than
+ * a bare verb. A finished search adds the outcome ("· 9 matches in 2 files").
+ */
+private fun actionLabel(step: Step?, live: Boolean): String {
     if (step == null) return "Working"
     val name = step.name ?: return "Working"
     val desc = step.desc?.trim().orEmpty()
     val target = step.summary.lineSequence().firstOrNull()?.trim().orEmpty()
-    return when (name) {
-        "Edit", "MultiEdit", "Write", "NotebookEdit" -> "Editing ${fileName(target)}"
-        "Read" -> "Reading ${fileName(target)}"
+    val done = !live && step.result != null
+    val verb = { ing: String, ed: String -> if (done) ed else ing }
+    val label = when (name) {
+        "Edit", "MultiEdit", "Write", "NotebookEdit" ->
+            "${verb("Editing", "Edited")} ${fileName(target)}"
+        "Read" ->
+            "${verb("Reading", "Read")} ${fileName(target.replace(READ_RANGE, ""))}${readRange(target)}"
         "Bash" -> desc.ifBlank {
-            if (target.isBlank()) "Running a command" else "Running ${target.take(46)}"
+            if (target.isBlank()) {
+                verb("Running a command", "Ran a command")
+            } else {
+                "${verb("Running", "Ran")} ${target.take(46)}"
+            }
         }
-        "Grep", "Glob" -> "Searching"
-        "WebFetch", "WebSearch" -> "Browsing the web"
-        "Task", "Agent" -> "Delegating"
+        "Grep", "Glob" -> if (target.isBlank()) {
+            verb("Searching", "Searched")
+        } else {
+            "${verb("Searching", "Searched")} ${target.take(40)}"
+        }
+        "WebFetch", "WebSearch" -> verb("Browsing the web", "Browsed the web")
+        "Task", "Agent" -> verb("Delegating", "Delegated")
         else -> desc.ifBlank { shortToolName(name) }
     }
+    return if (done) label + searchOutcome(step) else label
+}
+
+private val READ_RANGE = Regex("""\s*\((\d+)[–\-](\d+)\)\s*$""")
+
+/** " (100–149)" from a ranged Read summary; blank for a whole-file read. */
+private fun readRange(summary: String): String {
+    val m = READ_RANGE.find(summary) ?: return ""
+    return " (${m.groupValues[1]}–${m.groupValues[2]})"
+}
+
+/**
+ * The tail the Code tab puts after a finished search. The bridge caps tool
+ * results, so a huge result may be truncated and the count approximate; the
+ * row still reads better with "· 12 matches in 3 files" than with nothing.
+ */
+private fun searchOutcome(step: Step): String {
+    val result = step.result?.trim().orEmpty()
+    if (result.isEmpty()) return ""
+    when (step.name) {
+        "Grep", "Glob" -> {
+            Regex("^Found (\\d+) files?").find(result)?.let {
+                val n = it.groupValues[1]
+                return " · $n ${if (n == "1") "file" else "files"}"
+            }
+            // In content mode each line reads "path:line:content"; count lines
+            // as matches, but distinct captured paths as files — distinct
+            // "path:line:" strings would just re-count matches.
+            val lineRe = Regex("""^(.+?):\d+:""")
+            val paths = result.lineSequence()
+                .mapNotNull { lineRe.find(it)?.groupValues?.get(1) }
+                .toList()
+            if (paths.isNotEmpty()) {
+                val matches = paths.size
+                val files = paths.distinct().size
+                return " · $matches ${if (matches == 1) "match" else "matches"} in $files ${if (files == 1) "file" else "files"}"
+            }
+        }
+    }
+    return ""
 }
 
 private fun fileName(path: String): String {

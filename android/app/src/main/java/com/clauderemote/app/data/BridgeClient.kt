@@ -1,6 +1,7 @@
 package com.clauderemote.app.data
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -83,6 +84,8 @@ data class TranscriptBlock(
     val text: String,
     val id: String? = null,
     val desc: String? = null,
+    // A tool result that carries an error (a refused call, a failed command).
+    val error: Boolean = false,
     val plan: Plan? = null,
     val ask: Ask? = null,
     val turn: Turn? = null,
@@ -171,8 +174,9 @@ class BridgeClient(baseUrl: String, private val token: String) {
         }.getOrDefault(ProbeResult.Unreachable)
     }
 
-    suspend fun sessions(): List<Session> {
-        val text = call("GET", "/api/sessions")
+    suspend fun sessions(): List<Session> = parseSessions(call("GET", "/api/sessions"))
+
+    private fun parseSessions(text: String): List<Session> {
         val arr = JSONObject(text).optJSONArray("sessions") ?: JSONArray()
         return buildList {
             for (i in 0 until arr.length()) {
@@ -191,6 +195,76 @@ class BridgeClient(baseUrl: String, private val token: String) {
             }
         }
     }
+
+    /**
+     * The live event stream (SSE on /api/events). One open connection carries
+     * the session list immediately and then every change the bridge sees —
+     * the pattern chat apps use — so a visible screen does not poll at all.
+     * Besides `sessions`, the bridge announces a transcript that grew as a
+     * tiny `chat` event ({sessionId}); [onChat] gets that id so an open chat
+     * can fetch just its own transcript on demand. Returns only when the
+     * stream ends; the caller decides whether to retry or fall back.
+     */
+    suspend fun streamSessions(
+        onChat: suspend (String) -> Unit = {},
+        onSessions: suspend (List<Session>) -> Unit,
+    ) =
+        withContext(Dispatchers.IO) {
+            val path = "/api/events"
+            val aad = "GET $path"
+            val request = Request.Builder()
+                .url("$root$path")
+                .header("X-CR-Enc", "v1")
+                .header("X-CR-Auth", transport.authHeader("GET", path))
+                .get()
+                .build()
+            val call = Net.stream.newCall(request)
+            // The read below blocks its thread; cancelling the coroutine must
+            // also cancel the call, or a stopped stream keeps its socket.
+            val handle = coroutineContext.job.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("events HTTP ${resp.code}")
+                    }
+                    val source = resp.body?.source()
+                        ?: throw IllegalStateException("events: empty body")
+                    var event = ""
+                    val data = StringBuilder()
+                    while (true) {
+                        val line = source.readUtf8Line() ?: break
+                        when {
+                            line.isBlank() -> {
+                                if (data.isNotEmpty()) {
+                                    when (event) {
+                                        "sessions" -> onSessions(
+                                            parseSessions(decryptIfNeeded(data.toString(), aad)),
+                                        )
+                                        "chat" -> {
+                                            val o = runCatching {
+                                                JSONObject(decryptIfNeeded(data.toString(), aad))
+                                            }.getOrNull()
+                                            val id = o?.optString("sessionId").orEmpty()
+                                            if (id.isNotBlank()) onChat(id)
+                                        }
+                                    }
+                                }
+                                event = ""
+                                data.setLength(0)
+                            }
+                            line.startsWith(":") -> Unit // heartbeat comment
+                            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                            line.startsWith("data:") -> {
+                                if (data.isNotEmpty()) data.append('\n')
+                                data.append(line.removePrefix("data:").trimStart())
+                            }
+                        }
+                    }
+                }
+            } finally {
+                handle.dispose()
+            }
+        }
 
     data class TranscriptPage(
         val entries: List<TranscriptEntry>,
@@ -335,6 +409,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     text = b.optString("text"),
                                     id = b.optString("id").ifBlank { null },
                                     desc = b.optString("desc").ifBlank { null },
+                                    error = b.optBoolean("error"),
                                     plan = parsePlan(b.optJSONObject("plan")),
                                     ask = parseAsk(b.optJSONObject("ask")),
                                     turn = parseTurn(b.optJSONObject("turn")),

@@ -55,6 +55,42 @@ function toolSummary(input) {
   }
 }
 
+/**
+ * What a step row says, the way the Code tab words it: a search shows its
+ * pattern, a read its line range, a fetch its host. The app turns this into
+ * "Searched X · 9 matches in 2 files" and similar once the result is in.
+ */
+function toolLabel(name, input) {
+  if (!input || typeof input !== 'object') return toolSummary(input);
+  const str = (key) => (typeof input[key] === 'string' ? input[key] : '');
+  if (name === 'Grep' || name === 'Glob') {
+    const pattern = str('pattern') || str('query');
+    if (pattern) return pattern.slice(0, 120);
+  }
+  if (name === 'Read') {
+    const file = str('file_path') || str('path');
+    const from = Number(input.offset);
+    const limit = Number(input.limit);
+    if (file && from > 0 && limit > 0) {
+      return `${file} (${from}–${from + limit - 1})`.slice(0, 200);
+    }
+    if (file) return file.slice(0, 200);
+  }
+  if (name === 'WebFetch' || name === 'WebSearch') {
+    const url = str('url');
+    if (url) {
+      try {
+        return new URL(url).host.slice(0, 120);
+      } catch {
+        return url.slice(0, 120);
+      }
+    }
+    const query = str('query');
+    if (query) return query.slice(0, 120);
+  }
+  return toolSummary(input);
+}
+
 const PLAN_STATUS = new Set(['pending', 'in_progress', 'completed']);
 
 /**
@@ -85,6 +121,54 @@ export function planOf(name, input) {
     items,
     scope: typeof input.scope === 'string' ? input.scope.slice(0, 40) : null,
   };
+}
+
+/**
+ * update_plan can also carry only an adjustment — { advance: true } or
+ * { done: [2], start: 4 } — instead of the whole list. The Code tab applies
+ * it to the checklist it already shows; lift it the same way so the bridge
+ * can do that too.
+ */
+export function planDeltaOf(name, input) {
+  if (name !== 'mcp__ccd_turn__update_plan' || !input || typeof input !== 'object') return null;
+  if (Array.isArray(input.items)) return null;
+  if (input.advance === true) return { advance: true, done: [], start: null };
+  const done = Array.isArray(input.done)
+    ? input.done.filter((n) => Number.isInteger(n) && n > 0).slice(0, 40)
+    : [];
+  const start = Number.isInteger(input.start) && input.start > 0 ? input.start : null;
+  if (!done.length && start == null) return null;
+  return { advance: false, done, start };
+}
+
+/**
+ * Apply one adjustment to a cached checklist. index numbers in the tool call
+ * are 1-based; advance checks off the running item and starts the next one.
+ */
+export function applyPlanDelta(plan, delta) {
+  if (!plan || !Array.isArray(plan.items) || !delta) return null;
+  const items = plan.items.map((item) => ({ ...item }));
+  if (delta.advance) {
+    const active = items.find((i) => i.status === 'in_progress');
+    if (active) active.status = 'completed';
+    const next = items.find((i) => i.status === 'pending');
+    if (next) next.status = 'in_progress';
+  } else {
+    for (const n of delta.done ?? []) {
+      const item = items[n - 1];
+      if (item) item.status = 'completed';
+    }
+    const started = delta.start ? items[delta.start - 1] : null;
+    if (started) started.status = 'in_progress';
+  }
+  return { ...plan, items };
+}
+
+/** A wrap-up ends the turn, so the Code tab checks off the rest of the list. */
+export function completePlan(plan) {
+  if (!plan || !Array.isArray(plan.items)) return null;
+  if (plan.items.every((i) => i.status === 'completed')) return null;
+  return { ...plan, items: plan.items.map((i) => ({ ...i, status: 'completed' })) };
 }
 
 const MAX_DIFF_LINES = 240;
@@ -243,6 +327,7 @@ export function blocksOf(content) {
       blocks.push({ type: 'text', name: null, text: block.text.slice(0, MAX_TEXT) });
     } else if (block.type === 'tool_use') {
       const plan = planOf(block.name, block.input);
+      const planDelta = planDeltaOf(block.name, block.input);
       const ask = askOf(block.name, block.input);
       const turn = turnOf(block.name, block.input);
       const edit = editOf(block.name, block.input);
@@ -254,9 +339,15 @@ export function blocksOf(content) {
         type: 'tool_use',
         id: block.id ?? null,
         name: block.name ?? 'tool',
-        text: plan ? 'Task list' : ask || turn ? 'Question' : toolSummary(block.input),
+        text:
+          plan || planDelta
+            ? 'Task list'
+            : ask || turn
+              ? 'Question'
+              : toolLabel(block.name, block.input),
         ...(desc ? { desc } : {}),
         ...(plan ? { plan } : {}),
+        ...(planDelta ? { planDelta } : {}),
         ...(ask ? { ask } : {}),
         ...(turn ? { turn } : {}),
         ...(edit ? { edit } : {}),
@@ -267,6 +358,7 @@ export function blocksOf(content) {
         id: block.tool_use_id ?? null,
         name: null,
         text: resultText(block.content).slice(0, MAX_TEXT),
+        ...(block.is_error ? { error: true } : {}),
       });
     } else if (block.type === 'image') {
       blocks.push({ type: 'text', name: null, text: '[image]' });

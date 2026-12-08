@@ -6,6 +6,9 @@ import path from 'node:path';
 import {
   blocksOf,
   planOf,
+  planDeltaOf,
+  applyPlanDelta,
+  completePlan,
   askOf,
   turnOf,
   editOf,
@@ -80,6 +83,85 @@ test('ordinary tool calls keep their summary and carry no plan', () => {
   assert.equal(blocks[0].name, 'Read');
   assert.equal(blocks[0].text, 'C:/x/app.kt');
   assert.equal(blocks[0].plan, undefined);
+});
+
+test('search steps carry the pattern, not a stray path', () => {
+  const blocks = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_s',
+      name: 'Grep',
+      input: { pattern: 'rememberLazyListState', path: 'C:/x/app', output_mode: 'content' },
+    },
+  ]);
+  assert.equal(blocks[0].text, 'rememberLazyListState');
+});
+
+test('a ranged Read carries its line span and a fetch its host', () => {
+  const read = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_r',
+      name: 'Read',
+      input: { file_path: 'C:/x/ChatScreen.kt', offset: 100, limit: 50 },
+    },
+  ]);
+  assert.equal(read[0].text, 'C:/x/ChatScreen.kt (100–149)');
+  const fetch = blocksOf([
+    {
+      type: 'tool_use',
+      id: 'toolu_w',
+      name: 'WebFetch',
+      input: { url: 'https://developer.android.com/topic/performance/power', prompt: 'x' },
+    },
+  ]);
+  assert.equal(fetch[0].text, 'developer.android.com');
+});
+
+test('a bare plan advance moves the checklist on instead of freezing it', () => {
+  const plan = planOf('mcp__ccd_turn__update_plan', {
+    items: [
+      { content: 'a', status: 'completed' },
+      { content: 'b', status: 'in_progress' },
+      { content: 'c', status: 'pending' },
+    ],
+  });
+  const advance = planDeltaOf('mcp__ccd_turn__update_plan', { advance: true });
+  assert.ok(advance);
+  const next = applyPlanDelta(plan, advance);
+  assert.deepEqual(next.items.map((i) => i.status), ['completed', 'completed', 'in_progress']);
+
+  const explicit = applyPlanDelta(
+    next,
+    planDeltaOf('mcp__ccd_turn__update_plan', { done: [3], start: 1 }),
+  );
+  assert.deepEqual(explicit.items.map((i) => i.status), ['in_progress', 'completed', 'completed']);
+
+  const blocks = blocksOf([
+    { type: 'tool_use', id: 't2', name: 'mcp__ccd_turn__update_plan', input: { advance: true } },
+  ]);
+  assert.equal(blocks[0].text, 'Task list');
+  assert.deepEqual(blocks[0].planDelta, { advance: true, done: [], start: null });
+});
+
+test('a wrap-up checks off the rest of the list', () => {
+  const plan = planOf('mcp__ccd_turn__update_plan', {
+    items: [
+      { content: 'a', status: 'completed' },
+      { content: 'b', status: 'in_progress' },
+    ],
+  });
+  const done = completePlan(plan);
+  assert.ok(done.items.every((i) => i.status === 'completed'));
+  assert.equal(completePlan(done), null);
+});
+
+test('an errored tool result is flagged so the app can drop its card', () => {
+  const blocks = blocksOf([
+    { type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'refused' },
+  ]);
+  assert.equal(blocks[0].error, true);
+  assert.equal(blocks[0].text, 'refused');
 });
 
 test('AskUserQuestion becomes a structured question', () => {
