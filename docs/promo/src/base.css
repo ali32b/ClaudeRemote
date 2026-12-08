@@ -1,0 +1,53 @@
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Regular.ttf') format('truetype'); font-weight: 400; font-style: normal; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Medium.ttf') format('truetype'); font-weight: 500 600; font-style: normal; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Bold.ttf') format('truetype'); font-weight: 700; font-style: normal; }
+@font-face { font-family: 'Roboto Mono'; src: url('../fonts/RobotoMono-Variable.ttf') format('truetype'); font-weight: 100 700; font-style: normal; }
+
+:root {
+  --ink: #070B14;
+  --ink-soft: #0B1222;
+  --surface: #101828;
+  --elev: #16213A;
+  --line: #22304C;
+  --accent: #7C9CFF;
+  --accent-deep: #5B7BFF;
+  --violet: #9B7CFF;
+  --mint: #34D399;
+  --amber: #F5A524;
+  --rose: #FF6B80;
+  --hi: #E9EEF9;
+  --lo: #93A0B8;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body { background: var(--ink); }
+
+.viewport { width: 1080px; height: 2400px; overflow: hidden; position: relative; background: var(--ink); }
+
+.screen {
+  position: absolute; left: 0; top: 0;
+  width: 412px; height: 916px;
+  overflow: hidden;
+  transform: scale(2.6213592);
+  transform-origin: 0 0;
+  font-family: 'Roboto', sans-serif;
+  color: var(--hi);
+  background: linear-gradient(180deg, var(--ink) 0%, var(--ink-soft) 100%);
+}
+
+svg { display: block; }
+
+/* ---------- system chrome ---------- */
+.statusbar {
+  height: 28px; display: flex; align-items: flex-end; justify-content: space-between;
+  padding: 0 26px 3px 28px; font-size: 13px; font-weight: 500; color: var(--hi);
+}
+.sysicons { display: flex; align-items: center; gap: 5px; }
+.sysicons svg { fill: var(--hi); }
+.navbar { position: absolute; left: 0; right: 0; bottom: 0; height: 22px; background: transparent; }
+.navbar .pill { position: absolute; left: 50%; bottom: 7px; transform: translateX(-50%); width: 108px; height: 4px; border-radius: 2px; background: #E9EEF9; opacity: .85; }
+
+/* ---------- small utilities ---------- */
+.iconbtn { width: 40px; height: 40px; display: flex; align-items: center; justify-content: center; color: var(--lo); }
+.mono { font-family: 'Roboto Mono', monospace; }

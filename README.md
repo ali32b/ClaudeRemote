@@ -6,6 +6,8 @@ A small bridge on your PC + a native Android app. Works on your home Wi-Fi with
 **zero internet**, or remotely through an outbound-only tunnel — no server, no
 account, no cloud in the middle.
 
+![ClaudeRemote — your Code sessions, in your pocket](docs/promo/hero.png)
+
 > **Status:** M1 and M2 complete — the inbox protocol is verified end-to-end
 > ([`docs/protocol.md`](docs/protocol.md)), the **bridge** ([`bridge/`](bridge))
 > serves live sessions, incremental transcripts, message delivery and SSE, and
@@ -38,6 +40,19 @@ ClaudeRemote is an open-source alternative for people who want to:
 - send prompts to a running session,
 - get notified when a session finishes or needs permission,
 - and keep everything on their own machine.
+
+## Screens
+
+Sessions at a glance, the chat rendered like the Code tab, and one-time pairing:
+
+![Session list, live chat and pairing](docs/promo/showcase.png)
+
+![What you get — the whole Code tab in your pocket](docs/promo/features.png)
+
+The printable two-page brochure is at
+[`docs/promo/brochure.pdf`](docs/promo/brochure.pdf); every image, its HTML
+source and the bundled fonts live in [`docs/promo/`](docs/promo). Everything on
+screen is demo data.
 
 ## How it works
 
@@ -296,6 +311,10 @@ It relies on local, undocumented behavior that may change in future Claude Code
 releases. Pin versions and expect breakage; the protocol is documented here so
 it can be repaired quickly.
 
+## Author
+
+Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir).
+
 ## License
 
 [MIT](LICENSE)
@@ -322,3 +341,5 @@ Code نمایش داده می‌شود (لیست کارهای زنده، گرو�
 **امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و
 بدنه‌ها با AES-256-GCM رمز می‌شوند، پیش‌فرض فقط-خواندنی است، و هیچ‌وقت
 مجوزها به‌صورت خودکار تأیید نمی‌شوند.
+
+ساخته‌ی علی — [smartali.ir](https://smartali.ir)

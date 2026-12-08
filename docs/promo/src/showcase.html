@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClaudeRemote — screens</title>
+<style>
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Regular.ttf') format('truetype'); font-weight: 400; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Medium.ttf') format('truetype'); font-weight: 500 600; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Bold.ttf') format('truetype'); font-weight: 700; }
+@font-face { font-family: 'Roboto Mono'; src: url('../fonts/RobotoMono-Variable.ttf') format('truetype'); font-weight: 100 700; }
+:root {
+  --ink:#070B14; --surface:#101828; --line:#22304C; --accent:#7C9CFF; --violet:#9B7CFF;
+  --hi:#E9EEF9; --lo:#93A0B8;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--ink); }
+body { width: 1800px; height: 1080px; overflow: hidden; position: relative; font-family: 'Roboto', sans-serif; color: var(--hi); }
+.bg {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(700px 520px at 50% 4%, rgba(124,156,255,.10), transparent 70%),
+    radial-gradient(620px 620px at 12% 80%, rgba(155,124,255,.10), transparent 70%),
+    radial-gradient(620px 620px at 88% 82%, rgba(124,156,255,.10), transparent 70%),
+    linear-gradient(180deg, #070B14 0%, #0A1120 100%);
+}
+.glow { position: absolute; border-radius: 50%; filter: blur(4px); }
+.glow.g1 { left: 240px; top: 190px; width: 560px; height: 560px; background: radial-gradient(closest-side, rgba(124,156,255,.16), transparent); }
+.glow.g2 { left: 985px; top: 120px; width: 620px; height: 620px; background: radial-gradient(closest-side, rgba(124,156,255,.22), transparent); }
+.glow.g3 { left: 1520px; top: 220px; width: 480px; height: 480px; background: radial-gradient(closest-side, rgba(155,124,255,.15), transparent); }
+
+.brand { position: absolute; left: 88px; top: 46px; display: flex; align-items: center; gap: 11px; }
+.mark { width: 30px; height: 30px; border-radius: 9px; background: linear-gradient(135deg, var(--accent), var(--violet)); display: flex; align-items: center; justify-content: center; font-size: 10.5px; font-weight: 700; color: var(--ink); }
+.brand .name { font-size: 15.5px; font-weight: 500; }
+.brand .tag { margin-left: 4px; font-family: 'Roboto Mono', monospace; font-size: 10px; color: var(--lo); border: 1px solid var(--line); border-radius: 999px; padding: 3px 8px; }
+.repo { position: absolute; right: 88px; top: 52px; font-family: 'Roboto Mono', monospace; font-size: 11px; color: var(--lo); }
+
+.device {
+  position: absolute; width: 318px; padding: 9px; border-radius: 50px; z-index: 2;
+  background: linear-gradient(155deg, #3A4767 0%, #101828 30%, #0A0F1C 100%);
+  box-shadow: 0 44px 90px rgba(0,0,0,.6), 0 0 0 1px rgba(124,156,255,.2), inset 0 0 0 2px rgba(255,255,255,.035);
+}
+.device img { display: block; width: 100%; border-radius: 41px; }
+.device .hole { position: absolute; left: 50%; top: 17px; transform: translateX(-50%); width: 10px; height: 10px; border-radius: 50%; background: #04060B; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08); z-index: 3; }
+.d1 { left: 313px; top: 168px; }
+.d2 { left: 741px; top: 132px; }
+.d3 { left: 1169px; top: 168px; }
+.cap { position: absolute; transform: translateX(-50%); text-align: center; }
+.cap .t { font-size: 16px; font-weight: 500; color: var(--hi); }
+.cap .s { margin-top: 4px; font-size: 13px; color: var(--lo); }
+.c1 { left: 472px; top: 852px; }
+.c2 { left: 900px; top: 852px; }
+.c3 { left: 1328px; top: 852px; }
+</style>
+</head>
+<body>
+  <div class="bg"></div>
+  <div class="glow g1"></div><div class="glow g2"></div><div class="glow g3"></div>
+
+  <div class="brand">
+    <div class="mark">CR</div>
+    <div class="name">ClaudeRemote</div>
+    <div class="tag">screens</div>
+  </div>
+  <div class="repo">github.com/ali32b/ClaudeRemote</div>
+
+  <div class="device d1"><div class="hole"></div><img src="../screens/sessions.png" alt="Session list"></div>
+  <div class="device d2"><div class="hole"></div><img src="../screens/chat.png" alt="Live chat"></div>
+  <div class="device d3"><div class="hole"></div><img src="../screens/connect.png" alt="Pair once"></div>
+
+  <div class="cap c1"><div class="t">Sessions</div><div class="s">busy and idle at a glance</div></div>
+  <div class="cap c2"><div class="t">Live chat</div><div class="s">task list, tool runs, diffs</div></div>
+  <div class="cap c3"><div class="t">Pair once</div><div class="s">the app finds the bridge itself</div></div>
+</body>
+</html>

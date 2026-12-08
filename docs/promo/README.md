@@ -1,0 +1,40 @@
+# Promo kit
+
+Every image here is generated from the HTML/CSS sources in [`src/`](src) — no
+design tools, no external assets at render time (the fonts are bundled).
+
+| File | Size | Use |
+|---|---|---|
+| [`hero.png`](hero.png) | 2560×1280 (2×; GitHub shows 1280×640) | README hero and the repository's social preview |
+| [`showcase.png`](showcase.png) | 2700×1620 (1.5×) | session list, chat and pairing side by side |
+| [`features.png`](features.png) | 2400×1500 (1.5×) | feature overview |
+| [`screens/`](screens) | 1080×2400 | individual app screens |
+| [`brochure.pdf`](brochure.pdf) | 2 × A4 | printable brochure |
+
+Everything on screen is **demo data** — fictional sessions (`api-gateway`,
+`landing-page`, `docs-site`), never a real session name, path or chat message.
+
+## Regenerate
+
+Requires Node 20+ and a Chromium-family browser (Edge or Chrome). The script
+looks in the default install locations; set `EDGE` or `CHROME` to a path if
+yours is elsewhere.
+
+```powershell
+node docs/promo/src/render.mjs          # all artwork
+node docs/promo/src/render.mjs social   # hero + showcase + features
+node docs/promo/src/render.mjs screens  # the three phone screens
+node docs/promo/src/render.mjs brochure # the PDF
+```
+
+## GitHub social preview
+
+GitHub → the repository → **Settings** → **General** → **Social preview** →
+upload [`hero.png`](hero.png). It cannot be set through the API, so it is a
+one-time manual step.
+
+## Fonts
+
+Roboto (Apache 2.0) and Roboto Mono (SIL OFL 1.1) are bundled in
+[`fonts/`](fonts) with their license files; display headlines use the system
+Bahnschrift / Segoe UI Variable with graceful fallbacks.

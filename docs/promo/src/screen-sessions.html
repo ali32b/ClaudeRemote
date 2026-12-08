@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClaudeRemote — Sessions</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  .header { display: flex; align-items: flex-start; justify-content: space-between; padding: 14px 22px 10px; }
+  .header h1 { font-size: 24px; font-weight: 600; letter-spacing: -.2px; }
+  .header .sub { margin-top: 3px; font-size: 13px; color: var(--lo); }
+  .header .sub b { color: var(--hi); font-weight: 500; }
+  .actions { display: flex; align-items: center; gap: 2px; margin-top: -4px; margin-right: -8px; }
+  .actions .iconbtn svg { fill: currentColor; }
+
+  .list { padding: 6px 20px; display: flex; flex-direction: column; gap: 12px; }
+  .card {
+    background: var(--surface); border-radius: 20px; padding: 18px;
+    display: flex; align-items: center; gap: 14px;
+    box-shadow: 0 1px 0 rgba(255,255,255,.03) inset;
+  }
+  .dot { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  .dot.busy { background: var(--amber); box-shadow: 0 0 0 4px rgba(245,165,36,.14); }
+  .dot.idle { background: var(--mint); }
+  .who { min-width: 0; flex: 1; }
+  .who .name { font-size: 16px; font-weight: 500; }
+  .who .path { margin-top: 2px; font-size: 12.5px; color: var(--lo); }
+  .chip {
+    flex: none; font-size: 12px; font-weight: 500; border-radius: 50px;
+    padding: 5px 10px; line-height: 14px;
+  }
+  .chip.busy { color: var(--amber); background: rgba(245,165,36,.14); }
+  .chip.idle { color: var(--mint); background: rgba(52,211,153,.14); }
+
+  .footline { position: absolute; left: 0; right: 0; bottom: 42px; text-align: center; font-size: 11.5px; color: var(--lo); opacity: .55; }
+</style>
+</head>
+<body>
+<div class="viewport">
+  <div class="screen">
+    <div class="statusbar">
+      <span>21:07</span>
+      <span class="sysicons">
+        <svg width="15" height="12" viewBox="0 0 15 12"><rect x="0" y="7" width="2.6" height="5" rx="1"/><rect x="4.1" y="5" width="2.6" height="7" rx="1"/><rect x="8.2" y="2.6" width="2.6" height="9.4" rx="1"/><rect x="12.3" y="0" width="2.6" height="12" rx="1" opacity=".35"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24"><path d="M1 9l2 2c4.97-4.97 13.03-4.97 18 0l2-2C19.93 2.93 7.07 2.93 1 9zm4 4l2 2c2.76-2.76 7.24-2.76 10 0l2-2c-3.86-3.86-10.14-3.86-14 0zm4 4l3 3 3-3c-1.65-1.66-4.34-1.66-6 0z"/></svg>
+        <svg width="23" height="12" viewBox="0 0 23 12"><rect x="0.7" y="0.7" width="19" height="10.6" rx="3" fill="none" stroke="#E9EEF9" stroke-opacity=".5" stroke-width="1.2"/><rect x="2.5" y="2.5" width="12.4" height="7" rx="1.8"/><path d="M21.4 4v4c1-.3 1.5-1 1.5-2s-.5-1.7-1.5-2z"/></svg>
+      </span>
+    </div>
+
+    <div class="header">
+      <div>
+        <h1>Sessions</h1>
+        <div class="sub"><b>1 working</b> · 4 live</div>
+      </div>
+      <div class="actions">
+        <div class="iconbtn"><svg width="21" height="21" viewBox="0 0 24 24"><path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.01 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg></div>
+        <div class="iconbtn"><svg width="21" height="21" viewBox="0 0 24 24"><path d="M12 22c1.1 0 1.99-.9 1.99-2h-4c0 1.1.89 2 2.01 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4c0-.83-.67-1.5-1.5-1.5s-1.5.67-1.5 1.5v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1l-2-2z"/></svg></div>
+        <div class="iconbtn"><svg width="21" height="21" viewBox="0 0 24 24"><path d="M10.09 15.59 11.5 17l5-5-5-5-1.41 1.41L12.67 11H3v2h9.67l-2.58 2.59zM19 3H5c-1.1 0-2 .9-2 2v4h2V5h14v14H5v-4H3v4c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2z"/></svg></div>
+      </div>
+    </div>
+
+    <div class="list">
+      <div class="card">
+        <div class="dot busy"></div>
+        <div class="who"><div class="name">api-gateway</div><div class="path">…/code/api-gateway</div></div>
+        <div class="chip busy">Working</div>
+      </div>
+      <div class="card">
+        <div class="dot idle"></div>
+        <div class="who"><div class="name">landing-page</div><div class="path">…/sites/landing</div></div>
+        <div class="chip idle">Idle</div>
+      </div>
+      <div class="card">
+        <div class="dot idle"></div>
+        <div class="who"><div class="name">docs-site</div><div class="path">…/code/docs-site</div></div>
+        <div class="chip idle">Idle</div>
+      </div>
+      <div class="card">
+        <div class="dot idle"></div>
+        <div class="who"><div class="name">data-pipeline</div><div class="path">…/work/data-pipeline</div></div>
+        <div class="chip idle">Idle</div>
+      </div>
+    </div>
+
+    <div class="navgur"></div>
+    <div class="navbar"><div class="pill"></div></div>
+  </div>
+</div>
+</body>
+</html>

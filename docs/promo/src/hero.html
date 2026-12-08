@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClaudeRemote — hero</title>
+<style>
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Regular.ttf') format('truetype'); font-weight: 400; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Medium.ttf') format('truetype'); font-weight: 500 600; }
+@font-face { font-family: 'Roboto'; src: url('../fonts/Roboto-Bold.ttf') format('truetype'); font-weight: 700; }
+@font-face { font-family: 'Roboto Mono'; src: url('../fonts/RobotoMono-Variable.ttf') format('truetype'); font-weight: 100 700; }
+
+:root {
+  --ink: #070B14; --ink-soft: #0B1222; --surface: #101828; --line: #22304C;
+  --accent: #7C9CFF; --accent-deep: #5B7BFF; --violet: #9B7CFF;
+  --mint: #34D399; --amber: #F5A524; --rose: #FF6B80; --hi: #E9EEF9; --lo: #93A0B8;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { background: var(--ink); }
+body { width: 1280px; height: 640px; overflow: hidden; position: relative; font-family: 'Roboto', sans-serif; color: var(--hi); }
+
+.bg {
+  position: absolute; inset: 0;
+  background:
+    radial-gradient(640px 520px at 84% 26%, rgba(124,156,255,.17), transparent 66%),
+    radial-gradient(560px 560px at 100% 104%, rgba(155,124,255,.20), transparent 70%),
+    radial-gradient(520px 420px at 4% 110%, rgba(124,156,255,.08), transparent 70%),
+    linear-gradient(180deg, #070B14 0%, #0A1120 100%);
+}
+.rings {
+  position: absolute; right: -260px; top: -210px; width: 1000px; height: 1000px; border-radius: 50%;
+  background: repeating-radial-gradient(circle, rgba(124,156,255,.055) 0 1px, transparent 1px 52px);
+  -webkit-mask: radial-gradient(circle, #000 0 62%, transparent 78%);
+          mask: radial-gradient(circle, #000 0 62%, transparent 78%);
+  pointer-events: none;
+}
+
+.brand { position: absolute; left: 64px; top: 38px; display: flex; align-items: center; gap: 12px; }
+.mark {
+  width: 34px; height: 34px; border-radius: 10px;
+  background: linear-gradient(135deg, var(--accent) 0%, var(--violet) 100%);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; color: var(--ink); letter-spacing: .4px;
+}
+.brand .name { font-size: 17px; font-weight: 500; letter-spacing: .1px; }
+.brand .tag {
+  margin-left: 6px; font-family: 'Roboto Mono', monospace; font-size: 10.5px; color: var(--lo);
+  border: 1px solid var(--line); border-radius: 999px; padding: 4px 9px;
+}
+
+.repo { position: absolute; left: 64px; top: 586px; font-family: 'Roboto Mono', monospace; font-size: 12px; color: var(--lo); }
+.repo b { color: #B9C4D8; font-weight: 400; }
+
+.headline {
+  position: absolute; left: 64px; top: 118px;
+  font-family: 'Bahnschrift', 'Segoe UI Variable Display', 'Segoe UI', sans-serif;
+  font-size: 64px; font-weight: 600; line-height: 1.04; letter-spacing: -1.6px;
+  color: var(--hi);
+}
+.sub {
+  position: absolute; left: 64px; top: 268px; width: 486px;
+  font-size: 17px; line-height: 26px; color: var(--lo);
+}
+.sub b { color: #C7D1E4; font-weight: 500; }
+.chips { position: absolute; left: 64px; top: 372px; display: flex; gap: 9px; }
+.chip {
+  font-family: 'Roboto Mono', monospace; font-size: 11.5px; color: var(--lo);
+  border: 1px solid var(--line); border-radius: 999px; padding: 7px 12px;
+  background: rgba(16,24,40,.5);
+}
+.chip.hot { color: #B7C6F5; border-color: rgba(124,156,255,.38); background: rgba(124,156,255,.08); }
+
+.term {
+  position: absolute; left: 634px; top: 430px; width: 444px;
+  background: rgba(9,14,26,.94); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: 0 30px 70px rgba(0,0,0,.55);
+  z-index: 2;
+}
+.term .bar { display: flex; align-items: center; gap: 6px; padding: 10px 14px; border-bottom: 1px solid rgba(34,48,76,.7); }
+.term .bar i { width: 7px; height: 7px; border-radius: 50%; display: block; }
+.term .bar .t { margin-left: 7px; font-family: 'Roboto Mono', monospace; font-size: 10.5px; color: var(--lo); }
+.term .body { padding: 11px 14px 13px; font-family: 'Roboto Mono', monospace; font-size: 11.5px; line-height: 19px; color: var(--lo); }
+.term .body .k { color: #6C7A93; }
+.term .body .hi { color: #D7DEEC; }
+.term .body .busy { color: var(--amber); }
+.term .body .idle { color: var(--mint); }
+
+.deviceglow {
+  position: absolute; right: 40px; top: 40px; width: 380px; height: 600px; border-radius: 50%;
+  background: radial-gradient(closest-side, rgba(124,156,255,.28), rgba(124,156,255,0) 100%);
+  filter: blur(6px);
+}
+.device {
+  position: absolute; left: 922px; top: 6px; width: 318px; padding: 9px;
+  border-radius: 50px; z-index: 3;
+  background: linear-gradient(155deg, #3A4767 0%, #101828 30%, #0A0F1C 100%);
+  box-shadow:
+    0 50px 110px rgba(0,0,0,.65),
+    0 0 0 1px rgba(124,156,255,.22),
+    inset 0 0 0 2px rgba(255,255,255,.035);
+}
+.device::before { /* side buttons */
+  content: ""; position: absolute; right: -3px; top: 150px; width: 3px; height: 74px;
+  border-radius: 0 3px 3px 0; background: linear-gradient(180deg, #3A4767, #1A2338);
+}
+.device img { display: block; width: 100%; border-radius: 41px; }
+.device .hole {
+  position: absolute; left: 50%; top: 17px; transform: translateX(-50%);
+  width: 10px; height: 10px; border-radius: 50%;
+  background: #04060B; box-shadow: inset 0 0 0 1px rgba(255,255,255,.08);
+  z-index: 4;
+}
+</style>
+</head>
+<body>
+  <div class="bg"></div>
+  <div class="rings"></div>
+
+  <div class="brand">
+    <div class="mark">CR</div>
+    <div class="name">ClaudeRemote</div>
+    <div class="tag">open source, MIT</div>
+  </div>
+  <div class="repo">github.com/<b>ali32b/ClaudeRemote</b></div>
+
+  <div class="headline">Your Code sessions,<br>in your pocket.</div>
+  <div class="sub">A tiny bridge on your PC and a native Android app. Watch the work, send the next prompt, get notified when it's done — <b>LAN or anywhere</b>, with no server in the middle.</div>
+  <div class="chips">
+    <span class="chip hot">AES-256-GCM</span>
+    <span class="chip">LAN first</span>
+    <span class="chip">0 servers, 0 accounts</span>
+  </div>
+
+  <div class="term">
+    <div class="bar">
+      <i style="background:#FF6B80"></i><i style="background:#F5A524"></i><i style="background:#34D399"></i>
+      <span class="t">bridge — claude-remote</span>
+    </div>
+    <div class="body">
+      <div><span class="k">[bridge]</span> live sessions: 3</div>
+      <div>&nbsp;· <span class="hi">api-gateway</span>&nbsp;&nbsp; <span class="busy">busy</span></div>
+      <div>&nbsp;· <span class="hi">landing-page</span>&nbsp; <span class="idle">idle</span></div>
+      <div><span class="k">[bridge]</span> pair once — found via DuckDNS</div>
+    </div>
+  </div>
+
+  <div class="deviceglow"></div>
+  <div class="device">
+    <div class="hole"></div>
+    <img src="../screens/chat.png" alt="ClaudeRemote chat screen">
+  </div>
+</body>
+</html>
