@@ -350,9 +350,13 @@ export function startRendezvousPublisher({
   let timer = null;
   let closed = false;
   let lastError = null;
+  // The bridge may restart its tunnel on a new URL; later refreshes must
+  // publish that one, not the URL captured at startup.
+  let currentUrl = tunnelUrl;
 
-  async function publish(url = tunnelUrl) {
+  async function publish(url = currentUrl) {
     if (closed) return false;
+    currentUrl = url;
     try {
       await publishRendezvous({
         name,
@@ -450,9 +454,11 @@ export function startNtfyPublisher({
   let timer = null;
   let closed = false;
   let lastError = null;
+  let currentUrl = tunnelUrl;
 
-  async function publish(url = tunnelUrl) {
+  async function publish(url = currentUrl) {
     if (closed) return false;
+    currentUrl = url;
     try {
       await publishNtfy({ pairingToken, tunnelUrl: url, lan, proxy, apiBase, log });
       lastError = null;

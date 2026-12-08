@@ -51,6 +51,11 @@ let tunnel = null;
 let forwarder = null;
 let warp = null;
 let rendezvous = [];
+let tunnelEdgeAddress = null;
+let stopping = false;
+
+const TUNNEL_RETRY_MS = 5_000;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function stopTunnel() {
   for (const publisher of rendezvous) publisher.close();
@@ -63,6 +68,53 @@ function stopTunnel() {
   warp = null;
 }
 
+// cloudflared can fail right after start (a dropped edge connection, WARP
+// re-validating): retry a few times before giving up.
+async function startTunnel() {
+  const attempts = 5;
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      return await startQuickTunnel({
+        port: config.port,
+        executable: config.cloudflared,
+        edgeAddress: tunnelEdgeAddress ?? undefined,
+      });
+    } catch (err) {
+      if (attempt >= attempts) throw err;
+      console.log(`[bridge] tunnel attempt ${attempt} failed: ${err.message}; retrying in ${TUNNEL_RETRY_MS / 1000}s`);
+      await sleep(TUNNEL_RETRY_MS);
+    }
+  }
+}
+
+// A tunnel that dies later (edge reset, WARP reconnect) is brought back on a
+// new URL, and discovery is told about it. The LAN path keeps working
+// throughout, so the phone never loses the bridge for long.
+function watchTunnel() {
+  tunnel?.child.once('exit', (code) => {
+    if (stopping) return;
+    console.log(`[bridge] tunnel exited (code ${code}); restarting in ${TUNNEL_RETRY_MS / 1000}s`);
+    void restartTunnel();
+  });
+}
+
+async function restartTunnel() {
+  for (;;) {
+    await sleep(TUNNEL_RETRY_MS);
+    if (stopping) return;
+    try {
+      tunnel = await startTunnel();
+    } catch (err) {
+      console.log(`[bridge] tunnel restart failed: ${err.message}`);
+      continue;
+    }
+    console.log(`[bridge] remote URL: ${tunnel.url}`);
+    watchTunnel();
+    for (const publisher of rendezvous) publisher.publish(tunnel.url);
+    return;
+  }
+}
+
 if (config.tunnel) {
   try {
     let proxy = config.tunnelProxy;
@@ -71,24 +123,20 @@ if (config.tunnel) {
       warp = await startAether({ executable: config.aether, stateDir: config.stateDir });
       proxy = warp.url;
     }
-    let edgeAddress;
     if (proxy) {
       forwarder = await startEdgeForwarder({ proxy });
-      edgeAddress = `127.0.0.1:${forwarder.port}`;
+      tunnelEdgeAddress = `127.0.0.1:${forwarder.port}`;
       console.log('[bridge] tunnel edge will be reached through ' + proxy);
     }
     console.log('[bridge] starting Cloudflare quick tunnel…');
-    tunnel = await startQuickTunnel({
-      port: config.port,
-      executable: config.cloudflared,
-      edgeAddress,
-    });
+    tunnel = await startTunnel();
   } catch (err) {
     console.error(`[bridge] tunnel failed: ${err.message}`);
     stopTunnel();
     await app.close();
     process.exit(1);
   }
+  watchTunnel();
   console.log('');
   console.log(`[bridge] remote URL: ${tunnel.url}`);
   console.log('[bridge] pair the app once with the pairing token; it finds the bridge itself from then on.');
@@ -126,7 +174,6 @@ if (config.tunnel) {
   console.log('');
 }
 
-let stopping = false;
 async function shutdown() {
   if (stopping) return;
   stopping = true;

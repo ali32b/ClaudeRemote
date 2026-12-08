@@ -1,6 +1,18 @@
 import { spawn } from 'node:child_process';
 
-const URL_RE = /https:\/\/[a-z0-9][a-z0-9-]*\.trycloudflare\.com/i;
+// Cloudflare's own API host (https://api.trycloudflare.com/tunnel) appears in
+// cloudflared's error output. It is not a tunnel and must never be taken for
+// one: doing so publishes a dead URL to every discovery channel.
+const URL_RE = /https:\/\/([a-z0-9][a-z0-9-]*)\.trycloudflare\.com/gi;
+const RESERVED_HOSTS = new Set(['api', 'www', 'update', 'dash', 'developers', 'docs']);
+
+/** The first quick-tunnel URL in cloudflared's output, or null. */
+export function quickTunnelUrlFrom(text) {
+  for (const match of String(text).matchAll(URL_RE)) {
+    if (!RESERVED_HOSTS.has(match[1].toLowerCase())) return match[0];
+  }
+  return null;
+}
 
 /**
  * Start a Cloudflare quick tunnel in front of the local bridge. No account or
@@ -39,11 +51,11 @@ export function startQuickTunnel({ port, executable = 'cloudflared', edgeAddress
 
     const scan = (chunk) => {
       tail = (tail + chunk.toString()).slice(-4000);
-      const match = URL_RE.exec(tail);
-      if (match && !settled) {
+      const url = quickTunnelUrlFrom(tail);
+      if (url && !settled) {
         settled = true;
         clearTimeout(timer);
-        resolve({ url: match[0], child });
+        resolve({ url, child });
       }
     };
 
