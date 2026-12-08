@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">ClaudeRemote</string>
+
+    <!-- Home-screen widget. Dynamic values are set by StatusWidgetProvider. -->
+    <string name="widget_description">Sessions at a glance</string>
+    <string name="widget_hint">Tap to open your sessions</string>
+    <string name="widget_state_idle">Idle</string>
+    <string name="widget_detail_idle">Open to connect</string>
 </resources>

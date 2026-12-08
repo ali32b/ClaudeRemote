@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.IBinder
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.BridgeFinder
+import com.clauderemote.app.data.Machines
 import com.clauderemote.app.data.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -111,11 +112,18 @@ class WatchService : Service() {
             if (sessions == null) {
                 client = null
                 setWatch("Waiting for your bridge…")
+                WidgetStatus.publish(this, false, emptyList(), null)
                 delay(retryMs)
                 retryMs = (retryMs * 2).coerceAtMost(RETRY_MAX_MS)
                 continue
             }
             retryMs = RETRY_MIN_MS
+            run {
+                val machines = Machines.load(prefs)
+                val machine = machines.firstOrNull { it.id == Machines.activeId(prefs, machines) }
+                    ?: machines.firstOrNull()
+                WidgetStatus.publish(this, true, sessions, machine?.name)
+            }
 
             if (!resuming) {
                 for (session in sessions) {

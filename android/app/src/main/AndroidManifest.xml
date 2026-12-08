@@ -54,6 +54,31 @@
         <receiver
             android:name=".QuickReplyReceiver"
             android:exported="false" />
+
+        <!-- Home-screen widget: the last session summary, set by
+             StatusWidgetProvider from WidgetStatus. -->
+        <receiver
+            android:name=".StatusWidgetProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/status_widget_info" />
+        </receiver>
+
+        <!-- Quick Settings tile: the same summary, one tap from the shade. -->
+        <service
+            android:name=".StatusTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_notification"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 
 </manifest>

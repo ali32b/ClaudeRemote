@@ -1,4 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ink">#FF070B14</color>
+    <color name="ink_surface">#FF101828</color>
+    <color name="line">#FF22304C</color>
+    <color name="text_hi">#FFE9EEF9</color>
+    <color name="text_lo">#FF93A0B8</color>
+    <color name="accent">#FF7C9CFF</color>
+    <color name="mint">#FF34D399</color>
+    <color name="amber">#FFF5A524</color>
 </resources>

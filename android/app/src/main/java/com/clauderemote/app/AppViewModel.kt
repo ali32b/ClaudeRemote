@@ -29,6 +29,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -180,6 +182,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // a deliberate Disconnect, which must stay disconnected until the user
         // pairs or switches again.
         if (activeMachine() != null && !disconnected) startConnectionLoop()
+
+        // Keep the widget and the Quick Settings tile in step with the list
+        // the app itself is showing; the background watcher does the same
+        // while the app is away.
+        viewModelScope.launch {
+            combine(_sessions, _connected) { sessions, connected -> sessions to connected }
+                .collect { (sessions, connected) ->
+                    WidgetStatus.publish(
+                        getApplication<Application>(),
+                        connected,
+                        sessions,
+                        activeMachine()?.name,
+                    )
+                }
+        }
     }
 
     private fun activeMachine(): Machine? =
