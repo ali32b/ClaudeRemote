@@ -868,6 +868,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (!uiVisible) return
         chatJob = viewModelScope.launch {
             var quietMs = CHAT_POLL_FAST_MS
+            var failures = 0
             while (true) {
                 val c = client ?: break
                 var fresh = false
@@ -897,7 +898,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         page.inbound?.let { _inbound.value = it }
                     }
                     .isSuccess
-                if (!ok) break
+                if (!ok) {
+                    // A single failed request — a Wi-Fi blip, a doze window, a
+                    // bridge restart — must not end this chat's updates for
+                    // good. That froze the open chat on its last page while
+                    // the session kept working, which reads as auto-scroll
+                    // dying. Back off a little, then try again; a reconnect
+                    // swaps the client under us and the next pass uses it.
+                    failures += 1
+                    val backoff = CHAT_POLL_FAST_MS * (1L shl failures.coerceAtMost(3))
+                    delay(backoff.coerceAtMost(CHAT_RETRY_MAX_MS))
+                    continue
+                }
+                failures = 0
                 if (streamJob?.isActive == true) {
                     // The bridge watches this transcript itself and announces
                     // every change on the stream, so there is nothing to poll
@@ -1107,6 +1120,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         const val STREAM_RETRY_MS = 60_000L
         const val CHAT_POLL_FAST_MS = 1_500L
         const val CHAT_POLL_IDLE_MS = 8_000L
+        // A failed chat fetch is retried, not fatal; the wait grows to this cap.
+        const val CHAT_RETRY_MAX_MS = 12_000L
         // While streamed, a chat is fetched only when the bridge says its
         // transcript changed; this long timeout just keeps a safety refresh.
         const val CHAT_STREAM_IDLE_MS = 60_000L

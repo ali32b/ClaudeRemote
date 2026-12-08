@@ -193,27 +193,33 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
             last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
         }.collect { atEnd -> if (atEnd) follow = true }
     }
+    // Ask for the newest row before the frame that lays it out, not after it:
+    // a scrollBy here would run only once the new message has already been
+    // drawn below the fold. Offset 0 is the exact, documented request — the
+    // row's top goes to the viewport top, and the list clamps it to the true
+    // content end. A big offset is a trap: a negative one asks for a position
+    // above the content, so the list searches backwards to fill the viewport,
+    // which reads as random jumps into history.
     LaunchedEffect(follow, listState, timeline.size, entries.size) {
         if (!follow || timeline.isEmpty()) return@LaunchedEffect
-        if (!readingHistory) {
-            // Ask for the newest row before the frame that lays it out, not
-            // after it: a scrollBy here would run only once the new message
-            // has already been drawn below the fold. Offset 0 is the exact,
-            // documented request — the row's top goes to the viewport top, and
-            // the list clamps it to the true content end. A big offset is a
-            // trap: a negative one asks for a position above the content, so
-            // the list searches backwards to fill the viewport, which reads as
-            // random jumps into history.
-            listState.requestScrollToItem(timeline.lastIndex)
-        }
-        // Then keep watching the layout while the tail is followed: a row can
-        // grow after the frame that added it — a group gains a step, the plan
-        // card above the list appears or grows, the keyboard resizes the
-        // viewport — and each of those moves the true end below the fold until
-        // something else triggers a scroll. When the newest row is already on
-        // screen, scroll forward by exactly how far it hangs below the end.
+        if (!readingHistory) listState.requestScrollToItem(timeline.lastIndex)
+    }
+
+    // Keep watching the layout while the tail is followed: a row can grow
+    // after the frame that added it — a group gains a step, the plan card
+    // above the list appears or grows, the keyboard resizes the viewport — and
+    // each of those moves the true end below the fold until something else
+    // triggers a scroll. When the newest row is already on screen, scroll
+    // forward by exactly how far it hangs below the end.
+    //
+    // This watcher lives on its own effect, keyed only on the follow flag: the
+    // request above restarts on every arriving entry, and if the correction
+    // lived there too, a fast stream would cancel it before the layout pass
+    // that needs it ever ran — the tail grew while the list stood still.
+    LaunchedEffect(follow, listState) {
+        if (!follow) return@LaunchedEffect
         snapshotFlow { listState.layoutInfo }.collect { info ->
-            if (!follow || readingHistory) return@collect
+            if (readingHistory) return@collect
             val total = info.totalItemsCount
             if (total == 0) return@collect
             val last = info.visibleItemsInfo.lastOrNull()
@@ -279,47 +285,72 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 )
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier
+            Box(
+                Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
-                if (timeline.isEmpty()) {
-                    item {
-                        Text(
-                            "No messages yet — say hello to the session.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = TextLo,
-                            textAlign = TextAlign.Center,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 60.dp),
-                        )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    if (timeline.isEmpty()) {
+                        item {
+                            Text(
+                                "No messages yet — say hello to the session.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = TextLo,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 60.dp),
+                            )
+                        }
+                    }
+                    itemsIndexed(timeline, key = { _, row -> row.key }) { index, row ->
+                        when (row) {
+                            is TimelineRow.Message -> MessageRow(row)
+                            is TimelineRow.Activity -> ActivityGroup(
+                                steps = row.steps,
+                                live = index == timeline.lastIndex && session.status == "busy",
+                                expanded = openGroups[row.key] == true,
+                                onToggle = { openGroups[row.key] = openGroups[row.key] != true },
+                            )
+                            is TimelineRow.Edit -> EditCard(row)
+                            is TimelineRow.Image -> SessionImageCard(
+                                row = row,
+                                state = images[row.ref],
+                                onLoad = { vm.loadImage(row.ref) },
+                            )
+                            is TimelineRow.Compact -> CompactDivider(row)
+                            is TimelineRow.Question -> QuestionCard(
+                                row = row,
+                                live = index == timeline.lastIndex && session.status == "busy",
+                                onAnswer = { label -> vm.send(label) },
+                            )
+                        }
                     }
                 }
-                itemsIndexed(timeline, key = { _, row -> row.key }) { index, row ->
-                    when (row) {
-                        is TimelineRow.Message -> MessageRow(row)
-                        is TimelineRow.Activity -> ActivityGroup(
-                            steps = row.steps,
-                            live = index == timeline.lastIndex && session.status == "busy",
-                            expanded = openGroups[row.key] == true,
-                            onToggle = { openGroups[row.key] = openGroups[row.key] != true },
-                        )
-                        is TimelineRow.Edit -> EditCard(row)
-                        is TimelineRow.Image -> SessionImageCard(
-                            row = row,
-                            state = images[row.ref],
-                            onLoad = { vm.loadImage(row.ref) },
-                        )
-                        is TimelineRow.Compact -> CompactDivider(row)
-                        is TimelineRow.Question -> QuestionCard(
-                            row = row,
-                            live = index == timeline.lastIndex && session.status == "busy",
-                            onAnswer = { label -> vm.send(label) },
+
+                // Following pauses when the reader scrolls up; this is the way
+                // back. It disappears by itself once the tail is reached again.
+                if (!follow && timeline.isNotEmpty()) {
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(InkElevated)
+                            .border(1.dp, Line, RoundedCornerShape(50))
+                            .clickable { follow = true }
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            "↓ Latest",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = TextHi,
                         )
                     }
                 }
