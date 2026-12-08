@@ -91,6 +91,10 @@ data class TranscriptBlock(
     val turn: Turn? = null,
     val edit: EditDiff? = null,
     val compact: CompactInfo? = null,
+    // An image block names its picture with a ref; the bytes load only when
+    // the reader taps the placeholder.
+    val ref: String? = null,
+    val mime: String? = null,
 )
 
 data class TranscriptEntry(
@@ -433,6 +437,8 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     turn = parseTurn(b.optJSONObject("turn")),
                                     edit = parseEdit(b.optJSONObject("edit")),
                                     compact = parseCompact(b.optJSONObject("compact")),
+                                    ref = b.optString("ref").ifBlank { null },
+                                    mime = b.optString("mime").ifBlank { null },
                                 )
                             )
                         }
@@ -465,6 +471,22 @@ class BridgeClient(baseUrl: String, private val token: String) {
             beforeOffset = if (o.has("beforeOffset")) o.optLong("beforeOffset", -1) else -1,
             inbound = parseInbound(o.optJSONObject("inbound")),
         )
+    }
+
+    /**
+     * One picture a session shows, fetched by the ref its block carried. The
+     * bridge reads it from the transcript (or OpenCode's message) on demand,
+     * so a chat full of screenshots stays small until something is tapped.
+     */
+    suspend fun image(sessionId: String, ref: String): ByteArray {
+        val query = java.net.URLEncoder.encode(ref, "UTF-8")
+        val text = call("GET", "/api/sessions/$sessionId/image?ref=$query")
+        val o = JSONObject(text)
+        val data = o.optString("data")
+        check(o.optBoolean("ok") && data.isNotBlank()) {
+            o.optString("error").ifBlank { "The bridge sent no image data" }
+        }
+        return android.util.Base64.decode(data, android.util.Base64.DEFAULT)
     }
 
     suspend fun send(sessionId: String, message: String): SendResult {

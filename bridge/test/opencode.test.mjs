@@ -18,6 +18,10 @@ const TOKEN = 'opencode-test-pairing-token';
 const PASSWORD = 'test-service-secret';
 const EXPECTED_AUTH = `Basic ${Buffer.from(`opencode:${PASSWORD}`).toString('base64')}`;
 const BASE = 1_700_000_000_000;
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+).toString('base64');
 
 function tempDir(prefix = 'cr-opencode-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -43,7 +47,10 @@ function shortMessages() {
           state: {
             status: 'completed',
             input: { command: 'ls -la', description: 'list files' },
-            content: [{ type: 'text', text: 'a.txt' }],
+            content: [
+              { type: 'text', text: 'a.txt' },
+              { type: 'file', mime: 'image/png', name: 'shot.png', uri: `data:image/png;base64,${PNG}` },
+            ],
           },
         },
       ],
@@ -280,10 +287,41 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(blocks[2].type, 'tool_result');
     assert.equal(blocks[2].id, 'p1');
     assert.equal(blocks[2].text, 'a.txt');
+    // The screenshot the tool returned is its own tappable block.
+    assert.equal(blocks[3].type, 'image');
+    assert.equal(blocks[3].ref, 'a1:1:1');
+    assert.equal(blocks[3].mime, 'image/png');
+    assert.equal(blocks[3].text, '[image]');
 
     // Reasoning is not conversation: it never becomes a block.
     const last = res.json.entries[3];
     assert.deepEqual(last.blocks, [{ type: 'text', name: null, text: 'second answer' }]);
+  });
+
+  await t.test('a screenshot is served on tap, by ref, from the cached message', async () => {
+    const ref = encodeURIComponent('a1:1:1');
+    const res = await request(
+      app,
+      'GET',
+      `/api/sessions/${encodeURIComponent(shortId)}/image?ref=${ref}`,
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.json.ok, true);
+    assert.equal(res.json.mime, 'image/png');
+    assert.equal(res.json.data, PNG);
+
+    const missing = await request(
+      app,
+      'GET',
+      `/api/sessions/${encodeURIComponent(shortId)}/image?ref=${encodeURIComponent('a1:1:9')}`,
+    );
+    assert.equal(missing.status, 415);
+    const bad = await request(
+      app,
+      'GET',
+      `/api/sessions/${encodeURIComponent(shortId)}/image?ref=nope`,
+    );
+    assert.equal(bad.status, 400);
   });
 
   await t.test('a transcript longer than one page walks cursor.next', async () => {

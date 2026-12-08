@@ -314,14 +314,97 @@ export function turnOf(name, input) {
   return { ask, actions, blocked: Boolean(input.blocked) };
 }
 
+const IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+// A ref names the transcript line and the block inside it:
+//   <uuid>:<contentIndex>            a top-level image
+//   <uuid>:<contentIndex>:<partIndex> an image inside a tool_result
+const IMAGE_REF = /^([A-Za-z0-9-]{1,64}):(\d{1,4})(?::(\d{1,4}))?$/;
+const MAX_LINE_BYTES = 32 * 1024 * 1024;
+
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+/** The image a content block carries, if the bridge can serve it locally. */
+function imageOf(block, ref) {
+  if (!block || typeof block !== 'object' || block.type !== 'image') return null;
+  const source = block.source;
+  if (!source || typeof source !== 'object' || source.type !== 'base64') return null;
+  const mime = typeof source.media_type === 'string' ? source.media_type.toLowerCase() : '';
+  if (!IMAGE_MIMES.has(mime)) return null;
+  if (typeof source.data !== 'string' || !source.data) return null;
+  return { type: 'image', name: null, text: '[image]', ref, mime };
+}
+
+/**
+ * Serve one image out of a transcript, by the ref a block carried. The phone
+ * asks for it only when the reader taps the placeholder, so the bytes of a
+ * screenshot never ride along with the transcript itself.
+ */
+export function imageByRef(file, ref, maxBytes = 8_000_000) {
+  const match = IMAGE_REF.exec(String(ref ?? ''));
+  if (!match) throw httpError(400, 'invalid image ref');
+  const [, uuid, blockIndex, partIndex] = match;
+  const needle = Buffer.from(`"uuid":"${uuid}"`);
+  let line = null;
+  const fd = fs.openSync(file, 'r');
+  try {
+    const chunk = 512 * 1024;
+    let carry = Buffer.alloc(0);
+    for (;;) {
+      const buf = Buffer.alloc(chunk);
+      const read = fs.readSync(fd, buf, 0, chunk, null);
+      if (read <= 0) break;
+      carry = carry.length
+        ? Buffer.concat([carry, buf.subarray(0, read)])
+        : Buffer.from(buf.subarray(0, read));
+      let nl;
+      while ((nl = carry.indexOf(10)) >= 0) {
+        const candidate = carry.subarray(0, nl);
+        carry = carry.subarray(nl + 1);
+        if (candidate.includes(needle)) {
+          line = candidate.toString('utf8');
+          break;
+        }
+      }
+      if (line) break;
+      // An image line can be megabytes, but not unbounded.
+      if (carry.length > MAX_LINE_BYTES) break;
+    }
+    if (!line && carry.length && carry.includes(needle)) line = carry.toString('utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (!line) throw httpError(404, 'image not found');
+  let record;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    throw httpError(404, 'image not found');
+  }
+  const content = Array.isArray(record?.message?.content) ? record.message.content : [];
+  const block = content[Number(blockIndex)];
+  const target = partIndex === undefined
+    ? block
+    : (Array.isArray(block?.content) ? block.content[Number(partIndex)] : null);
+  const image = imageOf(target, ref);
+  if (!image) throw httpError(415, 'this image cannot be shown');
+  const data = target.source.data;
+  if (data.length > Math.ceil(maxBytes * 4 / 3) + 16) {
+    throw httpError(413, 'image is larger than 8 MB');
+  }
+  return { mime: image.mime, data };
+}
+
 /** Turn a message's content into typed blocks the app can render like the Code tab. */
-export function blocksOf(content) {
+export function blocksOf(content, refBase = null) {
   if (typeof content === 'string') {
     return content ? [{ type: 'text', name: null, text: content.slice(0, MAX_TEXT) }] : [];
   }
   if (!Array.isArray(content)) return [];
   const blocks = [];
-  for (const block of content) {
+  for (let i = 0; i < content.length; i++) {
+    const block = content[i];
     if (!block || typeof block !== 'object') continue;
     if (block.type === 'text' && block.text) {
       blocks.push({ type: 'text', name: null, text: block.text.slice(0, MAX_TEXT) });
@@ -353,15 +436,31 @@ export function blocksOf(content) {
         ...(edit ? { edit } : {}),
       });
     } else if (block.type === 'tool_result') {
+      // Images a tool returned (a screenshot, a rendered page) become their
+      // own tappable rows; the text summary keeps the [image] marker only
+      // when there is no way to refer to the picture.
+      const images = [];
+      if (refBase && Array.isArray(block.content)) {
+        block.content.forEach((part, partIndex) => {
+          const image = imageOf(part, `${refBase}:${i}:${partIndex}`);
+          if (image) images.push(image);
+        });
+      }
+      let result = resultText(block.content);
+      if (images.length) {
+        result = result.replace(/\[image\]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
+      }
       blocks.push({
         type: 'tool_result',
         id: block.tool_use_id ?? null,
         name: null,
-        text: resultText(block.content).slice(0, MAX_TEXT),
+        text: result.slice(0, MAX_TEXT),
         ...(block.is_error ? { error: true } : {}),
       });
+      blocks.push(...images);
     } else if (block.type === 'image') {
-      blocks.push({ type: 'text', name: null, text: '[image]' });
+      const image = refBase ? imageOf(block, `${refBase}:${i}`) : null;
+      blocks.push(image ?? { type: 'text', name: null, text: '[image]' });
     }
   }
   return blocks;
@@ -371,7 +470,7 @@ export function blocksOf(content) {
 export function textOf(blocks) {
   return blocks
     .map((b) =>
-      b.type === 'text'
+      b.type === 'text' || b.type === 'image'
         ? b.text
         : b.type === 'tool_use'
           ? `[tool: ${b.name}]`
@@ -418,7 +517,11 @@ function compact(o) {
   if (o.isCompactSummary) return null;
   if (o.type !== 'user' && o.type !== 'assistant' && o.type !== 'system') return null;
   if (o.isMeta && o.type === 'system') return null;
-  const blocks = blocksOf(o.message?.content);
+  // The line's uuid anchors an image ref back to this exact record.
+  const refBase = typeof o.uuid === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(o.uuid)
+    ? o.uuid
+    : null;
+  const blocks = blocksOf(o.message?.content, refBase);
   const text = textOf(blocks);
   if (!text) return null;
   return {

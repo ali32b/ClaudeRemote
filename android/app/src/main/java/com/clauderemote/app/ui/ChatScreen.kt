@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
@@ -95,8 +96,11 @@ import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.clauderemote.app.AppViewModel
+import com.clauderemote.app.ChatImageState
 import com.clauderemote.app.data.Ask
 import com.clauderemote.app.data.AskQuestion
 import com.clauderemote.app.data.CompactInfo
@@ -128,6 +132,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val entries by vm.entries.collectAsStateWithLifecycle()
+    val images by vm.images.collectAsStateWithLifecycle()
     val plan by vm.plan.collectAsStateWithLifecycle()
     val sendError by vm.sendError.collectAsStateWithLifecycle()
     val sendNotice by vm.sendNotice.collectAsStateWithLifecycle()
@@ -305,6 +310,11 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                             onToggle = { openGroups[row.key] = openGroups[row.key] != true },
                         )
                         is TimelineRow.Edit -> EditCard(row)
+                        is TimelineRow.Image -> SessionImageCard(
+                            row = row,
+                            state = images[row.ref],
+                            onLoad = { vm.loadImage(row.ref) },
+                        )
                         is TimelineRow.Compact -> CompactDivider(row)
                         is TimelineRow.Question -> QuestionCard(
                             row = row,
@@ -970,6 +980,14 @@ private sealed interface TimelineRow {
     /** "Edited README.md +11 -4", drawn inline like the Code tab, not folded. */
     data class Edit(override val key: String, val diff: EditDiff, val ts: String?) : TimelineRow
 
+    /** A picture a tool returned or a prompt attached; it loads when tapped. */
+    data class Image(
+        override val key: String,
+        val ref: String,
+        val mime: String?,
+        val ts: String?,
+    ) : TimelineRow
+
     /** The "Conversation compacted" divider the Code tab draws after a compaction. */
     data class Compact(
         override val key: String,
@@ -1059,6 +1077,33 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                             text = block.text,
                         )
                     )
+                }
+                "image" -> {
+                    val ref = block.ref
+                    if (ref != null) {
+                        // The picture is a row of its own, between tool runs:
+                        // close the run so it is not swallowed by the group.
+                        flush()
+                        rows.add(
+                            TimelineRow.Image(
+                                key = freshKey("$base:i$bi"),
+                                ref = ref,
+                                mime = block.mime,
+                                ts = entry.ts,
+                            )
+                        )
+                    } else if (block.text.isNotBlank()) {
+                        flush()
+                        rows.add(
+                            TimelineRow.Message(
+                                key = freshKey("$base:t$bi"),
+                                role = entry.role,
+                                isMeta = entry.isMeta,
+                                ts = entry.ts,
+                                text = block.text,
+                            )
+                        )
+                    }
                 }
                 "tool_use" -> {
                     when {
@@ -1598,6 +1643,145 @@ private fun stripPeerWrapper(text: String): String {
     val footerAt = body.indexOf(PEER_FOOTER)
     if (footerAt >= 0) body = body.substring(0, footerAt)
     return body.trim()
+}
+
+/**
+ * A picture from the session. The transcript carries only a reference, so the
+ * card starts as a tap target; the bytes cross the bridge's sealed transport
+ * only when the reader asks. A loaded picture opens full screen on tap, where
+ * a tall screenshot is not cropped to the card's shape.
+ */
+@Composable
+private fun SessionImageCard(
+    row: TimelineRow.Image,
+    state: ChatImageState?,
+    onLoad: () -> Unit,
+) {
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(7.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Image",
+                style = MaterialTheme.typography.labelMedium,
+                color = TextLo,
+            )
+            row.mime?.substringAfter('/')?.takeIf { it.isNotBlank() }?.let { kind ->
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    kind.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.55f),
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            row.ts?.let {
+                Text(
+                    formatTime(it),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.55f),
+                )
+            }
+        }
+        val shape = RoundedCornerShape(14.dp)
+        when (state) {
+            is ChatImageState.Ready -> {
+                var zoom by remember { mutableStateOf(false) }
+                val bitmap = remember(state.bitmap) { state.bitmap.asImageBitmap() }
+                Image(
+                    bitmap = bitmap,
+                    contentDescription = "Image from the session",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio((bitmap.width.toFloat() / bitmap.height).coerceIn(0.5f, 3f))
+                        .clip(shape)
+                        .border(1.dp, Line, shape)
+                        .clickable { zoom = true },
+                )
+                if (zoom) {
+                    Dialog(
+                        onDismissRequest = { zoom = false },
+                        properties = DialogProperties(usePlatformDefaultWidth = false),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .background(Ink.copy(alpha = 0.96f))
+                                .clickable { zoom = false }
+                                .padding(10.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = "Image from the session, full screen",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                }
+            }
+            is ChatImageState.Loading -> Box(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(shape)
+                    .background(InkSurface)
+                    .border(1.dp, Line, shape)
+                    .padding(vertical = 28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = Accent,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Loading image…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextLo,
+                    )
+                }
+            }
+            else -> {
+                val failed = state as? ChatImageState.Failed
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(shape)
+                        .background(InkSurface)
+                        .border(1.dp, if (failed != null) Rose.copy(alpha = 0.35f) else Line, shape)
+                        .clickable(onClick = onLoad)
+                        .padding(horizontal = 16.dp, vertical = 22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Text(
+                        if (failed != null) "Could not load this image" else "Tap to load image",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (failed != null) Rose else TextHi,
+                        textAlign = TextAlign.Center,
+                    )
+                    Text(
+                        failed?.message ?: "Read from the computer only when you tap.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextLo.copy(alpha = 0.7f),
+                        textAlign = TextAlign.Center,
+                    )
+                    if (failed != null) {
+                        Text(
+                            "Tap to try again",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Accent,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 /** Renders a message the way the Code tab does: prose, code fences and inline code. */

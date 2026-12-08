@@ -16,6 +16,7 @@ import {
   readBefore,
   readFrom,
   readHeadMode,
+  imageByRef,
 } from '../src/transcript.mjs';
 
 test('update_plan becomes a structured task list', () => {
@@ -338,6 +339,79 @@ test('a compaction boundary becomes a marker and its summary stays hidden', () =
   });
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('images carry a ref the bridge can serve on tap', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-image-'));
+  const file = path.join(dir, 'session.jsonl');
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  ).toString('base64');
+  const lines = [
+    JSON.stringify({
+      uuid: 'line-tool',
+      type: 'user',
+      timestamp: '2026-12-07T10:00:00.000Z',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'toolu_1',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: png } },
+              { type: 'text', text: ' screenshot taken' },
+            ],
+          },
+        ],
+      },
+    }),
+    JSON.stringify({
+      uuid: 'line-photo',
+      type: 'user',
+      timestamp: '2026-12-07T10:00:01.000Z',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'what is this?' },
+          { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: png } },
+        ],
+      },
+    }),
+  ];
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+
+  const tail = readTail(file, 10);
+  const toolBlocks = tail.entries[0].blocks;
+  assert.equal(toolBlocks[0].type, 'tool_result');
+  assert.equal(toolBlocks[0].text, 'screenshot taken');
+  assert.equal(toolBlocks[1].type, 'image');
+  assert.equal(toolBlocks[1].ref, 'line-tool:0:0');
+  assert.equal(toolBlocks[1].mime, 'image/png');
+  assert.equal(tail.entries[0].text, '[result] screenshot taken\n[image]');
+
+  const photo = tail.entries[1].blocks;
+  assert.equal(photo[1].type, 'image');
+  assert.equal(photo[1].ref, 'line-photo:1');
+  assert.equal(photo[1].mime, 'image/jpeg');
+
+  assert.deepEqual(imageByRef(file, 'line-tool:0:0'), { mime: 'image/png', data: png });
+  assert.deepEqual(imageByRef(file, 'line-photo:1'), { mime: 'image/jpeg', data: png });
+
+  assert.throws(() => imageByRef(file, 'line-tool:9'), (err) => err.statusCode === 415);
+  assert.throws(() => imageByRef(file, 'not-a-ref'), (err) => err.statusCode === 400);
+  assert.throws(() => imageByRef(file, 'missing-uuid:0'), (err) => err.statusCode === 404);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('an image the bridge cannot serve stays a plain marker', () => {
+  const blocks = blocksOf([
+    { type: 'image', source: { type: 'url', url: 'https://example.com/a.png' } },
+  ]);
+  assert.equal(blocks[0].type, 'text');
+  assert.equal(blocks[0].text, '[image]');
 });
 
 test('tool calls keep the human description for labels', () => {

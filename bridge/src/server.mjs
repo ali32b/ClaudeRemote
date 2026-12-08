@@ -11,6 +11,7 @@ import {
   readBefore,
   readHeadMode,
   textOf,
+  imageByRef,
   applyPlanDelta,
   completePlan,
 } from './transcript.mjs';
@@ -839,7 +840,7 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
-      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message))?$/.exec(path);
+      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message|image))?$/.exec(path);
       if (!m) {
         sendJson(res, 404, { error: 'not found' });
         return;
@@ -938,6 +939,30 @@ there again, or restart the bridge.</p></main></body></html>`);
           plan: plans.get(sessionId) ?? null,
           inbound: inboundFor(session),
         });
+        return;
+      }
+
+      if (req.method === 'GET' && action === 'image') {
+        // One image, by the ref a transcript block carried. It is read from
+        // the transcript on the computer only in response to a tap, so a
+        // screenshot neither rides the transcript nor waits in a cache.
+        const ref = url.searchParams.get('ref') ?? '';
+        if (!ref) {
+          sendJson(res, 400, { error: 'ref is required' });
+          return;
+        }
+        if (opencodeId) {
+          const image = await opencode.image(opencodeId, ref);
+          sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
+          return;
+        }
+        const file = transcriptPathFor(config.claudeDir, session);
+        if (!file) {
+          sendJson(res, 404, { error: 'transcript not found for this session' });
+          return;
+        }
+        const image = imageByRef(file, ref, MAX_IMAGE_BYTES);
+        sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
         return;
       }
 

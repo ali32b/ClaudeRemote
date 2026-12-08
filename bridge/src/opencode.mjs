@@ -34,6 +34,16 @@ const MAX_SESSIONS = 12;
 // in one. Long ones are walked a few pages, then anchored at the newest page.
 const PAGE_SIZE = 200;
 const MAX_PAGES = 8;
+const MAX_IMAGE_BYTES = 8_000_000;
+const IMAGE_DATA_URI = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
+// A file part's ref names the message and the part inside it:
+//   <messageId>:<partIndex>              a top-level file/image part
+//   <messageId>:<partIndex>:<contentIndex> one inside a tool's output
+const IMAGE_REF = /^([A-Za-z0-9_-]{1,80}):(\d{1,4})(?::(\d{1,4}))?$/;
+
+function httpError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
 
 function toIso(ms) {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
@@ -93,6 +103,27 @@ function toolLabel(name, input) {
   return toolSummary(input);
 }
 
+/**
+ * An image part's bytes live in its own data: URI, so the bridge can serve
+ * the picture without asking the service for a blob route. Only inline base64
+ * images the app knows how to draw are accepted; anything else stays a marker.
+ */
+function imagePart(part) {
+  if (!part || typeof part !== 'object') return null;
+  if (part.type !== 'file' && part.type !== 'image') return null;
+  const uri = typeof part.uri === 'string'
+    ? part.uri
+    : typeof part.url === 'string'
+      ? part.url
+      : '';
+  const match = IMAGE_DATA_URI.exec(uri.trim());
+  if (!match) return null;
+  const mime = match[1].toLowerCase().replace('image/jpg', 'image/jpeg');
+  const data = match[2].replace(/\s+/g, '');
+  if (!data) return null;
+  return { mime, data };
+}
+
 /** One OpenCode message and its parts as a bridge transcript entry. */
 function entryOf(message) {
   if (!message || typeof message !== 'object') return null;
@@ -113,7 +144,8 @@ function entryOf(message) {
   if (message.type !== 'assistant') return null;
   const blocks = [];
   const content = Array.isArray(message.content) ? message.content : [];
-  for (const part of content) {
+  for (let pi = 0; pi < content.length; pi++) {
+    const part = content[pi];
     if (!part || typeof part !== 'object') continue;
     if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       blocks.push({ type: 'text', name: null, text: part.text.slice(0, MAX_TEXT) });
@@ -131,12 +163,34 @@ function entryOf(message) {
         text: toolLabel(name, input),
         ...(desc ? { desc } : {}),
       });
-      const result = [
+      // A screenshot or rendered page a tool returned. Inline data: URIs are
+      // served from this module; anything else stays a plain marker.
+      const images = [];
+      const returned = Array.isArray(state.content) ? state.content : [];
+      returned.forEach((chunk, ci) => {
+        const image = imagePart(chunk);
+        if (!image) return;
+        if (id) {
+          images.push({
+            type: 'image',
+            name: null,
+            text: '[image]',
+            ref: `${id}:${pi}:${ci}`,
+            mime: image.mime,
+          });
+        } else {
+          images.push({ type: 'text', name: null, text: '[image]' });
+        }
+      });
+      let result = [
         resultText(state.content),
         typeof state.output === 'string' ? state.output : '',
       ]
         .join('')
         .trim();
+      if (images.some((block) => block.type === 'image')) {
+        result = result.replace(/\[image\]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
+      }
       if (result) {
         blocks.push({
           type: 'tool_result',
@@ -146,10 +200,14 @@ function entryOf(message) {
           ...(state.status === 'failed' || state.status === 'error' ? { error: true } : {}),
         });
       }
+      blocks.push(...images);
     } else if (part.type === 'file' || part.type === 'image') {
-      // Kept as a marker for now; the image itself is behind the service's
-      // blob routes and is not fetched by the bridge yet.
-      blocks.push({ type: 'text', name: null, text: '[image]' });
+      const image = id ? imagePart(part) : null;
+      blocks.push(
+        image
+          ? { type: 'image', name: null, text: '[image]', ref: `${id}:${pi}`, mime: image.mime }
+          : { type: 'text', name: null, text: '[image]' },
+      );
     }
   }
   if (!blocks.length) return null;
@@ -157,7 +215,13 @@ function entryOf(message) {
     uuid: id,
     role: 'assistant',
     text: blocks
-      .map((b) => (b.type === 'text' ? b.text : b.type === 'tool_use' ? `[tool: ${b.name}]` : ''))
+      .map((b) =>
+        b.type === 'text' || b.type === 'image'
+          ? b.text
+          : b.type === 'tool_use'
+            ? `[tool: ${b.name}]`
+            : '',
+      )
       .filter(Boolean)
       .join('\n')
       .slice(0, MAX_TEXT),
@@ -507,6 +571,28 @@ export function createOpencode(config = {}, log = console) {
     };
   }
 
+  /** One inline image, by the ref a transcript block carried. */
+  async function image(id, ref) {
+    const match = IMAGE_REF.exec(String(ref ?? ''));
+    if (!match) throw httpError(400, 'invalid image ref');
+    const [, messageId, partIndex, contentIndex] = match;
+    const data = await fetchMessages(id);
+    const message = data.find((m) => m?.id === messageId);
+    if (!message) throw httpError(404, 'image not found');
+    const part = Array.isArray(message.content) ? message.content[Number(partIndex)] : null;
+    const target = contentIndex === undefined
+      ? part
+      : part && Array.isArray(part.state?.content)
+        ? part.state.content[Number(contentIndex)]
+        : null;
+    const found = imagePart(target);
+    if (!found) throw httpError(415, 'this image cannot be shown');
+    if (Math.ceil(found.data.length * 3 / 4) > MAX_IMAGE_BYTES + 16) {
+      throw httpError(413, 'image is larger than 8 MB');
+    }
+    return found;
+  }
+
   async function send(id, text) {
     const message = String(text ?? '').trim();
     if (!message) {
@@ -529,5 +615,5 @@ export function createOpencode(config = {}, log = console) {
     }
   }
 
-  return { listSessions, drainChats, transcript, send, ping };
+  return { listSessions, drainChats, transcript, image, send, ping };
 }

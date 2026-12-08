@@ -2,6 +2,8 @@ package com.clauderemote.app
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
@@ -17,11 +19,13 @@ import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +55,22 @@ enum class ConnectMode { Qr, Token }
  * a success.
  */
 data class SendNotice(val text: String, val held: Boolean)
+
+/**
+ * One image in an open chat. The transcript carries only a ref, so nothing is
+ * downloaded until the reader taps the placeholder; a failed load keeps that
+ * placeholder and can be retried.
+ */
+sealed interface ChatImageState {
+    data object Loading : ChatImageState
+    data class Ready(val bitmap: Bitmap) : ChatImageState
+    data class Failed(val message: String) : ChatImageState
+}
+
+// Decoded images are downscaled to fit a phone screen, and only the most
+// recent few are kept — a chat full of screenshots must not grow without end.
+private const val MAX_CACHED_IMAGES = 6
+private const val IMAGE_MAX_SIDE = 1280
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -107,6 +127,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
+
+    /** Images of the open chat, keyed by the ref their transcript block gave. */
+    private val _images = MutableStateFlow<Map<String, ChatImageState>>(emptyMap())
+    val images: StateFlow<Map<String, ChatImageState>> = _images.asStateFlow()
 
     private val _plan = MutableStateFlow<Plan?>(null)
     val plan: StateFlow<Plan?> = _plan.asStateFlow()
@@ -804,6 +828,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openChat(sessionId: String) {
         openSessionId = sessionId
         _entries.value = emptyList()
+        _images.value = emptyMap()
         _plan.value = null
         _inbound.value = null
         // -1 asks the bridge for the newest entries, so a long transcript opens
@@ -916,6 +941,48 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatJob = null
         openSessionId?.let { chatKicks.remove(it) }
         openSessionId = null
+        _images.value = emptyMap()
+    }
+
+    /**
+     * Loads one image for the open chat, in response to a tap on its
+     * placeholder. A second tap while it is loading or shown does nothing; a
+     * failed load leaves the placeholder so tapping again retries.
+     */
+    fun loadImage(ref: String) {
+        if (ref.isBlank()) return
+        val c = client ?: return
+        val sessionId = openSessionId ?: return
+        val current = _images.value[ref]
+        if (current is ChatImageState.Loading || current is ChatImageState.Ready) return
+        _images.value = _images.value + (ref to ChatImageState.Loading)
+        viewModelScope.launch {
+            val state = runCatching {
+                val bytes = c.image(sessionId, ref)
+                withContext(Dispatchers.IO) { decodeImage(bytes) }
+            }.fold(
+                onSuccess = { bitmap ->
+                    if (bitmap != null) {
+                        ChatImageState.Ready(bitmap)
+                    } else {
+                        ChatImageState.Failed("This image could not be read.")
+                    }
+                },
+                onFailure = { err ->
+                    ChatImageState.Failed(err.message ?: "Could not load the image.")
+                },
+            )
+            // The screen may have moved to another chat while this loaded.
+            if (openSessionId != sessionId) return@launch
+            _images.value = trimImages(_images.value + (ref to state))
+        }
+    }
+
+    private fun trimImages(images: Map<String, ChatImageState>): Map<String, ChatImageState> {
+        val ready = images.entries.filter { it.value is ChatImageState.Ready }
+        if (ready.size <= MAX_CACHED_IMAGES) return images
+        val drop = ready.take(ready.size - MAX_CACHED_IMAGES).mapTo(HashSet()) { it.key }
+        return images.filterKeys { it !in drop }
     }
 
     fun send(text: String) {
@@ -1027,4 +1094,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // transcript changed; this long timeout just keeps a safety refresh.
         const val CHAT_STREAM_IDLE_MS = 60_000L
     }
+}
+
+/**
+ * Decodes an image for the chat, halving its resolution until its long side
+ * fits a phone screen. Screenshots are often far wider than the display, and
+ * the full-size bitmap would cost several times the memory for no visible gain.
+ */
+private fun decodeImage(bytes: ByteArray): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    val longSide = maxOf(bounds.outWidth, bounds.outHeight)
+    while (longSide / sample > IMAGE_MAX_SIDE) sample *= 2
+    return BitmapFactory.decodeByteArray(
+        bytes,
+        0,
+        bytes.size,
+        BitmapFactory.Options().apply { inSampleSize = sample },
+    )
 }
