@@ -1,7 +1,13 @@
 package com.clauderemote.app.ui
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -33,7 +40,9 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -56,6 +65,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -64,7 +74,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -88,6 +102,7 @@ import com.clauderemote.app.data.AskQuestion
 import com.clauderemote.app.data.CompactInfo
 import com.clauderemote.app.data.EditDiff
 import com.clauderemote.app.data.InboundPolicy
+import com.clauderemote.app.data.Photo
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.PlanItem
 import com.clauderemote.app.data.Session
@@ -105,7 +120,10 @@ import com.clauderemote.app.ui.theme.Rose
 import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
 import com.clauderemote.app.ui.theme.Violet
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
@@ -116,6 +134,30 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val inbound by vm.inbound.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var confirmEnable by remember { mutableStateOf(false) }
+    // A picked photo uploads at once; the send then carries the path the
+    // bridge saved it to, which is exactly what the session can read.
+    var photo by remember { mutableStateOf<PhotoReady?>(null) }
+    var uploading by remember { mutableStateOf(false) }
+    var photoError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pickPhoto = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val app = context.applicationContext
+        scope.launch {
+            uploading = true
+            photoError = null
+            runCatching {
+                val (bytes, thumb) = withContext(Dispatchers.IO) {
+                    Photo.prepare(app, uri) to Photo.thumbnail(app, uri)?.asImageBitmap()
+                }
+                PhotoReady(path = vm.uploadPhoto(bytes), name = displayName(app, uri), thumb = thumb)
+            }
+                .onSuccess { photo = it }
+                .onFailure { photoError = it.message ?: "Could not upload that photo" }
+            uploading = false
+        }
+    }
     // Expanded tool groups live above the list, keyed by the group's stable
     // key. A new message must not close a group the reader opened: a group
     // inside the LazyColumn can be disposed while scrolled away, and its saved
@@ -191,9 +233,18 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
 
     val send = {
         val text = input.trim()
-        if (text.isNotEmpty()) {
-            vm.send(text)
+        val attached = photo
+        if (text.isNotEmpty() || attached != null) {
+            vm.send(
+                when {
+                    attached == null -> text
+                    text.isEmpty() -> "[photo: ${attached.path}]"
+                    else -> "$text\n\n[photo: ${attached.path}]"
+                }
+            )
             input = ""
+            photo = null
+            photoError = null
         }
     }
 
@@ -289,7 +340,16 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 DeliveryBanner(policy = policy, onEnable = { confirmEnable = true })
             }
 
-            Composer(input = input, onInput = { input = it }, onSend = send)
+            Composer(
+                input = input,
+                onInput = { input = it },
+                onSend = send,
+                photo = photo,
+                uploading = uploading,
+                photoError = photoError,
+                onPick = { pickPhoto.launch("image/*") },
+                onDropPhoto = { photo = null },
+            )
         }
 
         if (confirmEnable) {
@@ -1736,46 +1796,154 @@ private fun formatListLine(line: String): String {
     }
 }
 
+/** A photo that already sits on the computer; only its path travels in the prompt. */
+private data class PhotoReady(val path: String, val name: String, val thumb: ImageBitmap?)
+
+/** The picked document's own file name, purely for the attachment chip. */
+private fun displayName(context: Context, uri: Uri): String {
+    val own = runCatching {
+        context.contentResolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+    }.getOrNull()
+    return own?.takeIf { it.isNotBlank() } ?: "photo"
+}
+
 @Composable
-private fun Composer(input: String, onInput: (String) -> Unit, onSend: () -> Unit) {
-    Row(
+private fun Composer(
+    input: String,
+    onInput: (String) -> Unit,
+    onSend: () -> Unit,
+    photo: PhotoReady?,
+    uploading: Boolean,
+    photoError: String?,
+    onPick: () -> Unit,
+    onDropPhoto: () -> Unit,
+) {
+    val canSend = input.isNotBlank() || photo != null
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.Bottom,
     ) {
-        OutlinedTextField(
-            value = input,
-            onValueChange = onInput,
-            placeholder = { Text("Message the session…") },
-            shape = RoundedCornerShape(22.dp),
-            maxLines = 4,
-            modifier = Modifier.weight(1f),
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-            keyboardActions = KeyboardActions(onSend = { onSend() }),
-        )
-        Spacer(Modifier.width(10.dp))
-        Box(
-            modifier = Modifier
-                .size(52.dp)
-                .background(
-                    if (input.isBlank()) {
-                        Brush.linearGradient(listOf(Line, Line))
-                    } else {
-                        Brush.linearGradient(listOf(Accent, Violet))
-                    },
-                    CircleShape,
+        // The attachment line reports the upload, then the ready photo, and
+        // only ever asks for space while there is something to say.
+        when {
+            uploading -> AttachmentRow {
+                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    "Uploading photo…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextLo,
                 )
-                .clickable(enabled = input.isNotBlank(), onClick = onSend),
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                Icons.AutoMirrored.Filled.Send,
-                contentDescription = "Send",
-                tint = if (input.isBlank()) TextLo else Ink,
+            }
+            photoError != null -> AttachmentRow {
+                Text(
+                    photoError,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Rose,
+                )
+            }
+            photo != null -> AttachmentRow {
+                if (photo.thumb != null) {
+                    Image(
+                        bitmap = photo.thumb,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(9.dp)),
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(Line)
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    photo.name,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TextHi,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = onDropPhoto, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        Icons.Filled.Close,
+                        contentDescription = "Remove the photo",
+                        tint = TextLo,
+                        modifier = Modifier.size(17.dp),
+                    )
+                }
+            }
+        }
+        Row(verticalAlignment = Alignment.Bottom) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(Line.copy(alpha = 0.45f), CircleShape)
+                    .clickable(enabled = !uploading, onClick = onPick),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Add,
+                    contentDescription = "Attach a photo",
+                    tint = TextLo,
+                    modifier = Modifier.size(23.dp),
+                )
+            }
+            Spacer(Modifier.width(8.dp))
+            OutlinedTextField(
+                value = input,
+                onValueChange = onInput,
+                placeholder = { Text("Message the session…") },
+                shape = RoundedCornerShape(22.dp),
+                maxLines = 4,
+                modifier = Modifier.weight(1f),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { onSend() }),
             )
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(52.dp)
+                    .background(
+                        if (canSend) {
+                            Brush.linearGradient(listOf(Accent, Violet))
+                        } else {
+                            Brush.linearGradient(listOf(Line, Line))
+                        },
+                        CircleShape,
+                    )
+                    .clickable(enabled = canSend, onClick = onSend),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "Send",
+                    tint = if (canSend) Ink else TextLo,
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun AttachmentRow(content: @Composable RowScope.() -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 8.dp)
+            .background(InkElevated, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        content = content,
+    )
 }
 
 /** 169784 -> "169.8k", 26041 -> "26k". */

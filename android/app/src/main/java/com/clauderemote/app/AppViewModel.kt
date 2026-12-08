@@ -959,6 +959,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Uploads a photo picked in the chat and returns its path on the computer.
+     * The caller owns the progress UI, so a failure surfaces there instead of
+     * in the shared send-error slot.
+     */
+    suspend fun uploadPhoto(bytes: ByteArray): String {
+        val c = client ?: error("Not connected to the bridge")
+        return c.uploadImage(bytes)
+    }
+
+    /**
      * Writes the official `crossSessionInbound: "accept"` opt-in through the
      * bridge, after the user confirmed it in the chat. Every send then reaches
      * the session directly instead of parking in a review card.

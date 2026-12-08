@@ -481,6 +481,22 @@ class BridgeClient(baseUrl: String, private val token: String) {
     }
 
     /**
+     * Uploads one prepared photo (see [Photo]) and returns the absolute path
+     * the bridge saved it to on the computer. That path is what a prompt
+     * references; the image itself never travels through the chat.
+     */
+    suspend fun uploadImage(bytes: ByteArray): String {
+        val data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        val text = call("POST", "/api/upload", JSONObject().put("data", data).toString())
+        val o = runCatching { JSONObject(text) }.getOrNull()
+        val path = o?.optString("path").orEmpty()
+        check(o?.optBoolean("ok") == true && path.isNotBlank()) {
+            "The bridge did not return a path for the photo"
+        }
+        return path
+    }
+
+    /**
      * Registers this phone's FCM token so the bridge can push "finished" when
      * a session goes idle. Idempotent; the token is rotated by Google rarely.
      */
