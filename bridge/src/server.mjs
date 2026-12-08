@@ -191,6 +191,14 @@ export function startServer(config, log = console) {
   // the app can show one live checklist instead of hundreds of tool cards.
   const plans = new Map();
   const planCallIds = new Map();
+  // Which plan calls already moved the checklist, and how far each transcript
+  // has been scanned for them. The same call can be seen more than once (a
+  // wide first look and the tail read overlap, and the watcher may get there
+  // before a client reads the page), so each id is applied exactly once. The
+  // watcher follows every live transcript, which keeps the checklist current
+  // even while no chat is open on the phone.
+  const planApplied = new Map();
+  const planCursors = new Map();
   // The turn-wrap-up tool records its question box too. A question stays in
   // the transcript (the app draws it as a card); its result text is noise, and
   // recap-only calls are internal and drop out entirely.
@@ -406,17 +414,30 @@ button above. Pair on your own network — at home, or through your own tunnel.<
       }
       return;
     }
+    let applied = planApplied.get(sessionId);
     let latest = plans.get(sessionId) ?? null;
     let changed = false;
     for (const e of entries) {
       for (const b of e.blocks ?? []) {
         if (b.type !== 'tool_use') continue;
+        const movesPlan = Boolean(b.plan || b.planDelta) || b.name === 'mcp__ccd_turn__wrap_up';
+        if (!movesPlan) continue;
         if (b.plan || b.planDelta) {
           if (!ids) {
             ids = new Set();
             planCallIds.set(sessionId, ids);
           }
           if (b.id) ids.add(b.id);
+        }
+        // Overlapping reads and the watcher both deliver the same call; apply
+        // it once or an `advance` would check off a second item by accident.
+        if (b.id) {
+          if (!applied) {
+            applied = new Set();
+            planApplied.set(sessionId, applied);
+          }
+          if (applied.has(b.id)) continue;
+          applied.add(b.id);
         }
         if (b.plan) {
           latest = { ...b.plan, ts: e.ts ?? null };
@@ -442,6 +463,51 @@ button above. Pair on your own network — at home, or through your own tunnel.<
       }
     }
     if (latest && changed) plans.set(sessionId, latest);
+  }
+
+  /**
+   * Scan a transcript from its start once, so the newest full plan and every
+   * delta after it are applied in order, and remember how far that scan read.
+   */
+  function seedPlans(sessionId, file) {
+    const page = readFrom(file, 0);
+    notePlans(sessionId, page.entries);
+    planCursors.set(sessionId, page.nextOffset);
+  }
+
+  /**
+   * Apply plan calls appended since the last look. The Code tab writes its
+   * task list into the transcript while the phone may have no chat open; if
+   * the cache only learned about plans from client reads, a later open would
+   * apply one small delta on top of a stale checklist and show the wrong
+   * tasks. Returns true when it did a full seed (one per watcher tick, so a
+   * bridge start with several long transcripts stays responsive).
+   */
+  function followPlans(sessionId, file, size) {
+    const cursor = planCursors.get(sessionId);
+    if (cursor === undefined || size < cursor) {
+      if (cursor !== undefined) {
+        // The transcript was replaced or truncated: start that session over.
+        plans.delete(sessionId);
+        planApplied.delete(sessionId);
+        planCallIds.delete(sessionId);
+      }
+      try {
+        seedPlans(sessionId, file);
+      } catch {
+        planCursors.delete(sessionId);
+      }
+      return true;
+    }
+    if (size <= cursor) return false;
+    try {
+      const grown = readFrom(file, cursor);
+      notePlans(sessionId, grown.entries);
+      planCursors.set(sessionId, grown.nextOffset);
+    } catch {
+      planCursors.delete(sessionId);
+    }
+    return false;
   }
 
   function hidePlanCalls(sessionId, entries) {
@@ -811,13 +877,17 @@ there again, or restart the bridge.</p></main></body></html>`);
         }
         if (Number.isFinite(offset) && offset < 0) {
           // Negative offset = "open at the live end": return the newest entries.
+          // The watcher keeps the checklist current; if this session was never
+          // scanned (a chat opened in the first second after a bridge start),
+          // seed it from the whole transcript so the newest full plan and every
+          // delta after it are applied in order.
           const tail = readTail(file, limit);
-          // A first open may start after the newest plan call; scan a wider
-          // tail once so the checklist appears even in a long session.
-          if (!plans.has(sessionId) && limit < 1200) {
-            const wide = readTail(file, 1200);
-            notePlans(sessionId, wide.entries);
-            noteMode(sessionId, wide.mode);
+          if (!planCursors.has(sessionId)) {
+            try {
+              seedPlans(sessionId, file);
+            } catch {
+              /* transcript vanished between reads */
+            }
           }
           notePlans(sessionId, tail.entries);
           noteTurns(sessionId, tail.entries);
@@ -933,13 +1003,18 @@ there again, or restart the bridge.</p></main></body></html>`);
     // screen open receives {sessionId} here and fetches only that transcript,
     // instead of asking the bridge for it every couple of seconds — the poll
     // disappears and the radio wakes only when there is something to show.
+    // Seeding a previously unseen session parses its whole transcript, so at
+    // most one seed runs per tick.
+    let seedBudget = 1;
     for (const s of sessions) {
       const file = transcriptPathFor(config.claudeDir, s);
       let mark = '';
+      let size = 0;
       if (file) {
         try {
           const st = fs.statSync(file);
-          mark = `${Math.trunc(st.mtimeMs)}:${st.size}`;
+          size = st.size;
+          mark = `${Math.trunc(st.mtimeMs)}:${size}`;
         } catch {
           mark = '';
         }
@@ -948,6 +1023,11 @@ there again, or restart the bridge.</p></main></body></html>`);
       chatMarks.set(s.sessionId, mark);
       if (prev !== undefined && prev !== mark) {
         broadcast('chat', { sessionId: s.sessionId });
+      }
+      // Follow the task list even while no chat is open on the phone: the
+      // Code tab keeps writing update_plan calls that must not be missed.
+      if (file && mark && (planCursors.has(s.sessionId) || seedBudget > 0)) {
+        if (followPlans(s.sessionId, file, size)) seedBudget -= 1;
       }
     }
     // Sessions end; their marks would otherwise accumulate for the process'
