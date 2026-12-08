@@ -171,7 +171,10 @@ tunnels have no time limit.
   `ts \n nonce \n method \n target`, with a 5-minute clock window and a replay
   cache.
 - Bodies and responses are AES-256-GCM envelopes, with the request method and
-  target as AAD; a ciphertext cannot be moved to another route.
+  target as AAD; a ciphertext cannot be moved to another route. Sealing is
+  mandatory on every signed request that carries a body — an unsealed one is
+  refused — so a captured signature cannot be replayed with different
+  contents by the tunnel edge or anything else on the path.
 - Aether's WARP tunnel is a second, independent layer. The token never leaves
   the phone and the PC.
 - DuckDNS stores only the AES-256-GCM envelope of the `{url, lan, ts}` record,

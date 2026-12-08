@@ -8,23 +8,26 @@ account, no cloud in the middle.
 
 ![ClaudeRemote — your Code sessions, in your pocket](docs/promo/hero.png)
 
-> **Status:** M1 and M2 complete — the inbox protocol is verified end-to-end
-> ([`docs/protocol.md`](docs/protocol.md)), the **bridge** ([`bridge/`](bridge))
-> serves live sessions, incremental transcripts, message delivery and SSE, and
-> the **Android app** ([`android/`](android)) connects over LAN or a public
-> tunnel. **M3 in progress** — remote access works through a Cloudflare quick
-> tunnel over WARP with an end-to-end-encrypted transport and two discovery
-> channels — DuckDNS and ntfy.sh — that hide the changing URL
+> **Status:** M1–M4 complete, verified live on a Galaxy A73. The inbox
+> protocol is verified end-to-end ([`docs/protocol.md`](docs/protocol.md)); the
+> **bridge** ([`bridge/`](bridge)) serves live Code sessions and OpenCode
+> sessions, incremental transcripts, message delivery and SSE; the **Android
+> app** ([`android/`](android)) connects over LAN or a public tunnel. Remote
+> access works through a Cloudflare quick tunnel over WARP with an
+> end-to-end-encrypted transport and two discovery channels — DuckDNS and
+> ntfy.sh — that hide the changing URL
 > ([`docs/remote-access.md`](docs/remote-access.md)). Pairing is one-time:
-> enter the token once and the app finds the bridge by itself, preferring your
-> LAN and falling back to the tunnel — no URL or connection mode to choose.
-> The chat renders like the Code tab (live task list, collapsible tool
-> activity, file-edit diffs, compaction markers) and a foreground watcher
-> raises a notification when a session finishes, even with the app closed. Both
-> discovery channels, automatic LAN-first reconnection and notifications are
-> verified live on a Galaxy A73. Sending is policy-aware: the bridge reads
+> scan the QR the bridge prints (or enter the token) and the app finds the
+> bridge by itself, preferring your LAN and falling back to the tunnel — no URL
+> or connection mode to choose. The chat renders like the Code tab (live task
+> list, collapsible tool activity, file-edit diffs, compaction markers); a
+> foreground watcher raises a notification when a session finishes, even with
+> the app closed; a home-screen widget and a Quick Settings tile list live
+> sessions; photos attach from the phone and model-sent images open on tap;
+> and the bridge can start at login. Sending is policy-aware: the bridge reads
 > Claude Code's cross-session delivery gate, and the app offers its official
-> one-key opt-in when a prompt would otherwise be held. QR pairing is next.
+> one-key opt-in when a prompt would otherwise be held. **The signed APK is on
+> the [Releases](https://github.com/ali32b/ClaudeRemote/releases) page.**
 
 ---
 
@@ -53,6 +56,16 @@ The printable two-page brochure is at
 [`docs/promo/brochure.pdf`](docs/promo/brochure.pdf); every image, its HTML
 source and the bundled fonts live in [`docs/promo/`](docs/promo). Everything on
 screen is demo data.
+
+## Download
+
+The signed release APK is on the
+[Releases](https://github.com/ali32b/ClaudeRemote/releases) page. Sideload it
+on Android 10+ (the phone asks once to allow installs from the browser or file
+manager), open the app, and pair it with the bridge: scan the QR the bridge
+prints on first run, or paste the pairing token from `~/.claude-remote/token`.
+Later releases are signed with the same key and update in place. Android will
+warn that the install comes from outside Play — expected for a sideloaded app.
 
 ## How it works
 
@@ -122,17 +135,21 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 | **M0 — protocol spike** ✅ | auth + delivery proven, wire format documented |
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
 | **M2 — Android app** ✅ | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); verified on a Galaxy A73 over LAN and remote |
-| **M3 — remote** 🚧 | Cloudflare quick tunnel over WARP ✅, signed + AES-256-GCM transport ✅, DuckDNS + ntfy.sh discovery ✅, one-time pairing with automatic LAN/remote reconnection ✅; QR pairing pending |
-| **M4 — experience** 🚧 | Code-tab-style chat (live task list, collapsible + nested tool groups, question cards, backwards history paging) ✅, background notifications ✅, autostart, release APK, security review |
+| **M3 — remote** ✅ | Cloudflare quick tunnel over WARP, signed + AES-256-GCM transport, DuckDNS + ntfy.sh discovery, one-time pairing (QR or token) with automatic LAN/remote reconnection |
+| **M4 — experience** ✅ | Code-tab-style chat (live task list, collapsible + nested tool groups, question cards, backwards history paging), background notifications, start at login, home-screen widget + Quick Settings tile, photo attachments, OpenCode sessions beside Claude's, signed release APK, security review |
 
 ## Security model
 
 - **No inbound ports.** The bridge dials out; nothing listens on a public address.
-- **One-time pairing without an account.** Enter the 256-bit token once
-  (QR pairing is planned); the app remembers it and finds the bridge by itself
-  from then on. The token itself never travels: it derives an HMAC key and an
-  AES-256-GCM key, and the app signs and seals every authenticated request on
-  the LAN as well as through the tunnel.
+- **One-time pairing without an account.** Scan the QR the bridge prints or
+  enter the 256-bit token once; the app remembers it and finds the bridge by
+  itself from then on. The token itself never travels: it derives an HMAC key
+  and an AES-256-GCM key, and the app signs and seals every authenticated
+  request on the LAN as well as through the tunnel.
+- **Bodies are sealed, not just signed.** The signature covers the method and
+  URL; every authenticated request that carries a body must also arrive as an
+  AES-256-GCM envelope, so a captured signature cannot be replayed with
+  different contents by the tunnel edge or anything else on the path.
 - **End-to-end encryption** so a tunnel edge only ever sees ciphertext. Push
   messages are sealed with the pairing token too, and the Firebase
   service-account key stays in `~/.claude-remote/`, outside the repository.
@@ -164,7 +181,12 @@ raises: a wrap-up card with its answer buttons ("کامیت و پوش" / "فعل
 question is not always shaped like either, a reply box on every unanswered
 card for a free-form answer. A long session opens at the live end and pages
 older history in as you scroll up; the list stops following the live tail as
-soon as you scroll away and resumes the moment you are back at the bottom.
+soon as you scroll away, offers a **Latest** pill to jump back in one tap, and
+resumes following once you tap it or scroll back to the bottom. A home-screen
+widget and a Quick Settings tile list the live sessions at a glance. A photo
+picked from the phone is attached to a prompt, and a model-sent image opens
+full-size on tap. OpenCode sessions (the Rune desktop app, or `opencode serve`)
+appear in the same list, marked as OpenCode, and take prompts the same way.
 
 A foreground watcher service keeps the connection while the app is closed and
 raises a notification when a session stops working; tapping it opens that
@@ -225,6 +247,12 @@ gradle assembleDebug
 The APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`.
 `local.properties` points at the SDK (`sdk.dir=C:/Android/Sdk`), or set
 `ANDROID_HOME`.
+
+For a signed release build, point `android/keystore.properties` (gitignored,
+same format as `local.properties`) at your keystore — `storeFile`,
+`storePassword`, `keyAlias`, `keyPassword` — then `gradle assembleRelease`;
+the signed APK lands in `android/app/build/outputs/apk/release/`. Without
+that file the release build comes out unsigned and a fresh clone still builds.
 
 On networks where Google Maven is unreachable (e.g. Iran), `settings.gradle.kts`
 falls back to the Aliyun mirror of the same repositories. If you have an HTTP
@@ -330,13 +358,16 @@ Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir)
 بدون سرور و بدون حساب ابری.
 
 **وضعیت:** بریج و اپ اندروید کامل شده‌اند و روی گوشی آزمایش شده‌اند. جفت‌سازی
-یک‌باره است: فقط توکن را وارد می‌کنید و اپ خودش بریج را پیدا می‌کند — اول
-آدرس لن، بعد تونل — و بعد از خاموش‌شدن یا جابه‌جایی بریج هم خودکار وصل
+یک‌باره است — با اسکن QR یا وارد کردن توکن — و اپ خودش بریج را پیدا می‌کند
+— اول آدرس لن، بعد تونل — و بعد از خاموش‌شدن یا جابه‌جایی بریج هم خودکار وصل
 می‌شود. URL متغیر تونل از طریق DuckDNS و ntfy.sh به‌صورت خودکار خوانده
 می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). چت مثل خود تب
-Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)، و اگر اپ
-بسته باشد هم سرویس watcher پایان کار هر سشن را نوتیفیکیشن می‌دهد. جفت‌سازی
-با QR قدم بعدی است.
+Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)، سشن‌های
+OpenCode هم کنار سشن‌های Claude می‌آیند، ویجت صفحهٔ اصلی و کاشی
+Quick Settings سشن‌های زنده را نشان می‌دهند، عکس از گوشی به پیام ضمیمه
+می‌شود، و اگر اپ بسته باشد هم سرویس watcher پایان کار هر سشن را
+نوتیفیکیشن می‌دهد. APK امضاشده در صفحهٔ
+[Releases](https://github.com/ali32b/ClaudeRemote/releases) است.
 
 **امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و
 بدنه‌ها با AES-256-GCM رمز می‌شوند، پیش‌فرض فقط-خواندنی است، و هیچ‌وقت
