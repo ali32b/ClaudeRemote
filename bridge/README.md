@@ -29,6 +29,34 @@ convenience for curl on the same machine. Any client reaching the bridge over
 the LAN or a tunnel must use the signed transport (`X-CR-Auth` plus AES-256-GCM
 bodies); the Android app does that on every path.
 
+## Start at login
+
+Windows — a per-user sign-in task, no administrator rights:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File bridge\autostart\install-windows.ps1
+```
+
+It starts `start-bridge.cmd` in the background at sign-in and keeps everything
+the bridge prints (the pairing code included) in
+`%LOCALAPPDATA%\ClaudeRemote\bridge.log`.
+Options come from `bridge\run.args`, exactly like a manual start. Remove it
+with `bridge\autostart\uninstall-windows.ps1`.
+
+macOS — a LaunchAgent:
+
+```bash
+sh bridge/autostart/install-macos.sh
+```
+
+The generated launcher pins the `node` found on your PATH (launchd cannot see
+Homebrew) and logs to `~/Library/Logs/ClaudeRemoteBridge.log`. Remove it with
+`sh bridge/autostart/uninstall-macos.sh`.
+
+On both systems the bridge refuses a second instance for the same state
+directory, so the sign-in copy leaves quietly whenever a bridge you started by
+hand is already running.
+
 ## Remote (outbound tunnel)
 
 ```bash

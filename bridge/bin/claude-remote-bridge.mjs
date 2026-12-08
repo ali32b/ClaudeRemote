@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig, printUsage } from '../src/config.mjs';
+import { acquireInstanceLock } from '../src/instance.mjs';
 import { startServer } from '../src/server.mjs';
 import { startQuickTunnel } from '../src/tunnel.mjs';
 import { startEdgeForwarder } from '../src/edge-proxy.mjs';
@@ -16,6 +17,17 @@ try {
   printUsage();
   process.exit(2);
 }
+
+// One bridge per state directory, however it was started: a hand-run copy, a
+// sign-in task, the launcher. A duplicate leaves quietly instead of competing
+// for the port, the DuckDNS record and push. A crash leaves the pid behind;
+// the next start sees it is gone and takes over.
+const releaseLock = acquireInstanceLock(config.stateDir);
+if (!releaseLock) {
+  console.log(`[bridge] another bridge is already running for ${config.stateDir} - leaving it alone.`);
+  process.exit(0);
+}
+process.on('exit', releaseLock);
 
 const app = await startServer(config);
 
@@ -206,6 +218,7 @@ async function shutdown() {
   console.log('\n[bridge] shutting down');
   stopTunnel();
   await app.close();
+  releaseLock();
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
