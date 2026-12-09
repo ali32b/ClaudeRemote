@@ -216,7 +216,9 @@ function printPairing() {
   const qr = terminalQr(link);
   if (qr) console.log(qr);
   console.log(`  ${link}`);
-  if (tunnelUrl && base !== tunnelUrl) {
+  // Tunnel pairing only works when it was opted into; without the flag the
+  // route answers 403, so do not print a link that leads nowhere.
+  if (tunnelUrl && base !== tunnelUrl && config.pairRemote) {
     console.log('[bridge] away from home, pair through the tunnel:');
     console.log(`  ${tunnelUrl}/pair?c=${code}`);
   }

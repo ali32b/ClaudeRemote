@@ -57,6 +57,34 @@ You never need to type that URL. Pair the app once with the pairing token
 (`~/.claude-remote/token`); it resolves the current URL through discovery from
 then on.
 
+## Pairing from another network
+
+The printed ticket is local by design: `GET /pair` and `POST /pair/redeem`
+answer **403** when the request entered through the tunnel edge, so someone who
+learns the tunnel URL cannot even try a code. To hand a ticket to a phone that
+is not on your Wi-Fi, start the bridge with `--pair-remote`:
+
+```bash
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --pair-remote
+```
+
+The bridge then prints a second link on the tunnel URL, and the Windows tray's
+**Anywhere** tab shows the same ticket as a QR and a copyable link. Only those
+two pairing routes change: every other tunneled request still needs the signed,
+sealed transport. The ticket is unchanged — a random code, valid for 30 minutes
+or 5 phones, with failed attempts rate-limited per client.
+
+One caveat belongs in this document because the rest of the transport is
+end-to-end encrypted: during a remote pairing the tunnel edge necessarily
+relays the ticket and the token it redeems into. That is the only moment the
+edge is not looking at ciphertext. Pair on your home network when you can, and
+use `--pair-remote` when the phone is already away. The pairing token itself
+does not rotate; the ticket that exposed it expires on its own.
+
+The tray reads its tickets over loopback only: `/pair/link` and `/pair/qr.png`
+refuse every non-loopback client and every tunneled request, with or without
+the flag.
+
 ## Stable address with DuckDNS
 
 A DuckDNS subdomain gives the app one permanent name to remember. DuckDNS is
