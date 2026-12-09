@@ -53,7 +53,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -78,7 +77,6 @@ import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
 import com.clauderemote.app.ui.theme.Violet
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -98,7 +96,6 @@ fun SessionsScreen(
     val activeId by vm.activeMachine.collectAsStateWithLifecycle()
     val pairNotice by vm.pairNotice.collectAsStateWithLifecycle()
     val pairBusy by vm.pairBusy.collectAsStateWithLifecycle()
-    val scope = rememberCoroutineScope()
     val busyCount = sessions.count { it.status == "busy" }
     val active = machines.firstOrNull { it.id == activeId } ?: machines.firstOrNull()
 
@@ -148,7 +145,7 @@ fun SessionsScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                IconButton(onClick = { scope.launch { vm.refreshSessions() } }) {
+                IconButton(onClick = { vm.refreshNow() }) {
                     Icon(Icons.Filled.Refresh, contentDescription = "Refresh", tint = TextLo)
                 }
                 IconButton(onClick = onToggleNotify) {
@@ -191,7 +188,7 @@ fun SessionsScreen(
                 }
                 val err = error
                 if (!connected) {
-                    item { ConnectingCard(err) }
+                    item { ConnectingCard(err, onRetry = vm::refreshNow) }
                 } else if (err != null) {
                     item { NoticeCard("Bridge unreachable", err, Rose) }
                 }
@@ -540,7 +537,7 @@ private fun StatusChip(text: String, color: Color) {
  * sessions visible underneath, so a brief reconnection doesn't blank the list.
  */
 @Composable
-private fun ConnectingCard(message: String?) {
+private fun ConnectingCard(message: String?, onRetry: () -> Unit) {
     val rejected = message?.contains("rejected", ignoreCase = true) == true
     val color = if (rejected) Rose else Amber
     Card(
@@ -548,7 +545,10 @@ private fun ConnectingCard(message: String?) {
         colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.10f)),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             if (rejected) {
                 Box(
                     Modifier
@@ -564,19 +564,30 @@ private fun ConnectingCard(message: String?) {
                 )
                 Spacer(Modifier.width(14.dp))
             }
-            Column {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    if (rejected) "Pairing rejected" else "Connecting…",
+                    if (rejected) "Pairing rejected" else "Bridge offline",
                     style = MaterialTheme.typography.titleMedium,
                     color = color,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    message ?: "Looking for your PC on the LAN, DuckDNS and ntfy.sh. " +
-                        "It connects by itself as soon as the bridge is up.",
+                    message
+                        ?: if (rejected) {
+                            "The bridge refused the pairing token. Open the menu to edit it."
+                        } else {
+                            "Your PC isn't answering on the LAN, DuckDNS or ntfy.sh. " +
+                                "It retries every few seconds and reconnects by itself " +
+                                "as soon as the bridge is up."
+                        },
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextLo,
                 )
+            }
+            if (!rejected) {
+                TextButton(onClick = onRetry) {
+                    Text("Retry", color = color)
+                }
             }
         }
     }

@@ -130,6 +130,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
 
+    /**
+     * False until the open chat's first page arrives. An empty [entries] then
+     * means "still loading", not "this session has no messages" — the screen
+     * must not tell the reader to say hello while the bridge is still down.
+     */
+    private val _chatLoaded = MutableStateFlow(false)
+    val chatLoaded: StateFlow<Boolean> = _chatLoaded.asStateFlow()
+
+    /** A manual chat refresh is in flight; its control shows a spinner. */
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing: StateFlow<Boolean> = _refreshing.asStateFlow()
+
     /** Images of the open chat, keyed by the ref their transcript block gave. */
     private val _images = MutableStateFlow<Map<String, ChatImageState>>(emptyMap())
     val images: StateFlow<Map<String, ChatImageState>> = _images.asStateFlow()
@@ -489,6 +501,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _connected.value = false
         _sessions.value = emptyList()
         _entries.value = emptyList()
+        _chatLoaded.value = false
+        _refreshing.value = false
         _plan.value = null
         _sessionsError.value = null
     }
@@ -845,6 +859,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openChat(sessionId: String) {
         openSessionId = sessionId
         _entries.value = emptyList()
+        _chatLoaded.value = false
         _images.value = emptyMap()
         _plan.value = null
         _inbound.value = null
@@ -870,35 +885,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             var quietMs = CHAT_POLL_FAST_MS
             var failures = 0
             while (true) {
-                val c = client ?: break
-                var fresh = false
-                val ok = runCatching { c.transcript(sessionId, offset) }
-                    .onSuccess { page ->
-                        if (page.nextOffset < offset) {
-                            offset = 0
-                            _entries.value = emptyList()
-                            fresh = true
-                        } else {
-                            if (page.entries.isNotEmpty()) {
-                                val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
-                                val seen = HashSet<String>()
-                                val added = page.entries.filter {
-                                    val key = entryKey(it)
-                                    key !in known && seen.add(key)
-                                }
-                                if (added.isNotEmpty()) {
-                                    _entries.value = _entries.value + added
-                                    fresh = true
-                                }
-                            }
-                            offset = page.nextOffset
-                        }
-                        if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
-                        page.plan?.let { _plan.value = it }
-                        page.inbound?.let { _inbound.value = it }
-                    }
-                    .isSuccess
-                if (!ok) {
+                if (client == null) break
+                val pull = pullTranscript(sessionId)
+                if (pull == Pull.Failed) {
                     // A single failed request — a Wi-Fi blip, a doze window, a
                     // bridge restart — must not end this chat's updates for
                     // good. That froze the open chat on its last page while
@@ -911,6 +900,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     continue
                 }
                 failures = 0
+                val fresh = pull == Pull.Fresh
                 if (streamJob?.isActive == true) {
                     // The bridge watches this transcript itself and announces
                     // every change on the stream, so there is nothing to poll
@@ -936,6 +926,102 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 delay(quietMs)
             }
         }
+    }
+
+    /** One transcript page's outcome, for the poll loop and manual refresh. */
+    private enum class Pull { Failed, Quiet, Fresh }
+
+    /** Fetches the next page for the open chat and folds it into [entries]. */
+    private suspend fun pullTranscript(sessionId: String): Pull {
+        val c = client ?: return Pull.Failed
+        var fresh = false
+        val ok = runCatching { c.transcript(sessionId, offset) }
+            .onSuccess { page ->
+                if (page.nextOffset < offset) {
+                    offset = 0
+                    _entries.value = emptyList()
+                    fresh = true
+                } else {
+                    if (page.entries.isNotEmpty()) {
+                        val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
+                        val seen = HashSet<String>()
+                        val added = page.entries.filter {
+                            val key = entryKey(it)
+                            key !in known && seen.add(key)
+                        }
+                        if (added.isNotEmpty()) {
+                            _entries.value = _entries.value + added
+                            fresh = true
+                        }
+                    }
+                    offset = page.nextOffset
+                }
+                if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
+                page.plan?.let { _plan.value = it }
+                page.inbound?.let { _inbound.value = it }
+                // The bridge answered: an empty transcript now really is empty.
+                if (openSessionId == sessionId) _chatLoaded.value = true
+            }
+            .isSuccess
+        return when {
+            !ok -> Pull.Failed
+            fresh -> Pull.Fresh
+            else -> Pull.Quiet
+        }
+    }
+
+    /**
+     * Manual refresh from the chat: pulls the newest page right away instead of
+     * waiting out the poll cadence, and while the bridge is down retries the
+     * connection immediately instead of waiting out its retry delay.
+     */
+    fun refreshChat() {
+        val sessionId = openSessionId ?: return
+        if (_refreshing.value) return
+        retryConnectionNow()
+        _refreshing.value = true
+        chatJob?.cancel()
+        chatJob = null
+        viewModelScope.launch {
+            try {
+                if (client != null) {
+                    if (pullTranscript(sessionId) == Pull.Failed &&
+                        streamJob?.isActive != true
+                    ) {
+                        _connected.value = false
+                        _sessionsError.value = "Waiting for your bridge…"
+                        startConnectionLoop()
+                    } else {
+                        // Pick the poll loop back up from the refreshed offset.
+                        startChatPolling(sessionId)
+                    }
+                }
+            } finally {
+                _refreshing.value = false
+            }
+        }
+    }
+
+    /**
+     * Manual refresh from the session list: a live connection reloads its
+     * sessions; a bridge that is down gets an immediate connection attempt.
+     */
+    fun refreshNow() {
+        if (_connect.value.paired && !_connected.value) {
+            retryConnectionNow()
+        } else {
+            viewModelScope.launch { refreshSessions() }
+        }
+    }
+
+    /** Skips the retry wait after a manual Refresh while the bridge is down. */
+    private fun retryConnectionNow() {
+        if (!_connect.value.paired || _connected.value) return
+        connectionJob?.cancel()
+        connectionJob = null
+        // Force a fresh rendezvous lookup, not the cached record from minutes ago.
+        lastResolveAt = 0
+        startConnectionLoop()
     }
 
     /**

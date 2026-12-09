@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -138,6 +139,10 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val sendError by vm.sendError.collectAsStateWithLifecycle()
     val sendNotice by vm.sendNotice.collectAsStateWithLifecycle()
     val inbound by vm.inbound.collectAsStateWithLifecycle()
+    val connected by vm.connected.collectAsStateWithLifecycle()
+    val chatLoaded by vm.chatLoaded.collectAsStateWithLifecycle()
+    val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val connectionError by vm.sessionsError.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var confirmEnable by remember { mutableStateOf(false) }
     // A picked photo uploads at once; the send then carries the path the
@@ -271,7 +276,27 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 .systemBarsPadding()
                 .imePadding()
         ) {
-            ChatTopBar(session, onBack)
+            ChatTopBar(
+                session = session,
+                connected = connected,
+                refreshing = refreshing,
+                onBack = onBack,
+                onRefresh = vm::refreshChat,
+            )
+
+            // A down bridge must be impossible to miss. The banner stays on the
+            // chat for as long as the connection is out, and its button retries
+            // at once instead of waiting out the reconnect delay.
+            if (!connected) {
+                BridgeOfflineBanner(
+                    message = connectionError,
+                    refreshing = refreshing,
+                    onRetry = vm::refreshChat,
+                    modifier = Modifier
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp),
+                )
+            }
 
             // Once every item is checked off the checklist disappears, the way
             // the Code tab's task list does; a new plan brings it back.
@@ -299,15 +324,45 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 ) {
                     if (timeline.isEmpty()) {
                         item {
-                            Text(
-                                "No messages yet — say hello to the session.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = TextLo,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 60.dp),
-                            )
+                            when {
+                                !connected -> Text(
+                                    "No transcript to show while the bridge is offline. " +
+                                        "It will load here as soon as your PC answers.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextLo,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 60.dp),
+                                )
+                                !chatLoaded -> Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 60.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Accent,
+                                    )
+                                    Spacer(Modifier.height(12.dp))
+                                    Text(
+                                        "Loading this chat…",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = TextLo,
+                                    )
+                                }
+                                else -> Text(
+                                    "No messages yet — say hello to the session.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = TextLo,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 60.dp),
+                                )
+                            }
                         }
                     }
                     itemsIndexed(timeline, key = { _, row -> row.key }) { index, row ->
@@ -549,7 +604,13 @@ private fun CompactDivider(row: TimelineRow.Compact) {
 }
 
 @Composable
-private fun ChatTopBar(session: Session, onBack: () -> Unit) {
+private fun ChatTopBar(
+    session: Session,
+    connected: Boolean,
+    refreshing: Boolean,
+    onBack: () -> Unit,
+    onRefresh: () -> Unit,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -573,10 +634,81 @@ private fun ChatTopBar(session: Session, onBack: () -> Unit) {
             )
             val busy = session.status == "busy"
             Text(
-                if (busy) "working…" else "idle",
+                when {
+                    !connected -> "bridge offline"
+                    busy -> "working…"
+                    else -> "idle"
+                },
                 style = MaterialTheme.typography.labelMedium,
-                color = if (busy) Amber else Mint,
+                color = when {
+                    !connected -> Rose
+                    busy -> Amber
+                    else -> Mint
+                },
             )
+        }
+        IconButton(onClick = onRefresh, enabled = !refreshing) {
+            if (refreshing) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = Accent,
+                )
+            } else {
+                Icon(
+                    Icons.Filled.Refresh,
+                    contentDescription = "Refresh chat",
+                    tint = if (connected) TextLo else Amber,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The chat's own "bridge is down" card: the session status line alone is easy
+ * to miss, and an empty chat must not look like an empty session.
+ */
+@Composable
+private fun BridgeOfflineBanner(
+    message: String?,
+    refreshing: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val rejected = message?.contains("rejected", ignoreCase = true) == true
+    val color = if (rejected) Rose else Amber
+    Row(
+        modifier
+            .fillMaxWidth()
+            .background(color.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
+            .border(1.dp, color.copy(alpha = 0.35f), RoundedCornerShape(14.dp))
+            .padding(start = 14.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(8.dp)
+                .background(color, CircleShape)
+        )
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                if (rejected) "Bridge rejected the token" else "Bridge is offline",
+                style = MaterialTheme.typography.titleSmall,
+                color = color,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                message
+                    ?: "Your PC isn't answering. Reconnecting on its own — " +
+                        "refresh to try right now.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextLo,
+            )
+        }
+        TextButton(onClick = onRetry, enabled = !refreshing) {
+            Text(if (refreshing) "Trying…" else "Refresh", color = color)
         }
     }
 }
