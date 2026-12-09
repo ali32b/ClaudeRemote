@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -75,6 +76,7 @@ import com.clauderemote.app.ui.theme.Mint
 import com.clauderemote.app.ui.theme.Rose
 import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
+import com.clauderemote.app.ui.theme.Violet
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -87,6 +89,7 @@ fun SessionsScreen(
     onOpen: (Session) -> Unit,
     onDisconnect: () -> Unit,
     onAddComputer: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
     val error by vm.sessionsError.collectAsStateWithLifecycle()
@@ -159,6 +162,9 @@ fun SessionsScreen(
                         tint = if (notifyEnabled) Accent else TextLo,
                     )
                 }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Filled.Settings, contentDescription = "Settings", tint = TextLo)
+                }
                 IconButton(onClick = onDisconnect) {
                     Icon(Icons.AutoMirrored.Filled.ExitToApp, contentDescription = "Disconnect", tint = TextLo)
                 }
@@ -189,8 +195,30 @@ fun SessionsScreen(
                 } else if (err != null) {
                     item { NoticeCard("Bridge unreachable", err, Rose) }
                 }
-                items(sessions, key = { it.sessionId }) { session ->
-                    SessionCard(session) { onOpen(session) }
+                // Claude and OpenCode sessions are different jobs sharing one
+                // list, so each kind gets its own section. A working session
+                // leads: the section that has one comes first, and busy rows
+                // sit on top of their section.
+                val busyFirst = { list: List<Session> ->
+                    list.sortedByDescending { it.status == "busy" }
+                }
+                val claude = busyFirst(sessions.filter { it.kind != "opencode" })
+                val opencode = busyFirst(sessions.filter { it.kind == "opencode" })
+                val sections = buildList {
+                    if (claude.isNotEmpty()) add("Claude" to claude)
+                    if (opencode.isNotEmpty()) add("OpenCode" to opencode)
+                }.let { list ->
+                    val secondHasWork = list.getOrNull(1)?.second?.any { it.status == "busy" } == true
+                    val firstIdle = list.firstOrNull()?.second?.none { it.status == "busy" } == true
+                    if (list.size == 2 && firstIdle && secondHasWork) list.reversed() else list
+                }
+                for ((title, sectionSessions) in sections) {
+                    if (sections.size > 1) {
+                        item(key = "section-$title") { SectionHeader(title, sectionSessions) }
+                    }
+                    items(sectionSessions, key = { it.sessionId }) { session ->
+                        SessionCard(session) { onOpen(session) }
+                    }
                 }
                 if (connected && sessions.isEmpty() && err == null) {
                     item { EmptyState() }
@@ -416,6 +444,30 @@ private fun machineAddress(machine: Machine): String {
         !origin.isNullOrBlank() -> origin
         machine.duckName.isNotBlank() -> machine.duckName
         else -> "Paired"
+    }
+}
+
+/** "Claude" / "OpenCode", with what that section is doing right now. */
+@Composable
+private fun SectionHeader(title: String, list: List<Session>) {
+    val busy = list.count { it.status == "busy" }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 6.dp, end = 6.dp, top = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.labelLarge,
+            color = if (title == "OpenCode") Violet else Accent,
+        )
+        Spacer(Modifier.weight(1f))
+        Text(
+            if (busy > 0) "$busy working · ${list.size}" else "${list.size}",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (busy > 0) Amber else TextLo,
+        )
     }
 }
 

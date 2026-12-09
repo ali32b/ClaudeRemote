@@ -30,6 +30,7 @@ sealed interface Route {
     data object Connect : Route
     data object AddMachine : Route
     data object Sessions : Route
+    data object Settings : Route
     data class Chat(val session: Session) : Route
 }
 
@@ -116,7 +117,9 @@ fun AppRoot(
         vm.closeChat()
         route = Route.Sessions
     }
-    BackHandler(enabled = route is Route.Chat || route is Route.AddMachine) {
+    BackHandler(
+        enabled = route is Route.Chat || route is Route.AddMachine || route is Route.Settings
+    ) {
         if (route is Route.Chat) closeChat() else route = Route.Sessions
     }
 
@@ -172,7 +175,9 @@ fun AppRoot(
                 onOpen = { route = Route.Chat(it) },
                 onDisconnect = { vm.disconnect() },
                 onAddComputer = { route = Route.AddMachine },
+                onOpenSettings = { route = Route.Settings },
             )
+            Route.Settings -> SettingsScreen(onBack = { route = Route.Sessions })
             is Route.Chat -> ChatScreen(
                 vm = vm,
                 session = current.session,

@@ -61,7 +61,11 @@ function shortMessages() {
       type: 'assistant',
       time: { created: BASE + 3 },
       content: [
-        { type: 'reasoning', text: 'internal thinking' },
+        {
+          type: 'reasoning',
+          text: 'internal thinking',
+          time: { created: BASE + 10, completed: BASE + 13_000 },
+        },
         { type: 'text', text: 'second answer' },
       ],
     },
@@ -283,7 +287,8 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(blocks[1].id, 'p1');
     assert.equal(blocks[1].name, 'bash');
     assert.match(blocks[1].text, /ls -la/);
-    assert.equal(blocks[1].desc, 'list files');
+    // The TUI-style parameter line: the tool name and its picked inputs.
+    assert.equal(blocks[1].desc, 'bash [command=ls -la]');
     assert.equal(blocks[2].type, 'tool_result');
     assert.equal(blocks[2].id, 'p1');
     assert.equal(blocks[2].text, 'a.txt');
@@ -293,9 +298,12 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(blocks[3].mime, 'image/png');
     assert.equal(blocks[3].text, '[image]');
 
-    // Reasoning is not conversation: it never becomes a block.
+    // Reasoning becomes a thought line with its own duration, then the answer.
     const last = res.json.entries[3];
-    assert.deepEqual(last.blocks, [{ type: 'text', name: null, text: 'second answer' }]);
+    assert.deepEqual(last.blocks, [
+      { type: 'thinking', name: null, text: 'internal thinking', ms: 12_990 },
+      { type: 'text', name: null, text: 'second answer' },
+    ]);
   });
 
   await t.test('a screenshot is served on tap, by ref, from the cached message', async () => {
@@ -367,7 +375,11 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(res.status, 200);
     assert.equal(res.json.entries.length, 1, 'the finished turn arrives whole');
     assert.equal(res.json.entries[0].uuid, 'a2');
-    assert.equal(res.json.entries[0].blocks[0].text, 'second answer');
+    assert.deepEqual(
+      res.json.entries[0].blocks.map((b) => b.type),
+      ['thinking', 'text'],
+    );
+    assert.equal(res.json.entries[0].blocks[1].text, 'second answer');
   });
 
   await t.test('a typed message goes to the session prompt route', async () => {

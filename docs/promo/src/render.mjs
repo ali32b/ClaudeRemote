@@ -106,6 +106,8 @@ if (what === 'screens' || what === 'all') {
   console.log('screens:');
   shot('screen-chat.html', 'screens/chat.png', 1080, 2400);
   shot('screen-sessions.html', 'screens/sessions.png', 1080, 2400);
+  shot('screen-opencode.html', 'screens/opencode.png', 1080, 2400);
+  shot('screen-settings.html', 'screens/settings.png', 1080, 2400);
   shot('screen-connect.html', 'screens/connect.png', 1080, 2400);
 }
 

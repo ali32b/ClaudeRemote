@@ -62,7 +62,8 @@
   .step .srow svg.chev { fill: var(--lo); }
   .step .body { padding: 0 9px 9px; }
   .chip { display: inline-block; font-family: 'Roboto Mono', monospace; font-size: 10.5px; color: var(--mint); background: rgba(52,211,153,.12); border-radius: 5px; padding: 2px 6px; }
-  .out { margin-top: 6px; font-family: 'Roboto Mono', monospace; font-size: 10.5px; line-height: 16.5px; color: var(--lo); white-space: pre; }
+  .outcap { margin-top: 6px; font-size: 10px; color: rgba(147,160,184,.62); }
+  .out { margin-top: 4px; font-family: 'Roboto Mono', monospace; font-size: 10.5px; line-height: 16.5px; color: var(--lo); white-space: pre; }
 
   .editcard {
     display: flex; align-items: center; gap: 9px; background: var(--surface);
@@ -171,6 +172,7 @@
             </div>
             <div class="body">
               <span class="chip">bash</span>
+              <div class="outcap">Output 4 lines</div>
               <div class="out">✓ retry respects Retry-After
 ✓ backoff caps at 30s
 ✓ queue drains on abort

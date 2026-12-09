@@ -1,6 +1,6 @@
 # ClaudeRemote
 
-**Drive Claude Desktop's _Code_ tab from your phone.**
+**Drive Claude Desktop's _Code_ tab — and OpenCode — from your phone.**
 
 A small bridge on your PC + a native Android app. Works on your home Wi-Fi with
 **zero internet**, or remotely through an outbound-only tunnel — no server, no
@@ -20,7 +20,9 @@ account, no cloud in the middle.
 > scan the QR the bridge prints (or enter the token) and the app finds the
 > bridge by itself, preferring your LAN and falling back to the tunnel — no URL
 > or connection mode to choose. The chat renders like the Code tab (live task
-> list, collapsible tool activity, file-edit diffs, compaction markers); a
+> list, collapsible tool activity, file-edit diffs, compaction markers), and
+> OpenCode sessions get the OpenCode TUI's own look — thoughts, `tool [param=…]`
+> lines, output line counts and created-file cards. A
 > foreground watcher raises a notification when a session finishes, even with
 > the app closed; a home-screen widget and a Quick Settings tile list live
 > sessions; photos attach from the phone and model-sent images open on tap;
@@ -46,9 +48,9 @@ ClaudeRemote is an open-source alternative for people who want to:
 
 ## Screens
 
-Sessions at a glance, the chat rendered like the Code tab, and one-time pairing:
+Sessions at a glance, both chat styles, and instant push set up from the app:
 
-![Session list, live chat and pairing](docs/promo/showcase.png)
+![Session list, OpenCode chat and push settings](docs/promo/showcase.png)
 
 ![What you get — the whole Code tab in your pocket](docs/promo/features.png)
 
@@ -212,14 +214,17 @@ itself (a one-second local check), so the phone does nothing between
 notifications; tapping one opens that session.
 
 1. Create a free Firebase project (Spark plan, Analytics off) and add an
-   Android app with package `com.clauderemote.app`. Put the downloaded
-   `google-services.json` in `android/app/src/main/assets/` (gitignored).
+   Android app with package `com.clauderemote.app`. Download its
+   `google-services.json` — you will hand it to the app, not to the source.
 2. Project settings → Service accounts → **Generate new private key**, and
    save the JSON as `~/.claude-remote/fcm-service-account.json`. This key is
-   a secret: it never enters this repository.
-3. Rebuild the APK and restart the bridge. The app registers its token on its
-   next connect, and the persistent watcher notification disappears because
-   no watcher runs anymore.
+   a secret: it never enters this repository. Restart the bridge once so it
+   picks the key up.
+3. In the app, tap the gear in the session list, paste the
+   `google-services.json` (or choose the file) and tap **Save**. It is stored
+   in the app's private data on that phone and never uploaded. The phone
+   registers its token on its next connect, and the persistent watcher
+   notification disappears because no watcher runs anymore.
 
 The phone needs internet for FCM (on networks where Google is blocked the
 phone's VPN carries it). The bridge normally reaches Google directly; if
@@ -229,6 +234,12 @@ Without this setup the foreground watcher remains the fallback exactly as
 before; `--no-push` disables sending while keeping the key file. The message
 is data-only and sealed with the pairing token, so Google only relays
 ciphertext.
+
+The published APK ships with no Firebase configuration at all; Settings is
+how an install gets one. A build from source may instead bundle the file at
+`android/app/src/main/assets/google-services.json` (gitignored) — whatever
+was saved in Settings wins over the bundled copy, and **Remove** in Settings
+falls back to it (or turns push off in a build that has neither).
 
 When a session would hold a message sent from the app — Claude Code's
 cross-session gate — the chat shows a **Delivery held** banner with the reason
@@ -362,11 +373,13 @@ Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir)
 — اول آدرس لن، بعد تونل — و بعد از خاموش‌شدن یا جابه‌جایی بریج هم خودکار وصل
 می‌شود. URL متغیر تونل از طریق DuckDNS و ntfy.sh به‌صورت خودکار خوانده
 می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). چت مثل خود تب
-Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)، سشن‌های
-OpenCode هم کنار سشن‌های Claude می‌آیند، ویجت صفحهٔ اصلی و کاشی
-Quick Settings سشن‌های زنده را نشان می‌دهند، عکس از گوشی به پیام ضمیمه
-می‌شود، و اگر اپ بسته باشد هم سرویس watcher پایان کار هر سشن را
-نوتیفیکیشن می‌دهد. APK امضاشده در صفحهٔ
+Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)؛ سشن‌های
+OpenCode هم در بخش جدا کنار سشن‌های Claude می‌آیند و با ظاهر خود OpenCode
+نمایش داده می‌شوند — Thought، خط‌های `tool [param=…]`، شمارش خطوط خروجی و
+کارت فایل ساخته‌شده. پوش فوری هم از تنظیمات خود اپ با پروژهٔ Firebase
+رایگانت تنظیم می‌شود. ویجت صفحهٔ اصلی و کاشی Quick Settings سشن‌های زنده
+را نشان می‌دهند، عکس از گوشی به پیام ضمیمه می‌شود، و اگر اپ بسته باشد هم
+سرویس watcher پایان کار هر سشن را نوتیفیکیشن می‌دهد. APK امضاشده در صفحهٔ
 [Releases](https://github.com/ali32b/ClaudeRemote/releases) است.
 
 **امنیت:** هیچ پورت ورودی باز نمی‌شود؛ در حالت تونل درخواست‌ها امضا و

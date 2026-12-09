@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
@@ -315,10 +316,15 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                             is TimelineRow.Activity -> ActivityGroup(
                                 steps = row.steps,
                                 live = index == timeline.lastIndex && session.status == "busy",
+                                openCode = session.kind == "opencode",
                                 expanded = openGroups[row.key] == true,
                                 onToggle = { openGroups[row.key] = openGroups[row.key] != true },
                             )
                             is TimelineRow.Edit -> EditCard(row)
+                            is TimelineRow.Thought -> ThoughtRow(
+                                row,
+                                live = index == timeline.lastIndex && session.status == "busy",
+                            )
                             is TimelineRow.Image -> SessionImageCard(
                                 row = row,
                                 state = images[row.ref],
@@ -1011,6 +1017,14 @@ private sealed interface TimelineRow {
     /** "Edited README.md +11 -4", drawn inline like the Code tab, not folded. */
     data class Edit(override val key: String, val diff: EditDiff, val ts: String?) : TimelineRow
 
+    /** OpenCode's "Thought 13s" line, expandable to the reasoning itself. */
+    data class Thought(
+        override val key: String,
+        val text: String,
+        val ms: Long?,
+        val ts: String?,
+    ) : TimelineRow
+
     /** A picture a tool returned or a prompt attached; it loads when tapped. */
     data class Image(
         override val key: String,
@@ -1043,6 +1057,8 @@ private data class Step(
     val desc: String?,
     val result: String?,
     val ts: String?,
+    // A failed call, so its row reads red and a group can count it.
+    val error: Boolean = false,
 )
 
 private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
@@ -1106,6 +1122,17 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                             isMeta = entry.isMeta,
                             ts = entry.ts,
                             text = block.text,
+                        )
+                    )
+                }
+                "thinking" -> {
+                    flush()
+                    rows.add(
+                        TimelineRow.Thought(
+                            key = freshKey("$base:th$bi"),
+                            text = block.text,
+                            ms = block.ms,
+                            ts = entry.ts,
                         )
                     )
                 }
@@ -1194,9 +1221,9 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                         val index =
                             if (block.id == null) -1 else steps.indexOfLast { it.id == block.id }
                         if (index >= 0) {
-                            steps[index] = steps[index].copy(result = block.text)
+                            steps[index] = steps[index].copy(result = block.text, error = block.error)
                         } else {
-                            steps.add(Step(block.id, null, "", null, block.text, entry.ts))
+                            steps.add(Step(block.id, null, "", null, block.text, entry.ts, block.error))
                         }
                     }
                 }
@@ -1211,10 +1238,22 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
 private fun ActivityGroup(
     steps: List<Step>,
     live: Boolean,
+    openCode: Boolean = false,
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
     val latest = steps.lastOrNull { !it.name.isNullOrBlank() }
+    // OpenCode's own Android app heads a run with "Used 12 tools · 1 failed";
+    // Claude sessions keep the Code tab's spoken label.
+    val failed = steps.count { it.error }
+    val header = if (openCode) {
+        buildString {
+            append("Used ").append(steps.size).append(if (steps.size == 1) " tool" else " tools")
+            if (failed > 0) append(" · ").append(failed).append(" failed")
+        }
+    } else {
+        actionLabel(latest, live)
+    }
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(live) {
         while (live) {
@@ -1250,9 +1289,9 @@ private fun ActivityGroup(
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                actionLabel(latest, live),
+                header,
                 style = MaterialTheme.typography.labelMedium,
-                color = TextHi,
+                color = if (failed > 0) Rose else TextHi,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -1318,7 +1357,7 @@ private fun EditCard(row: TimelineRow.Edit) {
             )
             Spacer(Modifier.width(8.dp))
             Text(
-                "Edited ${diff.file}",
+                if (diff.created) "Created ${diff.file}" else "Edited ${diff.file}",
                 style = MaterialTheme.typography.labelMedium,
                 color = TextHi,
                 maxLines = 1,
@@ -1394,6 +1433,60 @@ private fun EditCard(row: TimelineRow.Edit) {
     }
 }
 
+/**
+ * The OpenCode TUI's "Thought 13s": one quiet line between tool runs, with
+ * the reasoning itself kept behind a tap.
+ */
+@Composable
+private fun ThoughtRow(row: TimelineRow.Thought, live: Boolean = false) {
+    var expanded by rememberSaveable(row.key) { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(9.dp))
+            .clickable(enabled = row.text.isNotBlank()) { expanded = !expanded }
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                // OpenCode says "Thinking" while the thought is still being
+                // written and "Thought 13s" once it settles.
+                if (live) "Thinking…" else row.ms?.let { "Thought ${msText(it)}" } ?: "Thought",
+                style = MaterialTheme.typography.labelMedium,
+                color = if (live) Amber else TextLo,
+            )
+            if (row.text.isNotBlank()) {
+                Spacer(Modifier.width(6.dp))
+                Icon(
+                    if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = TextLo.copy(alpha = 0.6f),
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+        AnimatedVisibility(expanded) {
+            Text(
+                row.text,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = TextLo.copy(alpha = 0.7f),
+                modifier = Modifier.padding(top = 5.dp, start = 2.dp, end = 2.dp),
+            )
+        }
+    }
+}
+
+private fun msText(ms: Long): String {
+    val seconds = (ms / 1000).coerceAtLeast(0)
+    return when {
+        seconds < 60 -> "${seconds}s"
+        seconds < 3600 -> "${seconds / 60}m ${seconds % 60}s"
+        else -> "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+    }
+}
+
 @Composable
 private fun StepRow(step: Step, live: Boolean) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -1415,7 +1508,7 @@ private fun StepRow(step: Step, live: Boolean) {
             Icon(
                 actionIcon(step.name),
                 contentDescription = null,
-                tint = Amber,
+                tint = if (step.error) Rose else Amber,
                 modifier = Modifier.size(13.dp),
             )
             Spacer(Modifier.width(7.dp))
@@ -1472,6 +1565,13 @@ private fun StepRow(step: Step, live: Boolean) {
                     val long = remember(result) {
                         result.length > 400 || result.count { it == '\n' } >= 6
                     }
+                    // The TUI's "Output N lines", above the preview.
+                    val lineCount = remember(result) { result.count { it == '\n' } + 1 }
+                    Text(
+                        "Output $lineCount ${if (lineCount == 1) "line" else "lines"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextLo.copy(alpha = 0.6f),
+                    )
                     Text(
                         result,
                         fontFamily = FontFamily.Monospace,
@@ -1501,12 +1601,15 @@ private fun StepRow(step: Step, live: Boolean) {
 private fun shortToolName(name: String): String =
     name.substringAfterLast("__").replace('_', ' ')
 
-private fun actionIcon(name: String?): ImageVector = when (name) {
-    "Edit", "MultiEdit", "Write", "NotebookEdit" -> Icons.Filled.Edit
-    "Bash" -> Icons.Filled.PlayArrow
-    "Grep", "Glob" -> Icons.Filled.Search
-    else -> Icons.Filled.Build
-}
+private fun actionIcon(name: String?): ImageVector =
+    when (name?.lowercase()) {
+        "edit", "multiedit", "write", "notebookedit" -> Icons.Filled.Edit
+        "bash", "shell", "execute" -> Icons.Filled.PlayArrow
+        "grep", "glob", "search" -> Icons.Filled.Search
+        "read" -> Icons.Filled.List
+        "fetch", "webfetch", "websearch" -> Icons.Filled.Search
+        else -> Icons.Filled.Build
+    }
 
 /**
  * A step row's wording, following the Code tab: present tense while the step
@@ -1521,25 +1624,29 @@ private fun actionLabel(step: Step?, live: Boolean): String {
     val target = step.summary.lineSequence().firstOrNull()?.trim().orEmpty()
     val done = !live && step.result != null
     val verb = { ing: String, ed: String -> if (done) ed else ing }
-    val label = when (name) {
-        "Edit", "MultiEdit", "Write", "NotebookEdit" ->
+    val label = when (name.lowercase()) {
+        "edit", "multiedit", "write", "notebookedit" ->
             "${verb("Editing", "Edited")} ${fileName(target)}"
-        "Read" ->
+        "read" ->
             "${verb("Reading", "Read")} ${fileName(target.replace(READ_RANGE, ""))}${readRange(target)}"
-        "Bash" -> desc.ifBlank {
+        "bash", "shell", "execute" -> desc.ifBlank {
             if (target.isBlank()) {
                 verb("Running a command", "Ran a command")
             } else {
                 "${verb("Running", "Ran")} ${target.take(46)}"
             }
         }
-        "Grep", "Glob" -> if (target.isBlank()) {
+        "grep", "glob" -> if (target.isBlank()) {
             verb("Searching", "Searched")
         } else {
             "${verb("Searching", "Searched")} ${target.take(40)}"
         }
-        "WebFetch", "WebSearch" -> verb("Browsing the web", "Browsed the web")
-        "Task", "Agent" -> verb("Delegating", "Delegated")
+        "webfetch", "websearch", "fetch" -> if (target.isBlank()) {
+            verb("Browsing the web", "Browsed the web")
+        } else {
+            "${verb("Fetching", "Fetched")} ${target.take(46)}"
+        }
+        "task", "agent" -> verb("Delegating", "Delegated")
         else -> desc.ifBlank { shortToolName(name) }
     }
     return if (done) label + searchOutcome(step) else label

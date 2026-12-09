@@ -76,6 +76,8 @@ data class EditDiff(
     val removed: Int,
     val lines: List<DiffLine>,
     val truncated: Boolean,
+    // A write of a file that had no previous contents reads as "Created".
+    val created: Boolean = false,
 )
 
 data class TranscriptBlock(
@@ -95,6 +97,8 @@ data class TranscriptBlock(
     // the reader taps the placeholder.
     val ref: String? = null,
     val mime: String? = null,
+    // A "thinking" block (OpenCode reasoning) carries how long it thought.
+    val ms: Long? = null,
 )
 
 data class TranscriptEntry(
@@ -405,6 +409,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
             removed = o.optInt("removed"),
             lines = lines,
             truncated = o.optBoolean("truncated"),
+            created = o.optBoolean("created"),
         )
     }
 
@@ -439,6 +444,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     compact = parseCompact(b.optJSONObject("compact")),
                                     ref = b.optString("ref").ifBlank { null },
                                     mime = b.optString("mime").ifBlank { null },
+                                    ms = if (b.has("ms")) b.optLong("ms") else null,
                                 )
                             )
                         }

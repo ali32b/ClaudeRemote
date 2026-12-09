@@ -88,19 +88,100 @@ function toolLabel(name, input) {
   const lower = String(name ?? '').toLowerCase();
   if (lower === 'bash' || lower === 'shell') return str('command').slice(0, 300) || toolSummary(input);
   if (lower === 'read' || lower === 'edit' || lower === 'write' || lower === 'multiedit') {
-    return str('filePath').slice(0, 200) || toolSummary(input);
+    return str('filePath') || str('path').slice(0, 200) || toolSummary(input);
   }
   if (lower === 'grep' || lower === 'glob') return str('pattern').slice(0, 120) || toolSummary(input);
-  if (lower === 'webfetch') {
+  if (lower === 'fetch' || lower === 'webfetch') {
     const url = str('url');
-    if (!url) return toolSummary(input);
-    try {
-      return new URL(url).host.slice(0, 120);
-    } catch {
-      return url.slice(0, 120);
-    }
+    return (url || toolSummary(input)).slice(0, 300);
+  }
+  if (lower === 'execute') {
+    // OpenCode's own code runner: the first line says what it does; the whole
+    // blob would flood the row.
+    const first = str('code').split('\n').find((line) => line.trim()) || '';
+    return first.trim().slice(0, 200) || toolSummary(input);
   }
   return toolSummary(input);
+}
+
+/**
+ * `name [key=value, …]` — the one-line action OpenCode's own TUI draws, with
+ * the params that identify the call. Values lose their newlines and length so
+ * one long command cannot push everything else out of the row.
+ */
+function toolDesc(name, input) {
+  if (!input || typeof input !== 'object') return null;
+  const lower = String(name ?? '').toLowerCase();
+  const value = (key) => {
+    const raw = typeof input[key] === 'string' ? input[key] : '';
+    return raw.replace(/\s+/g, ' ').trim().slice(0, 110);
+  };
+  const pick = (keys) =>
+    keys
+      .map((key) => [key, value(key)])
+      .filter(([, v]) => v)
+      .map(([k, v]) => `${k}=${v}`);
+  let parts;
+  if (lower === 'shell' || lower === 'bash') parts = pick(['command', 'workdir']);
+  else if (lower === 'read') parts = pick(['filePath', 'path', 'offset', 'limit']);
+  else if (lower === 'write' || lower === 'edit' || lower === 'multiedit') {
+    parts = pick(['filePath', 'path', 'content', 'oldString', 'newString']);
+  } else if (lower === 'fetch' || lower === 'webfetch') {
+    const method = value('method') || (value('url') ? 'GET' : '');
+    if (method) input = { ...input, method };
+    parts = pick(['method', 'url']);
+  } else if (lower === 'grep' || lower === 'glob') parts = pick(['pattern', 'include', 'path']);
+  else if (lower === 'execute') parts = pick(['code']);
+  else parts = pick(['description', 'prompt', 'query', 'name', 'path', 'url']);
+  return parts.length ? `${String(name).slice(0, 40)} [${parts.join(', ')}]`.slice(0, 320) : null;
+}
+
+const EDIT_LINE_CHARS = 200;
+const EDIT_MAX_LINES = 160;
+
+/**
+ * A write/edit as the app's file card: OpenCode's TUI shows the file with its
+ * new contents, and the app has the same card for Claude's edits. Only the
+ * shape matters here — paths, counts, and '+'/'-' lines.
+ */
+function editBlockOf(name, input) {
+  if (!input || typeof input !== 'object') return null;
+  const lower = String(name ?? '').toLowerCase();
+  if (lower !== 'write' && lower !== 'edit' && lower !== 'multiedit') return null;
+  const full =
+    typeof input.filePath === 'string'
+      ? input.filePath
+      : typeof input.path === 'string'
+        ? input.path
+        : '';
+  if (!full) return null;
+  const out = { path: full.slice(0, 400), added: 0, removed: 0, lines: [], truncated: false };
+  const push = (t, text) => {
+    for (const line of String(text ?? '').replace(/\r\n/g, '\n').split('\n')) {
+      if (out.lines.length >= EDIT_MAX_LINES) {
+        out.truncated = true;
+        return;
+      }
+      out.lines.push({ t, text: line.slice(0, EDIT_LINE_CHARS) });
+      if (t === '+') out.added += 1;
+      else if (t === '-') out.removed += 1;
+    }
+  };
+  if (lower === 'write') push('+', input.content);
+  else if (lower === 'multiedit' && Array.isArray(input.edits)) {
+    for (const edit of input.edits.slice(0, 20)) {
+      if (!edit || typeof edit !== 'object') continue;
+      push('-', edit.oldString);
+      push('+', edit.newString);
+    }
+  } else {
+    push('-', input.oldString);
+    push('+', input.newString);
+  }
+  if (!out.lines.length) return null;
+  out.file = full.replace(/\\/g, '/').split('/').pop() || full;
+  if (lower === 'write') out.created = true;
+  return out;
 }
 
 /**
@@ -149,19 +230,39 @@ function entryOf(message) {
     if (!part || typeof part !== 'object') continue;
     if (part.type === 'text' && typeof part.text === 'string' && part.text.trim()) {
       blocks.push({ type: 'text', name: null, text: part.text.slice(0, MAX_TEXT) });
+    } else if (part.type === 'reasoning') {
+      // OpenCode's "Thought 13s" line: the duration comes from the part's own
+      // clock, and the reasoning text stays available behind a tap.
+      const created = num(part.time?.created);
+      const completed = num(part.time?.completed);
+      const ms = created > 0 && completed >= created ? completed - created : null;
+      const text = typeof part.text === 'string' ? part.text.trim() : '';
+      if (ms !== null || text) {
+        blocks.push({
+          type: 'thinking',
+          name: null,
+          text: text.slice(0, MAX_TEXT),
+          ...(ms !== null ? { ms } : {}),
+        });
+      }
     } else if (part.type === 'tool') {
       const state = part.state && typeof part.state === 'object' ? part.state : {};
       const input = state.input && typeof state.input === 'object' ? state.input : null;
       const name = typeof part.name === 'string' && part.name ? part.name : 'tool';
       const toolId = typeId(part, id);
       const desc =
-        input && typeof input.description === 'string' ? input.description.slice(0, 200) : null;
+        toolDesc(name, input) ||
+        (input && typeof input.description === 'string'
+          ? input.description.slice(0, 200)
+          : null);
+      const edit = editBlockOf(name, input);
       blocks.push({
         type: 'tool_use',
         id: toolId,
         name,
         text: toolLabel(name, input),
         ...(desc ? { desc } : {}),
+        ...(edit ? { edit } : {}),
       });
       // A screenshot or rendered page a tool returned. Inline data: URIs are
       // served from this module; anything else stays a plain marker.

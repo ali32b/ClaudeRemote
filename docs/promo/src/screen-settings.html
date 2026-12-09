@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClaudeRemote — Settings</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  .topbar { display: flex; align-items: center; gap: 10px; padding: 8px 10px 0; }
+  .topbar .back { color: var(--hi); }
+  .topbar .title { font-size: 22px; font-weight: 600; letter-spacing: -.2px; }
+
+  .content { padding: 10px 22px 0; }
+  .content h2 { font-size: 20px; font-weight: 600; letter-spacing: -.2px; }
+  .lead { margin-top: 8px; font-size: 13.5px; line-height: 20.5px; color: var(--lo); }
+
+  .status {
+    margin-top: 18px; background: rgba(52,211,153,.10); border-radius: 18px;
+    padding: 16px 18px; display: flex; gap: 13px; align-items: flex-start;
+  }
+  .status .dot { width: 10px; height: 10px; margin-top: 6px; flex: none; border-radius: 50%; background: var(--mint); box-shadow: 0 0 0 4px rgba(52,211,153,.12); }
+  .status .t { font-size: 15px; font-weight: 500; color: var(--mint); }
+  .status .d { margin-top: 4px; font-size: 13px; line-height: 19px; color: var(--lo); }
+  .status .d b { color: #C7D1E4; font-weight: 500; }
+
+  .paste {
+    margin-top: 18px; height: 104px; border: 1px solid var(--line); border-radius: 16px;
+    padding: 15px 16px; font-size: 15px; color: var(--lo); opacity: .8;
+  }
+
+  .actions { margin-top: 16px; display: flex; align-items: center; gap: 10px; }
+  .btn { font-size: 14px; font-weight: 500; border-radius: 999px; padding: 11px 22px; }
+  .btn.save { background: var(--elev); color: var(--lo); opacity: .75; }
+  .btn.choose { color: var(--accent); border: 1px solid rgba(124,156,255,.45); padding: 10px 20px; }
+  .actions .remove { margin-left: auto; font-size: 14px; font-weight: 500; color: var(--rose); padding-right: 4px; }
+
+  .rule { margin: 22px 0 0; height: 1px; background: rgba(34,48,76,.8); }
+
+  .content h3 { margin-top: 20px; font-size: 17px; font-weight: 600; }
+  .help { margin-top: 8px; font-size: 13.5px; line-height: 20.5px; color: var(--lo); }
+  .help .mono { color: #C2CEE4; font-size: 12.5px; }
+  .note { margin-top: 14px; font-size: 13px; line-height: 19.5px; color: rgba(124,156,255,.85); }
+</style>
+</head>
+<body>
+<div class="viewport">
+  <div class="screen">
+    <div class="statusbar">
+      <span>21:07</span>
+      <span class="sysicons">
+        <svg width="15" height="12" viewBox="0 0 15 12"><rect x="0" y="7" width="2.6" height="5" rx="1"/><rect x="4.1" y="5" width="2.6" height="7" rx="1"/><rect x="8.2" y="2.6" width="2.6" height="9.4" rx="1"/><rect x="12.3" y="0" width="2.6" height="12" rx="1" opacity=".35"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24"><path d="M1 9l2 2c4.97-4.97 13.03-4.97 18 0l2-2C19.93 2.93 7.07 2.93 1 9zm4 4l2 2c2.76-2.76 7.24-2.76 10 0l2-2c-3.86-3.86-10.14-3.86-14 0zm4 4l3 3 3-3c-1.65-1.66-4.34-1.66-6 0z"/></svg>
+        <svg width="23" height="12" viewBox="0 0 23 12"><rect x="0.7" y="0.7" width="19" height="10.6" rx="3" fill="none" stroke="#E9EEF9" stroke-opacity=".5" stroke-width="1.2"/><rect x="2.5" y="2.5" width="12.4" height="7" rx="1.8"/><path d="M21.4 4v4c1-.3 1.5-1 1.5-2s-.5-1.7-1.5-2z"/></svg>
+      </span>
+    </div>
+
+    <div class="topbar">
+      <div class="iconbtn back"><svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor"><path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/></svg></div>
+      <div class="title">Settings</div>
+    </div>
+
+    <div class="content">
+      <h2>Instant push</h2>
+      <div class="lead">Notifications arrive the moment a session finishes. Push goes through your own free Firebase project — never a server of ours. Without it, the app keeps a slow background watch instead.</div>
+
+      <div class="status">
+        <div class="dot"></div>
+        <div>
+          <div class="t">Push is configured</div>
+          <div class="d">Project <b>demo-push</b>. This phone registers with your computer when it connects.</div>
+        </div>
+      </div>
+
+      <div class="paste">Paste google-services.json here</div>
+
+      <div class="actions">
+        <div class="btn save">Save</div>
+        <div class="btn choose">Choose file</div>
+        <div class="remove">Remove</div>
+      </div>
+
+      <div class="rule"></div>
+
+      <h3>Where to get the file</h3>
+      <div class="help">In the Firebase console, open your project's settings, add an Android app with the package name <span class="mono">com.clauderemote.app</span> if it isn't there yet, then download google-services.json. The file stays on this phone; it is never uploaded.</div>
+      <div class="note">ClaudeRemote won't send a single push until your computer's bridge also holds the matching Firebase service account — see the README.</div>
+    </div>
+
+    <div class="navbar"><div class="pill"></div></div>
+  </div>
+</div>
+</body>
+</html>
