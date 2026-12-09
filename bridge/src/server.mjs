@@ -20,6 +20,7 @@ import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 import { createPush } from './push.mjs';
 import { createOpencode } from './opencode.mjs';
 import { localHttpUrls } from './rendezvous.mjs';
+import { pngQr } from './qr.mjs';
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -93,6 +94,16 @@ function sendHtml(res, code, html) {
     'content-length': Buffer.byteLength(html),
   });
   res.end(html);
+}
+
+function sendPng(res, code, png) {
+  res.writeHead(code, {
+    ...CORS,
+    'content-type': 'image/png',
+    'cache-control': 'no-store',
+    'content-length': png.length,
+  });
+  res.end(png);
 }
 
 function escapeHtml(value) {
@@ -184,6 +195,10 @@ export function startServer(config, log = console) {
   // OpenCode's local service, when this computer runs one. It contributes its
   // sessions to the same list and chat routes; with no service it stays silent.
   const opencode = createOpencode(config, log);
+  // The tunnel URL arrives from the launcher once cloudflared reports it. The
+  // tray reads it back over loopback to offer a pairing ticket that works from
+  // another network; it changes on every tunnel restart.
+  const runtime = { tunnelUrl: null };
   let lastSnapshot = '';
   // Transcript signatures (mtime:size) per session, so a chat change can be
   // announced on the event stream instead of the phone polling the file. The
@@ -564,6 +579,42 @@ button above. Pair on your own network — at home, or through your own tunnel.<
 
     if (req.method === 'GET' && path === '/api/health') {
       sendJson(res, 200, { ok: true, service: 'claude-remote-bridge', version: '0.3.0' });
+      return;
+    }
+
+    // The desktop tray app draws the pairing QR on the computer itself. The
+    // ticket stays readable only on this machine: a LAN client could otherwise
+    // fetch it without ever seeing the screen, and the tunnel edge must never
+    // see it at all.
+    if (req.method === 'GET' && (path === '/pair/link' || path === '/pair/qr.png')) {
+      if (!isLoopback(req) || viaTunnel(req)) {
+        sendJson(res, 403, { error: 'the pairing ticket is only readable on this computer' });
+        return;
+      }
+      const code = freshPairCode();
+      const lan = config.host === '0.0.0.0' ? localHttpUrls(config.port) : [];
+      const lanLink = `${lan[0] || `http://127.0.0.1:${config.port}`}/pair?c=${code}`;
+      // The tunnel link exists only when remote pairing was opted into and
+      // the tunnel is actually up; otherwise it would be a dead end.
+      const tunnelLink = config.pairRemote && runtime.tunnelUrl
+        ? `${runtime.tunnelUrl}/pair?c=${code}`
+        : null;
+      const wantsTunnel = url.searchParams.get('net') === 'tunnel';
+      const link = wantsTunnel && tunnelLink ? tunnelLink : lanLink;
+      if (path === '/pair/qr.png') {
+        sendPng(res, 200, pngQr(link));
+      } else {
+        sendJson(res, 200, {
+          ok: true,
+          name: machineName,
+          link,
+          lanLink,
+          tunnelLink,
+          pairRemote: Boolean(config.pairRemote),
+          expiresInMs: Math.max(0, PAIR_TTL_MS - (Date.now() - pairCreatedAt)),
+          redeemsLeft: Math.max(0, PAIR_MAX_REDEEMS - pairRedeems),
+        });
+      }
       return;
     }
 
@@ -1146,6 +1197,11 @@ there again, or restart the bridge.</p></main></body></html>`);
           get name() {
             return machineName;
           },
+        },
+        // The launcher feeds the live tunnel URL in (and clears it when the
+        // tunnel restarts), so local pairing UI can offer a remote ticket.
+        setTunnelUrl(url) {
+          runtime.tunnelUrl = url || null;
         },
         close() {
           closed = true;

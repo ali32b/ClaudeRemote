@@ -74,6 +74,84 @@ test('the pairing page names the machine and offers the app link', async () => {
   assert.match(html, new RegExp(`clauderemote://pair\\?url=[^"&]+&code=${code}`));
 });
 
+test('the tray can read a fresh link and QR on the machine itself', async () => {
+  const res = await fetch(`${base}/pair/link`);
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.ok, true);
+  assert.equal(body.name, 'Test Studio');
+  assert.match(body.link, /^http:\/\/127\.0\.0\.1:\d+\/pair\?c=[A-Za-z0-9_-]+$/);
+  assert.ok(body.expiresInMs > 0);
+  assert.ok(body.redeemsLeft > 0);
+  // The link it hands out is live: the page renders for its code.
+  const code = new URL(body.link).searchParams.get('c');
+  const page = await fetch(`${base}/pair?c=${code}`);
+  assert.equal(page.status, 200);
+
+  const qr = await fetch(`${base}/pair/qr.png`);
+  assert.equal(qr.status, 200);
+  assert.equal(qr.headers.get('content-type'), 'image/png');
+  const bytes = Buffer.from(await qr.arrayBuffer());
+  assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+});
+
+test('remote pairing is offered only with --pair-remote and a live tunnel', async () => {
+  // The main test bridge runs without --pair-remote: no tunnel link at all.
+  const plain = await (await fetch(`${base}/pair/link`)).json();
+  assert.equal(plain.pairRemote, false);
+  assert.equal(plain.tunnelLink, null);
+  assert.match(plain.lanLink, /^http:\/\/127\.0\.0\.1:\d+\/pair\?c=/);
+
+  const remoteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-pair-remote-'));
+  const remote = await startServer({
+    host: '127.0.0.1',
+    port: 0,
+    name: 'Remote Studio',
+    stateDir: remoteDir,
+    token: TOKEN,
+    claudeDir: path.join(remoteDir, 'claude'),
+    opencodeServiceFile: path.join(remoteDir, 'no-opencode-service.json'),
+    requireSigned: true,
+    pairRemote: true,
+  });
+  try {
+    const remoteBase = `http://127.0.0.1:${remote.server.address().port}`;
+    // Before the tunnel comes up there is nothing to offer.
+    const early = await (await fetch(`${remoteBase}/pair/link`)).json();
+    assert.equal(early.tunnelLink, null);
+
+    remote.setTunnelUrl('https://example-tunnel.trycloudflare.com');
+    const ready = await (await fetch(`${remoteBase}/pair/link`)).json();
+    assert.equal(ready.pairRemote, true);
+    assert.equal(ready.link, ready.lanLink);
+    assert.match(ready.tunnelLink,
+      /^https:\/\/example-tunnel\.trycloudflare\.com\/pair\?c=[A-Za-z0-9_-]+$/);
+
+    // The tray asks for the tunnel ticket explicitly when the phone is away.
+    const tunnel = await (await fetch(`${remoteBase}/pair/link?net=tunnel`)).json();
+    assert.equal(tunnel.link, ready.tunnelLink);
+
+    // A dead tunnel (restart) must not leave a stale link behind.
+    remote.setTunnelUrl(null);
+    const gone = await (await fetch(`${remoteBase}/pair/link`)).json();
+    assert.equal(gone.tunnelLink, null);
+  } finally {
+    await remote.close();
+    fs.rmSync(remoteDir, { recursive: true, force: true });
+  }
+});
+
+test('the tray ticket endpoints refuse a tunneled request', async () => {
+  const link = await fetch(`${base}/pair/link`, {
+    headers: { 'x-forwarded-for': '203.0.113.9' },
+  });
+  assert.equal(link.status, 403);
+  const qr = await fetch(`${base}/pair/qr.png`, {
+    headers: { 'cf-connecting-ip': '203.0.113.9' },
+  });
+  assert.equal(qr.status, 403);
+});
+
 test('the pairing ticket is refused through a tunnel edge', async () => {
   const code = app.pairing.code;
   const page = await fetch(`${base}/pair?c=${code}`, {

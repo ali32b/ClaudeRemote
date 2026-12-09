@@ -79,6 +79,7 @@ const TUNNEL_RETRY_MS = 5_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function stopTunnel() {
+  app.setTunnelUrl(null);
   for (const publisher of rendezvous) publisher.close();
   rendezvous = [];
   tunnel?.child.kill();
@@ -115,6 +116,7 @@ function watchTunnel() {
   tunnel?.child.once('exit', (code) => {
     if (stopping) return;
     console.log(`[bridge] tunnel exited (code ${code}); restarting in ${TUNNEL_RETRY_MS / 1000}s`);
+    app.setTunnelUrl(null);
     void restartTunnel();
   });
 }
@@ -130,6 +132,7 @@ async function restartTunnel() {
       continue;
     }
     console.log(`[bridge] remote URL: ${tunnel.url}`);
+    app.setTunnelUrl(tunnel.url);
     watchTunnel();
     for (const publisher of rendezvous) publisher.publish(tunnel.url);
     return;
@@ -157,6 +160,9 @@ if (config.tunnel) {
     await app.close();
     process.exit(1);
   }
+  // The tray's pairing window reads this back over loopback to offer a
+  // ticket that works from another network.
+  app.setTunnelUrl(tunnel.url);
   watchTunnel();
   console.log('');
   console.log(`[bridge] remote URL: ${tunnel.url}`);
