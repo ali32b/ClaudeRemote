@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ClaudeRemote dashboard</title>
+<style>
+:root {
+  --bg:#070D18; --card:#0F1A2B; --line:#1D2A3E; --slot:#1E2A3E; --slotline:#33425C;
+  --hi:#E6EDF7; --lo:#8FA1B8; --faint:#5C6F88; --mint:#34D399; --mintdark:#062A1F;
+  --amber:#FBBF24; --link:#7DD3FC;
+}
+* { box-sizing:border-box; margin:0; padding:0; }
+html, body { width:1260px; height:672px; overflow:hidden; }
+body { background:var(--bg); color:var(--hi); font-family:'Segoe UI', Tahoma, sans-serif; position:relative; -webkit-font-smoothing:antialiased; }
+.abs { position:absolute; }
+.card { position:absolute; background:var(--card); border:1px solid var(--line); border-radius:14px; }
+.title { font-size:26.5px; font-weight:600; letter-spacing:.1px; }
+.sub { font-size:12px; color:var(--lo); }
+.cardTitle { font-size:15.3px; font-weight:600; }
+.rowTitle { font-size:12.7px; font-weight:600; }
+.rowSub { font-size:10.7px; color:var(--faint); line-height:1.45; }
+.caption { font-size:11.3px; color:var(--faint); }
+.value { font-family:Consolas, 'Cascadia Mono', monospace; font-size:12.7px; color:var(--hi); }
+.faintValue { font-family:Consolas, 'Cascadia Mono', monospace; font-size:12.7px; color:var(--faint); }
+.btn {
+  position:absolute; display:flex; align-items:center; justify-content:center;
+  height:30px; background:var(--slot); border:1px solid var(--slotline);
+  color:var(--hi); font-family:'Segoe UI', Tahoma, sans-serif; font-size:11.7px;
+}
+.btn.accent { background:var(--mint); border-color:var(--mint); color:var(--mintdark); }
+.seg { position:absolute; display:flex; align-items:center; justify-content:center; height:30px; font-size:12px; }
+.seg.on { background:#102C24; color:var(--mint); }
+.seg.off { background:#172133; color:var(--lo); }
+.switch { position:absolute; width:44px; height:24px; border-radius:12px; background:var(--mint); border:1px solid var(--mint); }
+.switch .knob { position:absolute; width:16px; height:16px; border-radius:50%; background:var(--hi); top:3px; right:3px; }
+.pill {
+  position:absolute; left:1082px; top:30px; width:150px; height:32px; border-radius:16px;
+  background:rgba(52,211,153,.12); border:1px solid rgba(52,211,153,.27);
+}
+.pill .dot { position:absolute; left:14px; top:12px; width:8px; height:8px; border-radius:50%; background:var(--mint); }
+.pill .label { position:absolute; left:30px; top:0; height:32px; display:flex; align-items:center; font-size:12px; color:#E2E8F0; }
+.hr { position:absolute; left:20px; width:340px; height:1px; background:var(--line); }
+.hintText { font-size:11.7px; color:var(--lo); line-height:1.45; }
+.qrPanel { position:absolute; left:62px; top:112px; width:280px; height:280px; background:#fff; border-radius:10px; }
+.qrPanel img { position:absolute; left:12px; top:12px; width:256px; height:256px; }
+.linkBox {
+  position:absolute; left:20px; top:406px; width:364px; height:26px;
+  background:#09101E; border:1px solid var(--slotline); color:var(--link);
+  font-family:Consolas, monospace; font-size:11.7px; display:flex; align-items:center; padding:0 4px;
+}
+</style>
+</head>
+<body>
+
+  <div class="abs title" style="left:28px; top:16px;">ClaudeRemote</div>
+  <div class="abs sub" style="left:30px; top:52px;">The bridge on this computer</div>
+
+  <div class="pill"><div class="dot"></div><div class="label">online</div></div>
+
+  <!-- bridge card -->
+  <div class="card" style="left:28px; top:88px; width:380px; height:240px;">
+    <div class="abs cardTitle" style="left:16px; top:8px;">Bridge</div>
+    <div class="btn" style="left:130px; top:12px; width:96px;">Restart</div>
+    <div class="btn" style="left:234px; top:12px; width:62px;">Stop</div>
+    <div class="btn" style="left:304px; top:12px; width:62px;">Log</div>
+
+    <div class="abs caption" style="left:20px; top:42px;">This computer</div>
+    <div class="abs value" style="left:20px; top:58px;">DEMO-STUDIO</div>
+    <div class="abs caption" style="left:20px; top:84px;">On this network</div>
+    <div class="abs value" style="left:20px; top:100px;">http://192.168.1.20:8787</div>
+    <div class="abs caption" style="left:20px; top:126px;">From anywhere</div>
+    <div class="abs value" style="left:20px; top:142px;">https://demo-studio.trycloudflare.com</div>
+    <div class="abs caption" style="left:20px; top:168px;">Process</div>
+    <div class="abs faintValue" style="left:20px; top:184px;">pid 17300  |  up 6m 24s</div>
+  </div>
+
+  <!-- settings card -->
+  <div class="card" style="left:28px; top:344px; width:380px; height:264px;">
+    <div class="abs cardTitle" style="left:16px; top:8px;">Settings</div>
+
+    <div class="abs rowTitle" style="left:20px; top:46px;">Start with Windows</div>
+    <div class="abs rowSub" style="left:20px; top:64px;">Launch the tray when you sign in.</div>
+    <div class="switch" style="left:320px; top:48px;"><div class="knob"></div></div>
+
+    <div class="abs rowTitle" style="left:20px; top:94px;">Pair from anywhere</div>
+    <div class="abs rowSub" style="left:20px; top:112px;">Lets a phone on another network scan the ticket.<br>Restarts the bridge.</div>
+    <div class="switch" style="left:320px; top:96px;"><div class="knob"></div></div>
+
+    <div class="hr" style="top:152px;"></div>
+
+    <div class="abs" style="left:20px; top:161px; font-size:12px; color:var(--lo);">Repo folder</div>
+    <div class="abs" style="left:20px; top:182px; font-family:Consolas, monospace; font-size:11.3px; color:var(--faint);">C:\Users\demo\Documents\ClaudeRemote</div>
+
+    <div class="btn" style="left:20px; top:210px; width:110px;">Open folder</div>
+    <div class="btn" style="left:138px; top:210px; width:140px;">Open bridge log</div>
+  </div>
+
+  <!-- push card -->
+  <div class="card" style="left:428px; top:88px; width:380px; height:556px;">
+    <div class="abs cardTitle" style="left:20px; top:8px;">Instant push</div>
+    <div class="abs hintText" style="left:20px; top:40px; width:340px;">Set up once here. Phones pull this config themselves - nothing to paste in the app.</div>
+    <div class="abs" style="left:20px; top:80px; font-size:13.3px; font-weight:600; color:var(--mint);">On - project demo-push</div>
+
+    <div class="abs rowTitle" style="left:20px; top:106px;">App config</div>
+    <div class="abs rowSub" style="left:20px; top:124px; width:250px;">google-services.json. Not a secret: every phone receives it over the encrypted channel.</div>
+    <div class="abs" style="left:20px; top:166px; font-family:Consolas, monospace; font-size:11.3px; color:var(--mint);">attached</div>
+    <div class="btn" style="left:280px; top:126px; width:80px;">Replace...</div>
+
+    <div class="abs rowTitle" style="left:20px; top:194px;">Service key</div>
+    <div class="abs rowSub" style="left:20px; top:212px; width:250px;">Firebase admin key. It never leaves this computer.</div>
+    <div class="abs" style="left:20px; top:254px; font-family:Consolas, monospace; font-size:11.3px; color:var(--mint);">attached</div>
+    <div class="btn" style="left:280px; top:214px; width:80px;">Replace...</div>
+
+    <div class="hr" style="top:292px;"></div>
+
+    <div class="abs rowTitle" style="left:20px; top:298px;">Send from this computer</div>
+    <div class="abs rowSub" style="left:20px; top:316px;">Turns push off without detaching either file.<br>Restarts the bridge.</div>
+    <div class="switch" style="left:320px; top:300px;"><div class="knob"></div></div>
+
+    <div class="hr" style="top:364px;"></div>
+
+    <div class="abs caption" style="left:20px; top:372px;">Phones registered</div>
+    <div class="abs" style="left:20px; top:390px; font-family:Consolas, monospace; font-size:12px; color:var(--hi);">2 phones</div>
+
+    <div class="hr" style="top:430px;"></div>
+
+    <div class="abs" style="left:20px; top:440px; width:340px; font-size:11px; color:var(--faint); line-height:1.45;">The app config is safe to share - it ships inside every APK. The service key is a password: keep it on this computer, and never commit it to the repo.</div>
+
+    <div class="btn" style="left:20px; top:510px; width:150px;">Open settings folder</div>
+  </div>
+
+  <!-- pairing card -->
+  <div class="card" style="left:828px; top:88px; width:404px; height:556px;">
+    <div class="abs cardTitle" style="left:20px; top:8px;">Pair a phone</div>
+    <div class="abs hintText" style="left:20px; top:40px; width:364px;">Scan the code with the phone camera - the link below it works too.</div>
+
+    <div class="seg on" style="left:20px; top:70px; width:176px;">Same Wi-Fi</div>
+    <div class="seg off" style="left:208px; top:70px; width:176px;">Anywhere</div>
+
+    <div class="qrPanel"><img src="dashboard-qr.png" alt="Demo pairing code"></div>
+
+    <div class="linkBox">http://192.168.1.20:8787/pair?c=DEMO-TICKET-4F7Q</div>
+    <div class="btn accent" style="left:20px; top:440px; width:96px;">Copy link</div>
+    <div class="btn" style="left:124px; top:440px; width:132px;">Open pair page</div>
+    <div class="btn" style="left:264px; top:440px; width:120px;">Refresh</div>
+
+    <div class="abs" style="left:20px; top:480px; width:364px; font-size:11.3px; color:var(--faint);">This computer: DEMO-STUDIO  |  expires in 30 min  |  5 of 5 phones left</div>
+  </div>
+
+  <div class="abs" style="left:28px; top:620px; font-size:11.3px; color:var(--faint);">ClaudeRemote 0.6.0  |  MIT  |  pair over LAN or the tunnel</div>
+
+</body>
+</html>

@@ -3,6 +3,7 @@
 // No dependencies: point EDGE (or CHROME) at a Chromium binary.
 //
 //   node src/render.mjs screens     # 1080x2400 phone screens
+//   node src/render.mjs dashboard   # the Windows tray dashboard
 //   node src/render.mjs social      # hero / social preview + showcase + features
 //   node src/render.mjs brochure    # print-to-PDF brochure
 //   node src/render.mjs all
@@ -109,6 +110,11 @@ if (what === 'screens' || what === 'all') {
   shot('screen-opencode.html', 'screens/opencode.png', 1080, 2400);
   shot('screen-settings.html', 'screens/settings.png', 1080, 2400);
   shot('screen-connect.html', 'screens/connect.png', 1080, 2400);
+}
+
+if (what === 'dashboard' || what === 'all') {
+  console.log('dashboard:');
+  shot('screen-dashboard.html', 'windows-dashboard.png', 1260, 672);
 }
 
 if (what === 'social' || what === 'all') {
