@@ -187,6 +187,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var activeRemote = false
     private var lastResolveAt = 0L
     private var lastScanAt = 0L
+    // The offline retry wait doubles up to a cap; a screen that sits open on
+    // an unreachable bridge must not radiate every 12 s forever.
+    private var retryBackoff = RETRY_MS
     private var lastLanProbeAt = 0L
     /** False while no activity is visible; the fast poll loops are stopped. */
     private var uiVisible = true
@@ -521,6 +524,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // A fresh loop may be chasing a different machine; let it sweep once
         // right away instead of inheriting the previous loop's cooldown.
         lastScanAt = 0
+        retryBackoff = RETRY_MS
         connectionJob = viewModelScope.launch {
             while (isActive && _connect.value.paired && !_connected.value) {
                 when (attemptConnection()) {
@@ -533,7 +537,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         )
                         return@launch
                     }
-                    Attempt.Unreachable -> delay(RETRY_MS)
+                    Attempt.Unreachable -> {
+                        delay(retryBackoff)
+                        retryBackoff = minOf(retryBackoff * 2, RETRY_BACKOFF_MAX_MS)
+                    }
                     Attempt.Unpaired -> return@launch
                 }
             }
@@ -1275,9 +1282,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private companion object {
         const val RETRY_MS = 12_000L
+        const val RETRY_BACKOFF_MAX_MS = 120_000L
         const val RESOLVE_MIN_INTERVAL_MS = 60_000L
-        // A fallback /24 sweep is radio work; once a minute is plenty while
-        // the reconnect loop retries every 12 s.
+        // A fallback /24 sweep is radio work; once a minute is plenty, and
+        // the reconnect backoff stretches that further while the bridge is gone.
         const val SCAN_INTERVAL_MS = 60_000L
         const val SCAN_BATCH = 48
         const val SCAN_PORT = 8787
