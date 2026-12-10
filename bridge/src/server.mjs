@@ -858,6 +858,20 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
+      // The Firebase app config (google-services.json) a paired phone uses to
+      // configure push by itself. It is not a secret — it ships inside every
+      // APK — and the service-account key is never exposed here. 404 simply
+      // means the tray has not attached one yet; the phone keeps the watcher.
+      if (req.method === 'GET' && path === '/api/push/config') {
+        const config = push.clientConfig();
+        if (!config) {
+          sendJson(res, 404, { ok: false, error: 'push is not configured on this computer' });
+          return;
+        }
+        sendJson(res, 200, { ok: true, config });
+        return;
+      }
+
       if (
         req.method === 'POST' &&
         (path === '/api/push/register' || path === '/api/push/unregister')

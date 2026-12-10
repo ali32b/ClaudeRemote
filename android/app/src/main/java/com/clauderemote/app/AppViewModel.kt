@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
@@ -17,6 +18,7 @@ import com.clauderemote.app.data.PairLink
 import com.clauderemote.app.data.PairNotice
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
+import com.clauderemote.app.data.PushInfo
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
 import kotlinx.coroutines.Dispatchers
@@ -634,10 +636,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (uiVisible && chatJob?.isActive != true) {
             openSessionId?.let { startChatPolling(it) }
         }
-        // With notifications on, this connection also carries the phone's FCM
+        // Push is configured on the computer; this phone follows. Adopting a
+        // config restarts Firebase, so the registration waits for it. With
+        // notifications on, this connection then carries the phone's FCM
         // token; from then on the bridge pushes finishes and nothing polls.
-        if (_notify.value) {
-            viewModelScope.launch { PushRegistrar.registerOn(getApplication<Application>(), candidate) }
+        viewModelScope.launch {
+            syncPushConfig(candidate)
+            if (_notify.value) PushRegistrar.registerOn(getApplication<Application>(), candidate)
         }
         refreshMachineName(candidate)
     }
@@ -821,6 +826,37 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // Migration from the first app version, which stored a single URL.
         val legacy = prefs.getString("url", null)?.trim()
         return if (legacy != null && Discovery.isLanUrl(legacy)) listOf(legacy) else emptyList()
+    }
+
+    /**
+     * Push is configured on the computer — the tray attaches the service key
+     * and the app config. When a bridge serves a config for a different
+     * Firebase project than the one this phone holds, adopt it silently. The
+     * sealed channel is what makes handing over a client config safe; the
+     * service key never leaves the computer.
+     */
+    private suspend fun syncPushConfig(candidate: BridgeClient) {
+        val remote = candidate.pushConfig() ?: return
+        val remoteProject = runCatching {
+            org.json.JSONObject(remote).optJSONObject("project_info")?.optString("project_id")
+        }.getOrNull()
+        if (remoteProject.isNullOrBlank()) return
+        if (remoteProject == Push.projectId(getApplication())) return
+        val problem = Push.configure(getApplication(), remote)
+        if (problem != null) {
+            Log.w("ClaudeRemote", "push config from the computer was rejected: $problem")
+        }
+    }
+
+    /** The computer's push setup, as the Settings screen shows it. */
+    suspend fun pushInfo(): PushInfo? = client?.pushStatus()
+
+    /** Settings' "Check now": pull the app config and report whether it moved. */
+    suspend fun pullPushConfig(): Boolean {
+        val candidate = client ?: return false
+        val before = Push.projectId(getApplication())
+        syncPushConfig(candidate)
+        return Push.projectId(getApplication()) != before
     }
 
     /**

@@ -32,6 +32,15 @@ namespace ClaudeRemoteTray
         string ProcessLine { get; }
         bool StartWithWindows { get; set; }
         bool RemotePairing { get; set; }
+        // Push is set up here, once. The bridge hands the app config to a
+        // paired phone; the service-account key never leaves this computer.
+        string StateDir { get; }
+        string PushKeyPath { get; }
+        bool PushReady { get; }
+        bool PushConfigured { get; }
+        int PushDevices { get; }
+        string PushProject { get; }
+        bool PushSending { get; set; }
         string RepoDir { get; }
         string BridgeLog { get; }
         string BaseDir { get; }
@@ -73,6 +82,14 @@ namespace ClaudeRemoteTray
         private readonly Switch remoteSwitch;
         private readonly Label repoPathValue;
 
+        private readonly Switch pushSendSwitch;
+        private readonly Label pushStateValue;
+        private readonly Label pushConfigValue;
+        private readonly Label pushKeyValue;
+        private readonly Label pushDevicesValue;
+        private readonly Button attachConfigBtn;
+        private readonly Button attachKeyBtn;
+
         private readonly Button segLan;
         private readonly Button segRemote;
         private readonly PictureBox qrBox;
@@ -102,7 +119,7 @@ namespace ClaudeRemoteTray
             this.host = host;
 
             Text = "ClaudeRemote";
-            ClientSize = new Size(860, 672);
+            ClientSize = new Size(1260, 672);
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             MinimizeBox = true;
@@ -137,7 +154,7 @@ namespace ClaudeRemoteTray
             Controls.Add(subtitle);
 
             pill = new StatusPill();
-            pill.Location = new Point(860 - 28 - 150, 30);
+            pill.Location = new Point(1260 - 28 - 150, 30);
             Controls.Add(pill);
 
             // ----- status card -----
@@ -216,8 +233,88 @@ namespace ClaudeRemoteTray
             Button bridgeLogBtn = MakeButton(settingsCard, "Open bridge log", 138, 210, 140, false);
             bridgeLogBtn.Click += delegate { OpenWithNotepad(host.BridgeLog); };
 
+            // ----- push card -----
+            RoundedPanel pushCard = CardAt(428, 88, 380, 556);
+            SectionTitle(pushCard, "Instant push", 20, 12);
+
+            Label pushHint = new Label();
+            pushHint.Text = "Set up once here. Phones pull this config themselves - " +
+                "nothing to paste in the app.";
+            pushHint.Font = new Font("Segoe UI", 8.75f, FontStyle.Regular, GraphicsUnit.Point);
+            pushHint.ForeColor = TextMuted;
+            pushHint.Location = new Point(20, 42);
+            pushHint.Size = new Size(340, 34);
+            pushCard.Controls.Add(pushHint);
+
+            pushStateValue = new Label();
+            pushStateValue.Font = new Font("Segoe UI Semibold", 10f, FontStyle.Regular, GraphicsUnit.Point);
+            pushStateValue.ForeColor = TextMuted;
+            pushStateValue.Location = new Point(20, 84);
+            pushStateValue.Size = new Size(340, 20);
+            pushCard.Controls.Add(pushStateValue);
+
+            PushFileRow(pushCard, 112, "App config",
+                "google-services.json. Not a secret: every phone receives it over the encrypted channel.",
+                out pushConfigValue, out attachConfigBtn);
+            attachConfigBtn.Click += delegate { AttachPushFile(false); };
+
+            PushFileRow(pushCard, 200, "Service key",
+                "Firebase admin key. It never leaves this computer.",
+                out pushKeyValue, out attachKeyBtn);
+            attachKeyBtn.Click += delegate { AttachPushFile(true); };
+
+            Line(pushCard, 292);
+
+            Label sendLabel = RowLabel(pushCard, 304, "Send from this computer",
+                "Turns push off without detaching either file.\r\nRestarts the bridge.");
+            pushSendSwitch = new Switch();
+            pushSendSwitch.Location = new Point(320, 300);
+            pushCard.Controls.Add(pushSendSwitch);
+            pushSendSwitch.Toggled += delegate
+            {
+                host.PushSending = pushSendSwitch.On;
+                if (host.State != BridgeState.Stopped) host.RequestRestart();
+                RefreshPush();
+            };
+
+            Line(pushCard, 364);
+
+            Label devicesCaption = new Label();
+            devicesCaption.Text = "Phones registered";
+            devicesCaption.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
+            devicesCaption.ForeColor = TextFaint;
+            devicesCaption.AutoSize = true;
+            devicesCaption.Location = new Point(20, 376);
+            pushCard.Controls.Add(devicesCaption);
+
+            pushDevicesValue = new Label();
+            pushDevicesValue.Font = new Font("Consolas", 9f, FontStyle.Regular, GraphicsUnit.Point);
+            pushDevicesValue.ForeColor = TextMain;
+            pushDevicesValue.Location = new Point(20, 394);
+            pushDevicesValue.Size = new Size(340, 18);
+            pushCard.Controls.Add(pushDevicesValue);
+
+            Line(pushCard, 430);
+
+            Label pushNote = new Label();
+            pushNote.Text = "The app config is safe to share - it ships inside every APK. " +
+                "The service key is a password: keep it on this computer, and never " +
+                "commit it to the repo.";
+            pushNote.Font = new Font("Segoe UI", 8.25f, FontStyle.Regular, GraphicsUnit.Point);
+            pushNote.ForeColor = TextFaint;
+            pushNote.Location = new Point(20, 444);
+            pushNote.Size = new Size(340, 54);
+            pushCard.Controls.Add(pushNote);
+
+            Button pushFolderBtn = MakeButton(pushCard, "Open settings folder", 20, 510, 150, false);
+            pushFolderBtn.Click += delegate
+            {
+                try { Process.Start("explorer.exe", "\"" + host.StateDir + "\""); }
+                catch { }
+            };
+
             Label version = new Label();
-            version.Text = "ClaudeRemote 0.5.0  |  MIT  |  pair over LAN or the tunnel";
+            version.Text = "ClaudeRemote 0.6.0  |  MIT  |  pair over LAN or the tunnel";
             version.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
             version.ForeColor = TextFaint;
             version.Location = new Point(28, 624);
@@ -225,7 +322,7 @@ namespace ClaudeRemoteTray
             Controls.Add(version);
 
             // ----- pairing card -----
-            RoundedPanel pairCard = CardAt(428, 88, 404, 556);
+            RoundedPanel pairCard = CardAt(828, 88, 404, 556);
             SectionTitle(pairCard, "Pair a phone", 20, 12);
 
             Label hint = new Label();
@@ -394,6 +491,37 @@ namespace ClaudeRemoteTray
             return l;
         }
 
+        // A push file row: title, one-line explanation, attached/missing, and
+        // the button that opens the picker.
+        private void PushFileRow(RoundedPanel card, int y, string title, string sub,
+            out Label value, out Button button)
+        {
+            Label t = new Label();
+            t.Text = title;
+            t.Font = new Font("Segoe UI Semibold", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+            t.ForeColor = TextMain;
+            t.AutoSize = true;
+            t.Location = new Point(20, y);
+            card.Controls.Add(t);
+
+            Label s = new Label();
+            s.Text = sub;
+            s.Font = new Font("Segoe UI", 8f, FontStyle.Regular, GraphicsUnit.Point);
+            s.ForeColor = TextFaint;
+            s.Location = new Point(20, y + 20);
+            s.Size = new Size(250, 34);
+            card.Controls.Add(s);
+
+            value = new Label();
+            value.Font = new Font("Consolas", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
+            value.ForeColor = TextMuted;
+            value.Location = new Point(20, y + 58);
+            value.Size = new Size(250, 18);
+            card.Controls.Add(value);
+
+            button = MakeButton(card, "Attach...", 280, y + 14, 80, false);
+        }
+
         private static void Line(RoundedPanel card, int y)
         {
             Panel line = new Panel();
@@ -480,6 +608,95 @@ namespace ClaudeRemoteTray
             autostartSwitch.SetOnSilent(host.StartWithWindows);
             remoteSwitch.SetOnSilent(host.RemotePairing);
             repoPathValue.Text = host.RepoDir;
+            RefreshPush();
+        }
+
+        // ---------- push ----------
+
+        private void RefreshPush()
+        {
+            bool key = host.PushReady;
+            bool config = host.PushConfigured;
+            string project = host.PushProject;
+            int devices = host.PushDevices;
+            Color amber = Color.FromArgb(251, 191, 36);
+
+            if (key && config && host.PushSending)
+            {
+                pushStateValue.Text = project != null ? "On - project " + project : "On";
+                pushStateValue.ForeColor = Accent;
+            }
+            else if (key && config)
+            {
+                pushStateValue.Text = "Detached - sending is off";
+                pushStateValue.ForeColor = amber;
+            }
+            else
+            {
+                pushStateValue.Text = "Off - attach the missing file below";
+                pushStateValue.ForeColor = amber;
+            }
+
+            pushConfigValue.Text = config ? "attached" : "missing";
+            pushConfigValue.ForeColor = config ? Accent : TextFaint;
+            attachConfigBtn.Text = config ? "Replace..." : "Attach...";
+
+            pushKeyValue.Text = key ? "attached" : "missing";
+            pushKeyValue.ForeColor = key ? Accent : TextFaint;
+            attachKeyBtn.Text = key ? "Replace..." : "Attach...";
+
+            pushDevicesValue.Text = devices == 0
+                ? "none yet - connect the phone app once"
+                : devices + (devices == 1 ? " phone" : " phones");
+            pushDevicesValue.ForeColor = devices > 0 ? TextMain : TextFaint;
+
+            pushSendSwitch.SetOnSilent(host.PushSending);
+        }
+
+        private void AttachPushFile(bool serviceKey)
+        {
+            using (OpenFileDialog dialog = new OpenFileDialog())
+            {
+                dialog.Title = serviceKey
+                    ? "Choose the Firebase service-account key"
+                    : "Choose google-services.json";
+                dialog.Filter = "JSON files (*.json)|*.json|All files (*.*)|*.*";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string raw = File.ReadAllText(dialog.FileName);
+                    if (serviceKey && raw.IndexOf("\"service_account\"") < 0)
+                    {
+                        MessageBox.Show(this,
+                            "That file is not a service-account key. In the Firebase " +
+                            "console, open Project settings > Service accounts and " +
+                            "generate a new private key.",
+                            "ClaudeRemote");
+                        return;
+                    }
+                    if (!serviceKey && raw.IndexOf("\"project_info\"") < 0)
+                    {
+                        MessageBox.Show(this,
+                            "That file is not a google-services.json. Download it in " +
+                            "the Firebase console: Project settings > Your apps > Android.",
+                            "ClaudeRemote");
+                        return;
+                    }
+                    string target = serviceKey
+                        ? host.PushKeyPath
+                        : Path.Combine(host.StateDir, "google-services.json");
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    File.Copy(dialog.FileName, target, true);
+                    // The bridge reads both files when it starts.
+                    if (host.State != BridgeState.Stopped) host.RequestRestart();
+                    RefreshPush();
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show(this, "Could not attach that file: " + ex.Message,
+                        "ClaudeRemote");
+                }
+            }
         }
 
         private void Tick()
@@ -492,6 +709,7 @@ namespace ClaudeRemoteTray
             procValue.Text = host.ProcessLine;
             bool stopped = host.State == BridgeState.Stopped;
             stopBtn.Text = stopped ? "Start" : "Stop";
+            RefreshPush();
         }
 
         // ---------- pairing ----------

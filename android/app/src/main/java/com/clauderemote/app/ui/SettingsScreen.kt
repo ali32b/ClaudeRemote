@@ -1,9 +1,5 @@
 package com.clauderemote.app.ui
 
-import android.content.Context
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,7 +19,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,10 +26,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,76 +40,44 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.Push
-import com.clauderemote.app.PushRegistrar
-import com.clauderemote.app.WatchService
+import com.clauderemote.app.data.PushInfo
 import com.clauderemote.app.ui.theme.Accent
 import com.clauderemote.app.ui.theme.Amber
 import com.clauderemote.app.ui.theme.Ink
 import com.clauderemote.app.ui.theme.InkSoft
-import com.clauderemote.app.ui.theme.InkSurface
 import com.clauderemote.app.ui.theme.Line
 import com.clauderemote.app.ui.theme.Mint
-import com.clauderemote.app.ui.theme.Rose
 import com.clauderemote.app.ui.theme.TextHi
 import com.clauderemote.app.ui.theme.TextLo
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /**
- * Everything that is about this phone rather than a session. Today that is
- * push: a google-services.json pasted or picked here configures Firebase for
- * this install only, so the published APK never carries anyone's account data.
+ * Settings are split by who owns them. This phone owns one thing — whether it
+ * shows notifications. Instant push is configured on the computer (the tray's
+ * dashboard attaches the Firebase key and app config); the app pulls the app
+ * config over the sealed channel and registers itself, so there is nothing to
+ * paste here and no second place to keep in step.
  */
 @Composable
-fun SettingsScreen(onBack: () -> Unit) {
+fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var text by remember { mutableStateOf("") }
-    var project by remember { mutableStateOf(Push.projectId(context)) }
+    val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
+    var info by remember { mutableStateOf<PushInfo?>(null) }
+    var loading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
     var failed by remember { mutableStateOf(false) }
 
-    fun save(raw: String) {
-        val id = Push.configure(context, raw)
-        if (id == null) {
-            failed = true
-            message = "That doesn't look like a google-services.json for ClaudeRemote. " +
-                "Copy the whole file from the Firebase console."
-            return
-        }
-        text = ""
-        failed = false
-        project = id
-        message = "Push configured for $id. Registering this phone with your computer…"
-        // Best effort: with the bridge away the registration retries on the
-        // next connection, and the background watcher keeps notifications
-        // flowing until it succeeds.
-        scope.launch {
-            PushRegistrar.register(context)
-            if (PushRegistrar.available(context) && Push.projectId(context) == id) {
-                message = "Push configured for $id."
-            }
-        }
+    suspend fun refresh() {
+        info = vm.pushInfo()
+        loading = false
     }
 
-    val picker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            val raw = withContext(Dispatchers.IO) { readText(context, uri) }
-            if (raw.isNullOrBlank()) {
-                failed = true
-                message = "Could not read that file. Paste its contents instead."
-            } else {
-                save(raw)
-            }
-        }
-    }
+    LaunchedEffect(Unit) { refresh() }
 
     Box(
         Modifier
@@ -155,113 +118,84 @@ fun SettingsScreen(onBack: () -> Unit) {
             ) {
                 Spacer(Modifier.height(10.dp))
                 Text(
+                    "This phone",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = TextHi,
+                )
+                Spacer(Modifier.height(12.dp))
+                NotifyCard(
+                    enabled = notifyEnabled,
+                    onToggle = { vm.setNotificationsEnabled(it) },
+                )
+
+                Spacer(Modifier.height(28.dp))
+                HorizontalDivider(color = Line)
+                Spacer(Modifier.height(22.dp))
+
+                Text(
                     "Instant push",
                     style = MaterialTheme.typography.titleLarge,
                     color = TextHi,
                 )
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "Notifications arrive the moment a session finishes. Push goes " +
-                        "through your own free Firebase project — never a server of ours. " +
+                    "Push is set up once on your computer, in the tray's dashboard. " +
+                        "Notifications arrive the moment a session finishes, through " +
+                        "your own free Firebase project — never a server of ours. " +
                         "Without it, the app keeps a slow background watch instead.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextLo,
                 )
                 Spacer(Modifier.height(16.dp))
-                PushStatus(project)
-                Spacer(Modifier.height(18.dp))
-
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    minLines = 4,
-                    maxLines = 8,
-                    placeholder = {
-                        Text("Paste google-services.json here")
-                    },
-                    textStyle = MaterialTheme.typography.bodySmall
-                        .copy(fontFamily = FontFamily.Monospace),
-                )
+                PushStatus(info, loading)
                 Spacer(Modifier.height(12.dp))
+
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Button(
-                        onClick = { save(text) },
-                        enabled = text.isNotBlank(),
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Text("Save")
-                    }
                     OutlinedButton(
                         onClick = {
-                            picker.launch(
-                                arrayOf(
-                                    "application/json",
-                                    "text/plain",
-                                    "application/octet-stream",
-                                )
-                            )
+                            scope.launch {
+                                val moved = vm.pullPushConfig()
+                                refresh()
+                                failed = false
+                                message = if (moved) {
+                                    "The app config came down from your computer and is active now."
+                                } else {
+                                    "Already up to date — the computer has nothing newer."
+                                }
+                            }
                         },
                         shape = RoundedCornerShape(14.dp),
                     ) {
-                        Text("Choose file")
+                        Text("Check now")
                     }
-                    if (project != null) {
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = {
-                                Push.forget(context)
-                                project = Push.projectId(context)
-                                failed = false
-                                message = if (Push.projectId(context) == null) {
-                                    "Push removed. The background watcher delivers notifications again."
-                                } else {
-                                    "The saved config was removed; this build's bundled one is active."
-                                }
-                                val prefs = context.getSharedPreferences("claude-remote", Context.MODE_PRIVATE)
-                                if (prefs.getBoolean("notify", true)) WatchService.start(context)
-                            }
-                        ) {
-                            Text("Remove", color = Rose)
-                        }
+                    val local = Push.projectId(context)
+                    if (local != null) {
+                        Text(
+                            "On this phone: $local",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextLo,
+                        )
                     }
                 }
+
                 val note = message
                 if (note != null) {
                     Spacer(Modifier.height(10.dp))
                     Text(
                         note,
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (failed) Rose else Mint,
+                        color = if (failed) Amber else Mint,
                     )
                 }
 
-                Spacer(Modifier.height(28.dp))
-                HorizontalDivider(color = Line)
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(26.dp))
                 Text(
-                    "Where to get the file",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = TextHi,
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "In the Firebase console, open your project's settings, add an " +
-                        "Android app with the package name com.clauderemote.app if it " +
-                        "isn't there yet, then download google-services.json. The file " +
-                        "stays on this phone; it is never uploaded.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextLo,
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "ClaudeRemote won't send a single push until your computer's " +
-                        "bridge also holds the matching Firebase service account — " +
-                        "see the README.",
+                    "The service-account key and the app config stay on your " +
+                        "computer. The app receives the config over the encrypted " +
+                        "pairing channel, and nothing is uploaded anywhere.",
                     style = MaterialTheme.typography.bodySmall,
                     color = Accent,
                 )
@@ -272,8 +206,77 @@ fun SettingsScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun PushStatus(project: String?) {
-    val color: Color = if (project != null) Mint else Amber
+private fun NotifyCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(containerColor = Line.copy(alpha = 0.22f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            Modifier.padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Notifications",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = TextHi,
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (enabled) {
+                        "On — instant push when your computer can send it, the " +
+                            "background watcher otherwise."
+                    } else {
+                        "Off — nothing is delivered while the app is closed."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextLo,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(checked = enabled, onCheckedChange = onToggle)
+        }
+    }
+}
+
+@Composable
+private fun PushStatus(info: PushInfo?, loading: Boolean) {
+    val color: Color
+    val title: String
+    val body: String
+    when {
+        loading -> {
+            color = TextLo
+            title = "Checking…"
+            body = "Asking your computer how push is set up."
+        }
+        info == null -> {
+            color = Amber
+            title = "Can't reach the computer"
+            body = "The status comes from the bridge. Open this screen from a connected " +
+                "session, or check that the tray is running."
+        }
+        info.projectId != null && info.ready -> {
+            color = Mint
+            title = "Push is on"
+            body = "Project ${info.projectId} · ${info.devices} phone" +
+                (if (info.devices == 1) "" else "s") +
+                " registered. This phone joins on its next connection."
+        }
+        info.projectId != null -> {
+            color = Amber
+            title = "Push can't send yet"
+            body = "The app config is on your computer, but the service-account key is " +
+                "missing — attach it in the tray's dashboard."
+        }
+        else -> {
+            color = Amber
+            title = "Push is off"
+            body = "Nothing is attached on your computer yet. Open the tray's dashboard " +
+                "and add google-services.json and the service-account key."
+        }
+    }
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = color.copy(alpha = 0.10f)),
@@ -291,18 +294,13 @@ private fun PushStatus(project: String?) {
             Spacer(Modifier.width(14.dp))
             Column {
                 Text(
-                    if (project != null) "Push is configured" else "Push is off",
+                    title,
                     style = MaterialTheme.typography.titleMedium,
                     color = color,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (project != null) {
-                        "Project $project. This phone registers with your computer when it connects."
-                    } else {
-                        "The background watcher delivers notifications instead — " +
-                            "slower, and it costs a little battery."
-                    },
+                    body,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextLo,
                 )
@@ -310,17 +308,3 @@ private fun PushStatus(project: String?) {
         }
     }
 }
-
-/** Read a picked file with a hard ceiling; a google-services.json is a few KB. */
-private fun readText(context: Context, uri: Uri): String? = runCatching {
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        val buffer = ByteArray(256 * 1024)
-        var read = 0
-        while (read < buffer.size) {
-            val n = input.read(buffer, read, buffer.size - read)
-            if (n < 0) break
-            read += n
-        }
-        String(buffer, 0, read, Charsets.UTF_8)
-    }
-}.getOrNull()

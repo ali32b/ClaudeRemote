@@ -50,7 +50,7 @@ ClaudeRemote is an open-source alternative for people who want to:
 
 ## Screens
 
-Sessions at a glance, both chat styles, and instant push set up from the app:
+Sessions at a glance, both chat styles, and instant push set up from the tray:
 
 ![Session list, OpenCode chat and push settings](docs/promo/showcase.png)
 
@@ -59,7 +59,7 @@ Sessions at a glance, both chat styles, and instant push set up from the app:
 On the PC the bridge lives in the tray; click it for live status, the pairing
 QR and the settings:
 
-![The Windows dashboard — status, pairing and settings](docs/promo/windows-dashboard.png)
+![The Windows dashboard — status, push, pairing and settings](docs/promo/windows-dashboard.png)
 
 The printable two-page brochure is at
 [`docs/promo/brochure.pdf`](docs/promo/brochure.pdf); the promo images are
@@ -226,31 +226,35 @@ notifications; tapping one opens that session.
 
 1. Create a free Firebase project (Spark plan, Analytics off) and add an
    Android app with package `com.clauderemote.app`. Download its
-   `google-services.json` — you will hand it to the app, not to the source.
-2. Project settings → Service accounts → **Generate new private key**, and
-   save the JSON as `~/.claude-remote/fcm-service-account.json`. This key is
-   a secret: it never enters this repository. Restart the bridge once so it
-   picks the key up.
-3. In the app, tap the gear in the session list, paste the
-   `google-services.json` (or choose the file) and tap **Save**. It is stored
-   in the app's private data on that phone and never uploaded. The phone
-   registers its token on its next connect, and the persistent watcher
-   notification disappears because no watcher runs anymore.
+   `google-services.json`.
+2. Project settings → Service accounts → **Generate new private key**.
+3. Open the tray's dashboard and attach both files in **Instant push** — the
+   app config and the service key. The key is a secret and never leaves this
+   computer; the app config is not (it ships inside every APK). The dashboard
+   restarts the bridge, and every paired phone pulls the config on its next
+   connect: Firebase configures itself, the phone registers its token, and
+   the persistent watcher notification disappears because no watcher runs
+   anymore.
+
+There is nothing to paste in the app and no second place to keep in step:
+push is configured once, on the computer that sends it. The phone's Settings
+screen shows what the bridge reports (project, registered phones) and a
+**Check now** button that re-pulls the config.
 
 The phone needs internet for FCM (on networks where Google is blocked the
 phone's VPN carries it). The bridge normally reaches Google directly; if
 Google is blocked on its network too, start it with
 `--fcm-proxy 127.0.0.1:3066` — only FCM traffic goes through that proxy.
 Without this setup the foreground watcher remains the fallback exactly as
-before; `--no-push` disables sending while keeping the key file. The message
-is data-only and sealed with the pairing token, so Google only relays
-ciphertext.
+before; `--no-push` (or the dashboard's switch) disables sending while keeping
+both files. The message is data-only and sealed with the pairing token, so
+Google only relays ciphertext.
 
-The published APK ships with no Firebase configuration at all; Settings is
-how an install gets one. A build from source may instead bundle the file at
-`android/app/src/main/assets/google-services.json` (gitignored) — whatever
-was saved in Settings wins over the bundled copy, and **Remove** in Settings
-falls back to it (or turns push off in a build that has neither).
+The files live in `~/.claude-remote/` (`--state-dir` moves that folder):
+`google-services.json` and `fcm-service-account.json`. A build from source
+may instead bundle the app config at
+`android/app/src/main/assets/google-services.json` (gitignored); a config
+pulled from the computer wins over the bundled copy.
 
 When a session would hold a message sent from the app — Claude Code's
 cross-session gate — the chat shows a **Delivery held** banner with the reason

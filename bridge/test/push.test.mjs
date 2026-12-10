@@ -66,7 +66,7 @@ test('a busy → idle transition sends one sealed payload per device', async () 
   assert.equal(push.register('fcm-device-token-0001'), true);
   assert.equal(push.register('fcm-device-token-0002'), true);
   assert.equal(push.register('short'), false);
-  assert.deepEqual(push.status(), { ready: true, devices: 2 });
+  assert.deepEqual(push.status(), { ready: true, devices: 2, projectId: null });
 
   // The first look is only a baseline; an idling session is not news.
   await push.onSessions([{ sessionId: 's1', status: 'idle', name: 'Demo' }]);
@@ -92,6 +92,43 @@ test('a busy → idle transition sends one sealed payload per device', async () 
   // A still-idle look must not repeat the notification.
   await push.onSessions([{ sessionId: 's1', status: 'idle', name: 'Demo' }]);
   assert.equal(sent.length, 2);
+});
+
+test('the bridge serves the app config the tray attached', () => {
+  const dir = tempDir();
+  const clientConfig = {
+    project_info: { project_id: 'demo-project', project_number: '1234567890' },
+    client: [
+      {
+        client_info: {
+          mobilesdk_app_id: '1:1234567890:android:abc123',
+          android_client_info: { package_name: 'com.clauderemote.app' },
+        },
+      },
+    ],
+  };
+  fs.writeFileSync(path.join(dir, 'google-services.json'), JSON.stringify(clientConfig));
+
+  const push = createPush(
+    { token: TOKEN, stateDir: dir, fcmServiceAccount: null },
+    quietLog(),
+    { sender: async () => {} },
+  );
+  assert.deepEqual(push.status(), {
+    ready: true,
+    devices: 0,
+    projectId: 'demo-project',
+  });
+  assert.deepEqual(push.clientConfig(), clientConfig);
+
+  // No file attached yet: the status says so and the route would 404.
+  const empty = createPush(
+    { token: TOKEN, stateDir: tempDir(), fcmServiceAccount: null },
+    quietLog(),
+    { sender: async () => {} },
+  );
+  assert.equal(empty.status().projectId, null);
+  assert.equal(empty.clientConfig(), null);
 });
 
 test('the first look after a bridge start never announces a finish', async () => {

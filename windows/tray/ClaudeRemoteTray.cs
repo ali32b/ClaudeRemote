@@ -726,6 +726,98 @@ namespace ClaudeRemoteTray
             }
         }
 
+        public string StateDir { get { return PushStateDir(); } }
+
+        public string PushKeyPath
+        {
+            get
+            {
+                string custom = ArgValue("--fcm");
+                return custom != null
+                    ? custom
+                    : Path.Combine(PushStateDir(), "fcm-service-account.json");
+            }
+        }
+
+        public bool PushReady { get { return File.Exists(PushKeyPath); } }
+
+        public bool PushConfigured
+        {
+            get { return File.Exists(Path.Combine(PushStateDir(), "google-services.json")); }
+        }
+
+        public int PushDevices
+        {
+            get
+            {
+                try
+                {
+                    string f = Path.Combine(PushStateDir(), "push-devices.json");
+                    if (!File.Exists(f)) return 0;
+                    return Regex.Matches(File.ReadAllText(f), "\"token\"\\s*:").Count;
+                }
+                catch { return 0; }
+            }
+        }
+
+        public string PushProject
+        {
+            get
+            {
+                try
+                {
+                    string f = Path.Combine(PushStateDir(), "google-services.json");
+                    if (!File.Exists(f)) return null;
+                    Match m = Regex.Match(File.ReadAllText(f),
+                        "\"project_id\"\\s*:\\s*\"([^\"]+)\"");
+                    return m.Success ? m.Groups[1].Value : null;
+                }
+                catch { return null; }
+            }
+        }
+
+        public bool PushSending
+        {
+            get { return ReadRunArgs().IndexOf("--no-push") < 0; }
+            set
+            {
+                try
+                {
+                    string f = Path.Combine(repoDir, "bridge", "run.args");
+                    string args = File.Exists(f) ? File.ReadAllText(f).Trim() : "";
+                    List<string> parts = new List<string>(args.Split(
+                        new char[] { ' ', '\t', '\r', '\n' },
+                        StringSplitOptions.RemoveEmptyEntries));
+                    parts.RemoveAll(delegate(string s) { return s == "--no-push"; });
+                    if (!value) parts.Add("--no-push");
+                    File.WriteAllText(f, string.Join(" ", parts.ToArray()) + "\r\n");
+                    LogTray("push sending " + (value ? "on" : "off") + " (run.args)");
+                }
+                catch { }
+            }
+        }
+
+        private string PushStateDir()
+        {
+            string custom = ArgValue("--state-dir");
+            if (custom != null) return custom;
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                ".claude-remote");
+        }
+
+        private string ArgValue(string name)
+        {
+            string[] parts = ReadRunArgs().Split(
+                new char[] { ' ', '\t', '\r', '\n' },
+                StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length - 1; i++)
+            {
+                if (parts[i] == name) return parts[i + 1];
+            }
+            return null;
+        }
+
         public string RepoDir { get { return repoDir; } }
         public string BridgeLog { get { return bridgeLog; } }
         public string BaseDir { get { return baseDir; } }

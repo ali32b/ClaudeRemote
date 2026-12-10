@@ -177,7 +177,7 @@ fun AppRoot(
                 onAddComputer = { route = Route.AddMachine },
                 onOpenSettings = { route = Route.Settings },
             )
-            Route.Settings -> SettingsScreen(onBack = { route = Route.Sessions })
+            Route.Settings -> SettingsScreen(vm, onBack = { route = Route.Sessions })
             is Route.Chat -> ChatScreen(
                 vm = vm,
                 session = current.session,

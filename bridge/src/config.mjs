@@ -99,8 +99,10 @@ tunnel when it can't.
 Instant push needs a free Firebase project: save its service-account key in
 ~/.claude-remote/fcm-service-account.json and the bridge sends one sealed
 data message whenever a session goes busy → idle. The phone then does no
-background polling at all. Delete the file (or pass --no-push) to turn it
-off.
+background polling at all. The tray's dashboard attaches both that key and
+the project's google-services.json (~/.claude-remote/google-services.json);
+the bridge hands the app config to a paired phone, which configures Firebase
+by itself. Delete the key file (or pass --no-push) to turn sending off.
 
 The bridge is read-only until you POST a message; it never writes to Claude's
 configuration and never starts or stops sessions.`);
@@ -171,6 +173,12 @@ export function loadConfig(argv = process.argv.slice(2)) {
     ? null
     : fcmExplicit || (fs.existsSync(defaultFcm) ? defaultFcm : null);
 
+  // The phone needs the same Firebase project's client config
+  // (google-services.json). The bridge keeps the copy the tray attached and
+  // hands it to a paired phone over the sealed channel, so push is set up in
+  // one place — this computer — and every phone follows on its next connect.
+  const googleServices = path.join(stateDir, 'google-services.json');
+
   // Only FCM traffic uses this proxy; the rest of the bridge is unaffected.
   const fcmProxy = args.fcmProxy || process.env.FCM_PROXY || null;
   if (fcmProxy) {
@@ -202,6 +210,7 @@ export function loadConfig(argv = process.argv.slice(2)) {
     duckdnsToken,
     ntfy,
     fcmServiceAccount,
+    googleServices,
     fcmProxy,
     pushDisabled: Boolean(args.noPush),
     aether: args.aether || null,

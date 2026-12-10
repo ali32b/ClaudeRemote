@@ -120,6 +120,9 @@ data class PairResult(
     val origin: String,
 )
 
+/** Push as the computer sees it: sending on/off, devices, Firebase project. */
+data class PushInfo(val ready: Boolean, val devices: Int, val projectId: String?)
+
 class BridgeClient(baseUrl: String, private val token: String) {
 
     private val root = baseUrl.trim().trimEnd('/')
@@ -536,6 +539,31 @@ class BridgeClient(baseUrl: String, private val token: String) {
         )
         return runCatching { JSONObject(text).optBoolean("ok") }.getOrDefault(false)
     }
+
+    /** Whether this computer is set up to send instant push, and to which project. */
+    suspend fun pushStatus(): PushInfo? = runCatching {
+        val json = JSONObject(call("GET", "/api/push", null))
+        PushInfo(
+            ready = json.optBoolean("ready"),
+            devices = json.optInt("devices"),
+            projectId = json.optString("projectId").ifBlank { null },
+        )
+    }.getOrNull()
+
+    /**
+     * The Firebase app config the computer holds. Null when it has not been
+     * attached yet (the bridge answers 404) or this build cannot use it.
+     */
+    suspend fun pushConfig(): String? = runCatching {
+        val json = JSONObject(call("GET", "/api/push/config", null))
+        val config = json.optJSONObject("config") ?: return@runCatching null
+        val project = config.optJSONObject("project_info")
+        // Only take a config this app can actually initialize; Push.configure
+        // does the full check, including the package name, on adoption.
+        if (project?.optString("project_id").isNullOrBlank()) return@runCatching null
+        if (project.optString("project_number").isBlank()) return@runCatching null
+        config.toString()
+    }.getOrNull()
 
     /**
      * The one-tap opt-in. Writes only `crossSessionInbound: "accept"` to the

@@ -21,6 +21,7 @@ import { FcmClient } from './fcm.mjs';
 
 const PAYLOAD_AAD = 'push-v1';
 const DEVICES_FILE = 'push-devices.json';
+const CLIENT_FILE = 'google-services.json';
 const MAX_DEVICES = 10;
 const MIN_TOKEN = 16;
 const MAX_TOKEN = 4096;
@@ -66,10 +67,23 @@ function isGone(err) {
   return err?.fcmCode === 'UNREGISTERED' || err?.status === 404;
 }
 
+/** The Firebase app config (google-services.json); absent means not attached. */
+function loadClientConfig(file) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createPush(config, log = console, deps = {}) {
   // Callers that build a config by hand (tests, embedders) may omit stateDir.
   const stateDir = config.stateDir || path.join(os.homedir(), '.claude-remote');
   const file = path.join(stateDir, DEVICES_FILE);
+  // Not a secret: the app config ships inside every APK. The service-account
+  // key stays on this computer and is never served.
+  const appConfig = loadClientConfig(config.googleServices || path.join(stateDir, CLIENT_FILE));
   const encKey = deriveKeys(config.token).encKey;
   const devices = loadDevices(file, log);
 
@@ -118,7 +132,19 @@ export function createPush(config, log = console, deps = {}) {
   }
 
   function status() {
-    return { ready: Boolean(send), devices: devices.length };
+    return {
+      ready: Boolean(send),
+      devices: devices.length,
+      projectId: appConfig?.project_info?.project_id ?? null,
+    };
+  }
+
+  /**
+   * The Firebase app config a paired phone needs to initialize Firebase by
+   * itself. Null until the tray attached a google-services.json.
+   */
+  function clientConfig() {
+    return appConfig;
   }
 
   let previous = null;
@@ -161,5 +187,5 @@ export function createPush(config, log = console, deps = {}) {
     }
   }
 
-  return { register, unregister, status, onSessions };
+  return { register, unregister, status, onSessions, clientConfig };
 }

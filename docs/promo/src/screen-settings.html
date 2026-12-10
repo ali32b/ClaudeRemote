@@ -13,6 +13,22 @@
   .content h2 { font-size: 20px; font-weight: 600; letter-spacing: -.2px; }
   .lead { margin-top: 8px; font-size: 13.5px; line-height: 20.5px; color: var(--lo); }
 
+  .phonecard {
+    margin-top: 14px; background: rgba(34,48,76,.35); border-radius: 18px;
+    padding: 16px 18px; display: flex; gap: 14px; align-items: center;
+  }
+  .phonecard .txt { flex: 1; }
+  .phonecard .t { font-size: 15px; font-weight: 500; color: var(--hi); }
+  .phonecard .d { margin-top: 4px; font-size: 13px; line-height: 19px; color: var(--lo); }
+  .switch {
+    width: 46px; height: 28px; border-radius: 999px; background: var(--mint);
+    position: relative; flex: none;
+  }
+  .switch span {
+    position: absolute; right: 3px; top: 3px; width: 22px; height: 22px;
+    border-radius: 50%; background: #0B1222;
+  }
+
   .status {
     margin-top: 18px; background: rgba(52,211,153,.10); border-radius: 18px;
     padding: 16px 18px; display: flex; gap: 13px; align-items: flex-start;
@@ -22,23 +38,14 @@
   .status .d { margin-top: 4px; font-size: 13px; line-height: 19px; color: var(--lo); }
   .status .d b { color: #C7D1E4; font-weight: 500; }
 
-  .paste {
-    margin-top: 18px; height: 104px; border: 1px solid var(--line); border-radius: 16px;
-    padding: 15px 16px; font-size: 15px; color: var(--lo); opacity: .8;
-  }
+  .actions { margin-top: 14px; display: flex; align-items: center; gap: 12px; }
+  .btn { font-size: 14px; font-weight: 500; border-radius: 999px; padding: 10px 20px; }
+  .btn.choose { color: var(--accent); border: 1px solid rgba(124,156,255,.45); }
+  .local { font-size: 12.5px; color: var(--lo); }
 
-  .actions { margin-top: 16px; display: flex; align-items: center; gap: 10px; }
-  .btn { font-size: 14px; font-weight: 500; border-radius: 999px; padding: 11px 22px; }
-  .btn.save { background: var(--elev); color: var(--lo); opacity: .75; }
-  .btn.choose { color: var(--accent); border: 1px solid rgba(124,156,255,.45); padding: 10px 20px; }
-  .actions .remove { margin-left: auto; font-size: 14px; font-weight: 500; color: var(--rose); padding-right: 4px; }
+  .rule { margin: 24px 0 0; height: 1px; background: rgba(34,48,76,.8); }
 
-  .rule { margin: 22px 0 0; height: 1px; background: rgba(34,48,76,.8); }
-
-  .content h3 { margin-top: 20px; font-size: 17px; font-weight: 600; }
-  .help { margin-top: 8px; font-size: 13.5px; line-height: 20.5px; color: var(--lo); }
-  .help .mono { color: #C2CEE4; font-size: 12.5px; }
-  .note { margin-top: 14px; font-size: 13px; line-height: 19.5px; color: rgba(124,156,255,.85); }
+  .note { margin-top: 22px; font-size: 13px; line-height: 19.5px; color: rgba(124,156,255,.85); }
 </style>
 </head>
 <body>
@@ -59,30 +66,35 @@
     </div>
 
     <div class="content">
-      <h2>Instant push</h2>
-      <div class="lead">Notifications arrive the moment a session finishes. Push goes through your own free Firebase project — never a server of ours. Without it, the app keeps a slow background watch instead.</div>
+      <h2>This phone</h2>
 
-      <div class="status">
-        <div class="dot"></div>
-        <div>
-          <div class="t">Push is configured</div>
-          <div class="d">Project <b>demo-push</b>. This phone registers with your computer when it connects.</div>
+      <div class="phonecard">
+        <div class="txt">
+          <div class="t">Notifications</div>
+          <div class="d">On — instant push when your computer can send it, the background watcher otherwise.</div>
         </div>
-      </div>
-
-      <div class="paste">Paste google-services.json here</div>
-
-      <div class="actions">
-        <div class="btn save">Save</div>
-        <div class="btn choose">Choose file</div>
-        <div class="remove">Remove</div>
+        <div class="switch"><span></span></div>
       </div>
 
       <div class="rule"></div>
 
-      <h3>Where to get the file</h3>
-      <div class="help">In the Firebase console, open your project's settings, add an Android app with the package name <span class="mono">com.clauderemote.app</span> if it isn't there yet, then download google-services.json. The file stays on this phone; it is never uploaded.</div>
-      <div class="note">ClaudeRemote won't send a single push until your computer's bridge also holds the matching Firebase service account — see the README.</div>
+      <h2 style="margin-top:22px">Instant push</h2>
+      <div class="lead">Push is set up once on your computer, in the tray's dashboard. Notifications arrive the moment a session finishes, through your own free Firebase project — never a server of ours. Without it, the app keeps a slow background watch instead.</div>
+
+      <div class="status">
+        <div class="dot"></div>
+        <div>
+          <div class="t">Push is on</div>
+          <div class="d">Project <b>demo-push</b> · <b>1 phone</b> registered. This phone joins on its next connection.</div>
+        </div>
+      </div>
+
+      <div class="actions">
+        <div class="btn choose">Check now</div>
+        <div class="local">On this phone: demo-push</div>
+      </div>
+
+      <div class="note">The service-account key and the app config stay on your computer. The app receives the config over the encrypted pairing channel, and nothing is uploaded anywhere.</div>
     </div>
 
     <div class="navbar"><div class="pill"></div></div>
