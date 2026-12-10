@@ -8,6 +8,12 @@ account, no cloud in the middle.
 
 ![ClaudeRemote — your Code sessions, in your pocket](docs/promo/hero.png)
 
+<p align="center">
+  <a href="https://github.com/ali32b/ClaudeRemote/releases/latest/download/ClaudeRemote.apk"><img height="34" alt="Download the Android APK" src="https://img.shields.io/badge/%E2%AC%87%20Download-Android%20APK-34D399?style=for-the-badge&labelColor=0B1222&logo=android&logoColor=white"></a>
+  &nbsp;
+  <a href="https://github.com/ali32b/ClaudeRemote/releases/latest/download/ClaudeRemoteTray.exe"><img height="34" alt="Download the Windows tray" src="https://img.shields.io/badge/%E2%AC%87%20Download-Windows%20EXE-7C9CFF?style=for-the-badge&labelColor=0B1222&logo=windows&logoColor=white"></a>
+</p>
+
 > **Status:** M1–M4 complete, verified live on a Galaxy A73. The inbox
 > protocol is verified end-to-end ([`docs/protocol.md`](docs/protocol.md)); the
 > **bridge** ([`bridge/`](bridge)) serves live Code sessions and OpenCode

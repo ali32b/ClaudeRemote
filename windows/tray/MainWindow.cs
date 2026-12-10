@@ -314,7 +314,7 @@ namespace ClaudeRemoteTray
             };
 
             Label version = new Label();
-            version.Text = "ClaudeRemote 0.6.0  |  MIT  |  pair over LAN or the tunnel";
+            version.Text = "ClaudeRemote 0.6.3  |  MIT  |  pair over LAN or the tunnel";
             version.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular, GraphicsUnit.Point);
             version.ForeColor = TextFaint;
             version.Location = new Point(28, 624);
