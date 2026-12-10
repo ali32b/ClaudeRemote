@@ -186,6 +186,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var openSessionId: String? = null
     private var activeRemote = false
     private var lastResolveAt = 0L
+    private var lastScanAt = 0L
     private var lastLanProbeAt = 0L
     /** False while no activity is visible; the fast poll loops are stopped. */
     private var uiVisible = true
@@ -517,6 +518,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun startConnectionLoop() {
         if (connectionJob?.isActive == true) return
+        // A fresh loop may be chasing a different machine; let it sweep once
+        // right away instead of inheriting the previous loop's cooldown.
+        lastScanAt = 0
         connectionJob = viewModelScope.launch {
             while (isActive && _connect.value.paired && !_connected.value) {
                 when (attemptConnection()) {
@@ -585,7 +589,49 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 is Candidate.Failed -> rejected = rejected || result.unauthorized
             }
         }
+        // Some ISPs sinkhole public DNS and filter ntfy, which blinds the
+        // rendezvous; DHCP can also move the computer at any time. On Wi-Fi,
+        // sweep this /24 for the bridge port as a last resort. Only the
+        // machine holding this token answers, and a hit is remembered like
+        // any other LAN candidate.
+        if (onWifi && System.currentTimeMillis() - lastScanAt >= SCAN_INTERVAL_MS) {
+            lastScanAt = System.currentTimeMillis()
+            when (val result = scanLocal(token)) {
+                Candidate.Connected -> return Attempt.Connected
+                is Candidate.Failed -> rejected = rejected || result.unauthorized
+            }
+        }
         return if (rejected) Attempt.Unauthorized else Attempt.Unreachable
+    }
+
+    /**
+     * Sweeps the phone's own /24 for a bridge that accepts this pairing token,
+     * in small parallel batches with short timeouts. A sweep costs a few
+     * seconds and only runs when every cheaper route already failed; the
+     * caller throttles it to once a minute. A hit is adopted through
+     * [tryCandidate], so the address is remembered and the next launch is
+     * instant again.
+     */
+    private suspend fun scanLocal(token: String): Candidate {
+        val ip = Net.wifiIpv4(getApplication()) ?: return Candidate.Failed(unauthorized = false)
+        val base = ip.substringBeforeLast('.', "")
+        if (base.isBlank()) return Candidate.Failed(unauthorized = false)
+        val found = coroutineScope {
+            var hit: String? = null
+            for (start in 1..254 step SCAN_BATCH) {
+                val end = minOf(254, start + SCAN_BATCH - 1)
+                val jobs = (start..end).map { host ->
+                    async(Dispatchers.IO) {
+                        val url = "http://$base.$host:$SCAN_PORT"
+                        if (BridgeClient(url, token).quickProbe() == ProbeResult.Ok) url else null
+                    }
+                }
+                hit = jobs.firstNotNullOfOrNull { it.await() }
+                if (hit != null) break
+            }
+            hit
+        } ?: return Candidate.Failed(unauthorized = false)
+        return tryCandidate(token, found)
     }
 
     /**
@@ -1230,6 +1276,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val RETRY_MS = 12_000L
         const val RESOLVE_MIN_INTERVAL_MS = 60_000L
+        // A fallback /24 sweep is radio work; once a minute is plenty while
+        // the reconnect loop retries every 12 s.
+        const val SCAN_INTERVAL_MS = 60_000L
+        const val SCAN_BATCH = 48
+        const val SCAN_PORT = 8787
         const val LAN_PROBE_INTERVAL_MS = 60_000L
 
         // Foreground poll cadence. Busy or changing state polls fast; a quiet

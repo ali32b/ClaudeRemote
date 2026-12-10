@@ -4,6 +4,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -176,22 +177,32 @@ class BridgeClient(baseUrl: String, private val token: String) {
      * candidates. It proves the endpoint answers and accepts the token, so a
      * stale address or another device on the network is rejected.
      */
-    suspend fun probe(): ProbeResult = withContext(Dispatchers.IO) {
-        runCatching {
-            val request = Request.Builder()
-                .url("$root/api/ping")
-                .header("X-CR-Auth", transport.authHeader("GET", "/api/ping"))
-                .get()
-                .build()
-            probeHttp.newCall(request).execute().use { resp ->
-                when {
-                    resp.isSuccessful -> ProbeResult.Ok
-                    resp.code == 401 -> ProbeResult.Unauthorized
-                    else -> ProbeResult.Unreachable
+    suspend fun probe(): ProbeResult = probeWith(probeHttp)
+
+    /**
+     * The same probe with the subnet scan's short timeouts: when the computer's
+     * DHCP address moved, the app sweeps its /24 and must not wait seconds per
+     * empty address.
+     */
+    suspend fun quickProbe(): ProbeResult = probeWith(Net.scan)
+
+    private suspend fun probeWith(client: OkHttpClient): ProbeResult =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val request = Request.Builder()
+                    .url("$root/api/ping")
+                    .header("X-CR-Auth", transport.authHeader("GET", "/api/ping"))
+                    .get()
+                    .build()
+                client.newCall(request).execute().use { resp ->
+                    when {
+                        resp.isSuccessful -> ProbeResult.Ok
+                        resp.code == 401 -> ProbeResult.Unauthorized
+                        else -> ProbeResult.Unreachable
+                    }
                 }
-            }
-        }.getOrDefault(ProbeResult.Unreachable)
-    }
+            }.getOrDefault(ProbeResult.Unreachable)
+        }
 
     suspend fun sessions(): List<Session> = parseSessions(call("GET", "/api/sessions"))
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import okhttp3.OkHttpClient
+import java.net.Inet4Address
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,6 +30,16 @@ internal object Net {
     val probe: OkHttpClient = base.newBuilder()
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Fallback LAN sweeps touch mostly empty addresses; a moment is enough for
+     * anything on the same /24 to answer, and short timeouts keep the sweep to
+     * a few seconds.
+     */
+    val scan: OkHttpClient = base.newBuilder()
+        .connectTimeout(800, TimeUnit.MILLISECONDS)
+        .readTimeout(800, TimeUnit.MILLISECONDS)
         .build()
 
     /** Rendezvous lookups (DuckDNS DoH and ntfy.sh). */
@@ -59,5 +70,25 @@ internal object Net {
                     ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
             }
         }.getOrDefault(true)
+    }
+
+    /**
+     * The phone's own IPv4 address on Wi-Fi — only when Wi-Fi is the network
+     * this app actually uses. Null behind a VPN (the tunnel cannot carry a LAN
+     * sweep) and on cellular. The bridge port is probably still open on the
+     * same subnet, just at an address the phone never learned.
+     */
+    fun wifiIpv4(context: Context): String? {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return null
+        return runCatching {
+            val wifi = manager.allNetworks.firstOrNull { network ->
+                manager.getNetworkCapabilities(network)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+            } ?: return@runCatching null
+            if (manager.activeNetwork != wifi) return@runCatching null
+            val link = manager.getLinkProperties(wifi) ?: return@runCatching null
+            (link.linkAddresses.firstOrNull { it.address is Inet4Address }?.address
+                as? Inet4Address)?.hostAddress
+        }.getOrNull()
     }
 }
