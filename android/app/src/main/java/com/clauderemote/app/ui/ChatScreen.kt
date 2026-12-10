@@ -13,7 +13,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +67,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,12 +79,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -96,6 +105,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -1919,7 +1929,7 @@ private fun stripPeerWrapper(text: String): String {
  * A picture from the session. The transcript carries only a reference, so the
  * card starts as a tap target; the bytes cross the bridge's sealed transport
  * only when the reader asks. A loaded picture opens full screen on tap, where
- * a tall screenshot is not cropped to the card's shape.
+ * a tall screenshot is not cropped to the card's shape and pinch zooms in.
  */
 @Composable
 private fun SessionImageCard(
@@ -1975,21 +1985,7 @@ private fun SessionImageCard(
                         onDismissRequest = { zoom = false },
                         properties = DialogProperties(usePlatformDefaultWidth = false),
                     ) {
-                        Box(
-                            Modifier
-                                .fillMaxSize()
-                                .background(Ink.copy(alpha = 0.96f))
-                                .clickable { zoom = false }
-                                .padding(10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Image(
-                                bitmap = bitmap,
-                                contentDescription = "Image from the session, full screen",
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                        }
+                        ZoomedImage(bitmap, onDismiss = { zoom = false })
                     }
                 }
             }
@@ -2051,6 +2047,73 @@ private fun SessionImageCard(
                 }
             }
         }
+    }
+}
+
+/**
+ * The full-screen picture: pinch zooms (up to 6x), dragging pans, and the
+ * pan is clamped so the picture cannot be flung off the screen. A tap at fit
+ * closes the viewer; while zoomed a tap returns to fit, and a double tap
+ * jumps between fit and 2.5x.
+ */
+@Composable
+private fun ZoomedImage(bitmap: ImageBitmap, onDismiss: () -> Unit) {
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var view by remember { mutableStateOf(IntSize.Zero) }
+    val ratio = bitmap.width.toFloat() / bitmap.height
+
+    fun fitted(): Size {
+        val boxW = view.width.toFloat()
+        val boxH = view.height.toFloat()
+        if (boxW <= 0f || boxH <= 0f) return Size.Zero
+        return if (ratio > boxW / boxH) Size(boxW, boxW / ratio) else Size(boxH * ratio, boxH)
+    }
+
+    fun clamp(value: Offset, at: Float): Offset {
+        val fit = fitted()
+        val maxX = ((fit.width * at - view.width) / 2f).coerceAtLeast(0f)
+        val maxY = ((fit.height * at - view.height) / 2f).coerceAtLeast(0f)
+        return Offset(value.x.coerceIn(-maxX, maxX), value.y.coerceIn(-maxY, maxY))
+    }
+
+    fun reset() {
+        scale = 1f
+        offset = Offset.Zero
+    }
+
+    val transform = rememberTransformableState { zoomChange, panChange, _ ->
+        scale = (scale * zoomChange).coerceIn(1f, 6f)
+        offset = if (scale <= 1.01f) Offset.Zero else clamp(offset + panChange, scale)
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Ink.copy(alpha = 0.96f))
+            .onSizeChanged { view = it }
+            .transformable(transform)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onTap = { if (scale > 1.01f) reset() else onDismiss() },
+                    onDoubleTap = { if (scale > 1.01f) reset() else scale = 2.5f },
+                )
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = "Image from the session, full screen",
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                },
+        )
     }
 }
 
