@@ -80,15 +80,34 @@ function toolSummary(input) {
   }
 }
 
-/** What a tool step's row says on the phone. */
-function toolLabel(name, input) {
+/**
+ * A path as the transcript shows it: relative to the session's directory, the
+ * way the desktop draws file rows ("alishcf/_legacy/getData.php"). Paths
+ * outside the directory keep their full form, with forward slashes.
+ */
+function relPath(full, cwd) {
+  const shown = String(full ?? '').replace(/\\/g, '/');
+  if (!shown || typeof cwd !== 'string' || !cwd) return shown;
+  const base = cwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!base) return shown;
+  if (shown.length >= base.length && shown.slice(0, base.length).toLowerCase() === base.toLowerCase()) {
+    const rest = shown.slice(base.length);
+    if (rest === '') return '.';
+    if (rest.startsWith('/')) return rest.replace(/^\/+/, '') || '.';
+  }
+  return shown;
+}
+
+/** What a tool step's row carries: the command, the file, the pattern. */
+function toolLabel(name, input, cwd) {
   const str = (key) => (input && typeof input === 'object' && typeof input[key] === 'string'
     ? input[key]
     : '');
   const lower = String(name ?? '').toLowerCase();
-  if (lower === 'bash' || lower === 'shell') return str('command').slice(0, 300) || toolSummary(input);
+  if (lower === 'bash' || lower === 'shell') return str('command').slice(0, 4000) || toolSummary(input);
   if (lower === 'read' || lower === 'edit' || lower === 'write' || lower === 'multiedit') {
-    return str('filePath') || str('path').slice(0, 200) || toolSummary(input);
+    const filePath = str('filePath') || str('path');
+    return filePath ? relPath(filePath, cwd).slice(0, 400) : toolSummary(input);
   }
   if (lower === 'grep' || lower === 'glob') return str('pattern').slice(0, 120) || toolSummary(input);
   if (lower === 'fetch' || lower === 'webfetch') {
@@ -96,10 +115,9 @@ function toolLabel(name, input) {
     return (url || toolSummary(input)).slice(0, 300);
   }
   if (lower === 'execute') {
-    // OpenCode's own code runner: the first line says what it does; the whole
-    // blob would flood the row.
-    const first = str('code').split('\n').find((line) => line.trim()) || '';
-    return first.trim().slice(0, 200) || toolSummary(input);
+    // The script itself: the app folds it into a box behind a "Script" row,
+    // so the code travels whole, not just its first line.
+    return str('code').slice(0, 4000).trim() || toolSummary(input);
   }
   return toolSummary(input);
 }
@@ -144,7 +162,7 @@ const EDIT_MAX_LINES = 160;
  * new contents, and the app has the same card for Claude's edits. Only the
  * shape matters here — paths, counts, and '+'/'-' lines.
  */
-function editBlockOf(name, input) {
+function editBlockOf(name, input, cwd) {
   if (!input || typeof input !== 'object') return null;
   const lower = String(name ?? '').toLowerCase();
   if (lower !== 'write' && lower !== 'edit' && lower !== 'multiedit') return null;
@@ -155,7 +173,8 @@ function editBlockOf(name, input) {
         ? input.path
         : '';
   if (!full) return null;
-  const out = { path: full.slice(0, 400), added: 0, removed: 0, lines: [], truncated: false };
+  const shown = relPath(full, cwd);
+  const out = { path: shown.slice(0, 400), added: 0, removed: 0, lines: [], truncated: false };
   const push = (t, text) => {
     for (const line of String(text ?? '').replace(/\r\n/g, '\n').split('\n')) {
       if (out.lines.length >= EDIT_MAX_LINES) {
@@ -179,9 +198,49 @@ function editBlockOf(name, input) {
     push('+', input.newString);
   }
   if (!out.lines.length) return null;
-  out.file = full.replace(/\\/g, '/').split('/').pop() || full;
+  out.file = shown.split('/').pop() || shown;
   if (lower === 'write') out.created = true;
   return out;
+}
+
+/**
+ * One file a script changed, from the tool state's own change list. The
+ * desktop draws these as file rows: the path, its +N/-N, and the patch
+ * behind a tap. The unified patch is cut down to the hunk lines the app's
+ * diff card already knows how to draw.
+ */
+function fileChangeBlock(change, cwd) {
+  if (!change || typeof change !== 'object') return null;
+  const full = typeof change.file === 'string' ? change.file : '';
+  if (!full) return null;
+  const added = num(change.additions);
+  const removed = num(change.deletions);
+  const lines = [];
+  const patch = typeof change.patch === 'string' ? change.patch : '';
+  for (const raw of patch.replace(/\r\n/g, '\n').split('\n')) {
+    if (!raw) continue;
+    const kind = raw[0];
+    if (kind !== '+' && kind !== '-' && kind !== ' ') continue;
+    if (raw.startsWith('+++ ') || raw.startsWith('--- ')) continue;
+    if (lines.length >= EDIT_MAX_LINES) break;
+    lines.push({ t: kind, text: raw.slice(1).slice(0, EDIT_LINE_CHARS) });
+  }
+  if (!lines.length && !added && !removed) return null;
+  const shown = relPath(full, cwd);
+  return {
+    type: 'tool_use',
+    name: null,
+    text: shown,
+    edit: {
+      path: shown.slice(0, 400),
+      file: shown.split('/').pop() || shown,
+      added,
+      removed,
+      lines,
+      truncated: lines.length >= EDIT_MAX_LINES,
+      ...(change.status === 'added' ? { created: true } : {}),
+    },
+  };
 }
 
 /**
@@ -206,7 +265,7 @@ function imagePart(part) {
 }
 
 /** One OpenCode message and its parts as a bridge transcript entry. */
-function entryOf(message) {
+function entryOf(message, cwd) {
   if (!message || typeof message !== 'object') return null;
   const ts = toIso(num(message.time?.created) || num(message.time?.updated));
   const id = typeof message.id === 'string' ? message.id : null;
@@ -250,20 +309,17 @@ function entryOf(message) {
       const input = state.input && typeof state.input === 'object' ? state.input : null;
       const name = typeof part.name === 'string' && part.name ? part.name : 'tool';
       const toolId = typeId(part, id);
-      const desc =
-        toolDesc(name, input) ||
-        (input && typeof input.description === 'string'
-          ? input.description.slice(0, 200)
-          : null);
-      const edit = editBlockOf(name, input);
-      blocks.push({
-        type: 'tool_use',
-        id: toolId,
-        name,
-        text: toolLabel(name, input),
-        ...(desc ? { desc } : {}),
-        ...(edit ? { edit } : {}),
-      });
+      const metadata = state.metadata && typeof state.metadata === 'object' ? state.metadata : {};
+      const failed = state.status === 'failed' || state.status === 'error';
+      // Code Mode: an `execute` part is a script, and the transcript's rows
+      // are the tools that script called — "Read 1 file", "Shell", a file row
+      // per change — exactly as the desktop draws them. The service lists
+      // those calls (with their inputs) in the part's own metadata.
+      const calls = Array.isArray(metadata.toolCalls)
+        ? metadata.toolCalls.filter(
+            (call) => call && typeof call === 'object' && typeof call.tool === 'string' && call.tool,
+          )
+        : [];
       // A screenshot or rendered page a tool returned. Inline data: URIs are
       // served from this module; anything else stays a plain marker.
       const images = [];
@@ -292,14 +348,73 @@ function entryOf(message) {
       if (images.some((block) => block.type === 'image')) {
         result = result.replace(/\[image\]/g, '').replace(/[ \t]{2,}/g, ' ').trim();
       }
-      if (result) {
-        blocks.push({
-          type: 'tool_result',
-          id: toolId,
-          name: null,
-          text: result.slice(0, MAX_TEXT),
-          ...(state.status === 'failed' || state.status === 'error' ? { error: true } : {}),
+      if (calls.length) {
+        // One quiet row per tool the script called, in call order. Edits keep
+        // their diff as the app's file card; the rest are single lines.
+        const changed = new Set();
+        calls.forEach((call, ci) => {
+          const callInput = call.input && typeof call.input === 'object' ? call.input : null;
+          const edit = editBlockOf(call.tool, callInput, cwd);
+          if (edit) changed.add(edit.path);
+          blocks.push({
+            type: 'tool_use',
+            id: `${toolId ?? `tool-${pi}`}~${ci}`,
+            name: String(call.tool).slice(0, 60),
+            text: toolLabel(call.tool, callInput, cwd),
+            ...(edit ? { edit } : {}),
+          });
         });
+        // Files the script changed without an edit call still get their row,
+        // with the counts and patch the service recorded for it.
+        for (const change of Array.isArray(metadata.files) ? metadata.files : []) {
+          const block = fileChangeBlock(change, cwd);
+          if (!block || changed.has(block.edit.path)) continue;
+          changed.add(block.edit.path);
+          blocks.push(block);
+        }
+        // A failed script keeps one red row of its own so the failure is not
+        // silently folded into the rows of the calls that did run.
+        if (failed) {
+          blocks.push({
+            type: 'tool_use',
+            id: toolId,
+            name,
+            text: toolLabel(name, input, cwd),
+          });
+          if (result) {
+            blocks.push({
+              type: 'tool_result',
+              id: toolId,
+              name: null,
+              text: result.slice(0, MAX_TEXT),
+              error: true,
+            });
+          }
+        }
+      } else {
+        const desc =
+          toolDesc(name, input) ||
+          (input && typeof input.description === 'string'
+            ? input.description.slice(0, 200)
+            : null);
+        const edit = editBlockOf(name, input, cwd);
+        blocks.push({
+          type: 'tool_use',
+          id: toolId,
+          name,
+          text: toolLabel(name, input, cwd),
+          ...(desc ? { desc } : {}),
+          ...(edit ? { edit } : {}),
+        });
+        if (result) {
+          blocks.push({
+            type: 'tool_result',
+            id: toolId,
+            name: null,
+            text: result.slice(0, MAX_TEXT),
+            ...(failed ? { error: true } : {}),
+          });
+        }
       }
       blocks.push(...images);
     } else if (part.type === 'file' || part.type === 'image') {
@@ -631,9 +746,10 @@ export function createOpencode(config = {}, log = console) {
         }
       }
     }
+    const cwd = typeof list?.cwd === 'string' ? list.cwd : null;
     const entries = data
       .filter((message) => !heldId || message?.id !== heldId)
-      .map(entryOf)
+      .map((message) => entryOf(message, cwd))
       .filter(Boolean);
     const total = entries.length;
     const cap = Math.max(1, Math.min(Number(limit) || 300, 1000));

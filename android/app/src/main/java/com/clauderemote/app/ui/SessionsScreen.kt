@@ -541,21 +541,14 @@ private fun ConnectingCard(message: String?, onRetry: () -> Unit) {
             Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (rejected) {
-                Box(
-                    Modifier
-                        .size(10.dp)
-                        .background(color, CircleShape)
-                )
-                Spacer(Modifier.width(16.dp))
-            } else {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = color,
-                )
-                Spacer(Modifier.width(14.dp))
-            }
+            // A static dot while the bridge is away, not a spinner: this card
+            // can sit on screen for minutes and a loop redraws for nothing.
+            Box(
+                Modifier
+                    .size(10.dp)
+                    .background(color, CircleShape)
+            )
+            Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     if (rejected) "Pairing rejected" else "Bridge offline",
