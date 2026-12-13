@@ -3,7 +3,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import nodePath from 'node:path';
-import { listSessions, findSession, liveRecord, readPeerToken } from './sessions.mjs';
+import {
+  listSessions,
+  findSession,
+  finishedSessions,
+  liveRecord,
+  readPeerToken,
+} from './sessions.mjs';
 import {
   transcriptPathFor,
   readFrom,
@@ -44,6 +50,8 @@ const PAIR_TTL_MS = 30 * 60_000;
 const PAIR_MAX_REDEEMS = 5;
 const PAIR_FAIL_WINDOW_MS = 60_000;
 const PAIR_FAIL_LIMIT = 12;
+// How many recently ended sessions stay listed for reading.
+const ENDED_IN_LIST = 5;
 
 function hash(s) {
   return crypto.createHash('sha256').update(String(s)).digest();
@@ -352,7 +360,17 @@ button above. Pair on your own network — at home, or through your own tunnel.<
   }
 
   async function allSessions() {
-    const claude = listSessions(config.claudeDir).map((s) => ({ ...s, inbound: inboundFor(s) }));
+    const live = listSessions(config.claudeDir);
+    const liveIds = new Set(live.map((s) => s.sessionId));
+    // The Code tab pauses a tab's engine when the machine needs its memory;
+    // its transcript stays on disk and its tab stays in the Code tab. Keep
+    // those recent sessions in the list, read-only, so they do not vanish
+    // from the phone — a live entry always wins when both exist.
+    const ended = finishedSessions(config.claudeDir)
+      .filter((s) => !liveIds.has(s.sessionId))
+      .slice(0, ENDED_IN_LIST)
+      .map(({ file, ...s }) => ({ ...s, inbound: null }));
+    const claude = [...live.map((s) => ({ ...s, inbound: inboundFor(s) })), ...ended];
     // OpenCode sessions sit in the same list, marked kind "opencode"; when no
     // OpenCode service is running this is simply empty and nothing changes.
     return [...claude, ...(await opencode.listSessions())];
@@ -927,10 +945,17 @@ there again, or restart the bridge.</p></main></body></html>`);
         ? sessionId.slice('opencode:'.length)
         : null;
       let session;
+      let ended = null;
       if (opencodeId) {
         session = (await opencode.listSessions()).find((s) => s.sessionId === sessionId) ?? null;
       } else {
         session = findSession(config.claudeDir, sessionId);
+        if (!session) {
+          // A tab the Code tab paused: the transcript is still readable, the
+          // inbox is gone until its tab runs the engine again.
+          ended = finishedSessions(config.claudeDir).find((s) => s.sessionId === sessionId) ?? null;
+          session = ended;
+        }
       }
       if (!session) {
         sendJson(res, 404, { error: 'no such live session' });
@@ -939,7 +964,7 @@ there again, or restart the bridge.</p></main></body></html>`);
 
       if (req.method === 'GET' && action === null) {
         sendJson(res, 200, {
-          session: { ...session, inbound: opencodeId ? null : inboundFor(session) },
+          session: { ...session, inbound: opencodeId || ended ? null : inboundFor(session) },
         });
         return;
       }
@@ -960,12 +985,14 @@ there again, or restart the bridge.</p></main></body></html>`);
           sendJson(res, 200, await opencode.transcript(opencodeId, { offset, limit, before }));
           return;
         }
-        const file = transcriptPathFor(config.claudeDir, session);
+        // An ended tab's file is whatever the scan found; a live session's
+        // is derived from its cwd.
+        const file = ended ? ended.file : transcriptPathFor(config.claudeDir, session);
         if (!file) {
           sendJson(res, 404, { error: 'transcript not found for this session' });
           return;
         }
-        seedMode(session, file);
+        if (!ended) seedMode(session, file);
         if (Number.isFinite(before) && before > 0) {
           // One page of older history, walking back from a cursor the client
           // got with an earlier response.
@@ -1036,7 +1063,7 @@ there again, or restart the bridge.</p></main></body></html>`);
           sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
           return;
         }
-        const file = transcriptPathFor(config.claudeDir, session);
+        const file = ended ? ended.file : transcriptPathFor(config.claudeDir, session);
         if (!file) {
           sendJson(res, 404, { error: 'transcript not found for this session' });
           return;
@@ -1081,6 +1108,16 @@ there again, or restart the bridge.</p></main></body></html>`);
           await opencode.send(opencodeId, text);
           log.log(`[bridge] opencode message sent session=${sessionId} chars=${text.length}`);
           sendJson(res, 200, { ok: true, delivery: 'direct', inbound: null });
+          return;
+        }
+
+        if (ended) {
+          // The tab's engine is paused, so nothing on the computer would read
+          // this message. Say why instead of failing like a broken bridge.
+          sendJson(res, 409, {
+            error:
+              'This session is paused on the computer. Open its tab in Claude Desktop, then send again.',
+          });
           return;
         }
 
