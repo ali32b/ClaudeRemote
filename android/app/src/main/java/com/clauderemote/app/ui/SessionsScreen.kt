@@ -1,10 +1,5 @@
 package com.clauderemote.app.ui
 
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -504,20 +499,17 @@ private fun SessionCard(session: Session, onClick: () -> Unit) {
     }
 }
 
+/**
+ * The dot is a color, not an animation: amber means the session is working and
+ * the chip beside it says so in words. Anything that redraws on a timer here
+ * costs battery for decoration, so this screen runs no animation at all.
+ */
 @Composable
 private fun StatusDot(busy: Boolean) {
-    val color = if (busy) Amber else Mint
-    val transition = rememberInfiniteTransition(label = "dot")
-    val pulse by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "pulse",
-    )
     Box(
         Modifier
             .size(12.dp)
-            .background(color.copy(alpha = if (busy) pulse else 1f), CircleShape)
+            .background(if (busy) Amber else Mint, CircleShape)
     )
 }
 
