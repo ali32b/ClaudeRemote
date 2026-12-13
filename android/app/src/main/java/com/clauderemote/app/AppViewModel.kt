@@ -131,6 +131,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
+    // Keys of the entries currently held, kept in step with _entries. Every
+    // pull used to rebuild this set from the whole transcript; while a chat
+    // streams that ran once a second over a growing list. One lookup per
+    // arriving entry replaces it.
+    private val openEntryKeys = HashSet<String>()
 
     /**
      * False until the open chat's first page arrives. An empty [entries] then
@@ -507,6 +512,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _connected.value = false
         _sessions.value = emptyList()
         _entries.value = emptyList()
+        openEntryKeys.clear()
         _chatLoaded.value = false
         _refreshing.value = false
         _plan.value = null
@@ -948,6 +954,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun openChat(sessionId: String) {
         openSessionId = sessionId
         _entries.value = emptyList()
+        openEntryKeys.clear()
         _chatLoaded.value = false
         _images.value = emptyMap()
         _plan.value = null
@@ -1029,15 +1036,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (page.nextOffset < offset) {
                     offset = 0
                     _entries.value = emptyList()
+                    openEntryKeys.clear()
                     fresh = true
                 } else {
                     if (page.entries.isNotEmpty()) {
-                        val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
-                        val seen = HashSet<String>()
-                        val added = page.entries.filter {
-                            val key = entryKey(it)
-                            key !in known && seen.add(key)
-                        }
+                        val added = page.entries.filter { openEntryKeys.add(entryKey(it)) }
                         if (added.isNotEmpty()) {
                             _entries.value = _entries.value + added
                             fresh = true
@@ -1128,12 +1131,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { c.transcript(sessionId, offset = 0, before = cursor) }
                 .onSuccess { page ->
                     if (openSessionId != sessionId) return@onSuccess
-                    val known = _entries.value.mapTo(HashSet()) { entryKey(it) }
-                    val fresh = HashSet<String>()
-                    val older = page.entries.filter {
-                        val key = entryKey(it)
-                        key !in known && fresh.add(key)
-                    }
+                    val older = page.entries.filter { openEntryKeys.add(entryKey(it)) }
                     if (older.isNotEmpty()) _entries.value = older + _entries.value
                     beforeOffset = if (page.beforeOffset >= 0) page.beforeOffset else 0
                 }

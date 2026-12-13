@@ -1414,10 +1414,13 @@ private fun ActivityGroup(
     // this group: they draw every tool inline below.
     val header = actionLabel(latest, live)
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // The run's elapsed time, refreshed five times rarer than once a second.
+    // Every refresh recomposes this header and draws a frame; a one-second
+    // tick was sixty of them a minute on a screen that was otherwise still.
     LaunchedEffect(live) {
         while (live) {
             now = System.currentTimeMillis()
-            delay(1_000)
+            delay(5_000)
         }
     }
     val duration = durationText(
