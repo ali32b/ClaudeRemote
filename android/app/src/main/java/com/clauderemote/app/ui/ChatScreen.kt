@@ -377,15 +377,32 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                     }
                     itemsIndexed(timeline, key = { _, row -> row.key }) { index, row ->
                         when (row) {
-                            is TimelineRow.Message -> MessageRow(row)
-                            is TimelineRow.Activity -> ActivityGroup(
-                                steps = row.steps,
-                                live = index == timeline.lastIndex && session.status == "busy",
+                            is TimelineRow.Message -> MessageRow(
+                                row,
                                 openCode = session.kind == "opencode",
-                                expanded = openGroups[row.key] == true,
-                                onToggle = { openGroups[row.key] = openGroups[row.key] != true },
                             )
-                            is TimelineRow.Edit -> EditCard(row)
+                            is TimelineRow.Activity -> {
+                                val liveRun = index == timeline.lastIndex && session.status == "busy"
+                                // OpenCode draws every tool inline, expanded, in the
+                                // order it ran: no "Used N tools" fold over the run.
+                                // Claude keeps the Code tab's collapsible group.
+                                if (session.kind == "opencode") {
+                                    OpenCodeActivity(row.steps, live = liveRun)
+                                } else {
+                                    ActivityGroup(
+                                        steps = row.steps,
+                                        live = liveRun,
+                                        expanded = openGroups[row.key] == true,
+                                        onToggle = { openGroups[row.key] = openGroups[row.key] != true },
+                                    )
+                                }
+                            }
+                            // OpenCode draws an edit as an open block with its
+                            // diff; Claude keeps the Code tab's folded card.
+                            is TimelineRow.Edit -> EditCard(
+                                row,
+                                openByDefault = session.kind == "opencode",
+                            )
                             is TimelineRow.Thought -> ThoughtRow(
                                 row,
                                 live = index == timeline.lastIndex && session.status == "busy",
@@ -1380,22 +1397,14 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
 private fun ActivityGroup(
     steps: List<Step>,
     live: Boolean,
-    openCode: Boolean = false,
     expanded: Boolean,
     onToggle: () -> Unit,
 ) {
     val latest = steps.lastOrNull { !it.name.isNullOrBlank() }
-    // OpenCode's own Android app heads a run with "Used 12 tools · 1 failed";
-    // Claude sessions keep the Code tab's spoken label.
     val failed = steps.count { it.error }
-    val header = if (openCode) {
-        buildString {
-            append("Used ").append(steps.size).append(if (steps.size == 1) " tool" else " tools")
-            if (failed > 0) append(" · ").append(failed).append(" failed")
-        }
-    } else {
-        actionLabel(latest, live)
-    }
+    // The Code tab's spoken label for the run. OpenCode sessions never reach
+    // this group: they draw every tool inline below.
+    val header = actionLabel(latest, live)
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(live) {
         while (live) {
@@ -1468,13 +1477,386 @@ private fun ActivityGroup(
 }
 
 /**
+ * An OpenCode run, drawn the way OpenCode's own transcript draws it. A shell
+ * call is a block with its command and output; read/search calls are one line
+ * naming exactly what they touched; anything else is a single tool row. There
+ * is no "Used N tools" fold over the run — the tools read top to bottom, and
+ * only a long output folds itself, with a line count and a way to open it.
+ */
+@Composable
+private fun OpenCodeActivity(steps: List<Step>, live: Boolean) {
+    Column(
+        Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        steps.forEachIndexed { index, step ->
+            OpenCodeStep(step, live = live && index == steps.lastIndex)
+        }
+    }
+}
+
+private val OPEN_CODE_INLINE_TOOLS = setOf(
+    "read", "glob", "grep", "webfetch", "fetch", "websearch",
+    "subagent", "task", "skill", "question", "execute", "todowrite", "todoread",
+)
+
+@Composable
+private fun OpenCodeStep(step: Step, live: Boolean) {
+    val name = step.name?.lowercase().orEmpty()
+    when {
+        // A result whose tool call was cut off by a transcript page: show the
+        // output alone rather than dropping it.
+        step.name.isNullOrBlank() -> OpenCodeOrphanOutput(step)
+        name == "bash" || name == "shell" -> OpenCodeShell(step, live)
+        name in OPEN_CODE_INLINE_TOOLS -> OpenCodeToolLine(step, live, expandable = false)
+        else -> OpenCodeToolLine(step, live, expandable = true)
+    }
+}
+
+/** OpenCode's shell block: `$ command` over the output, both kept in view. */
+@Composable
+private fun OpenCodeShell(step: Step, live: Boolean) {
+    val result = step.result?.takeIf { it.isNotBlank() }
+    val running = live && result == null && !step.error
+    var showAll by rememberSaveable(step.id ?: step.ts ?: step.summary) {
+        mutableStateOf(false)
+    }
+    val preview = remember(result) { result?.let { collapseToolOutput(it, 10, 1_200) } }
+    val command = step.summary.trim()
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(Ink.copy(alpha = 0.45f), RoundedCornerShape(9.dp))
+            .border(
+                1.dp,
+                if (step.error) Rose.copy(alpha = 0.3f) else Line.copy(alpha = 0.7f),
+                RoundedCornerShape(9.dp),
+            )
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(verticalAlignment = Alignment.Top) {
+            Box(Modifier.width(15.dp).padding(top = 1.dp)) {
+                if (running) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.5.dp,
+                        color = Amber,
+                    )
+                } else {
+                    Text(
+                        "$",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (step.error) Rose else Mint,
+                    )
+                }
+            }
+            Spacer(Modifier.width(7.dp))
+            Text(
+                command.ifBlank { if (running) "Running a command…" else "Shell" },
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = if (step.error) Rose else TextHi,
+                maxLines = if (showAll) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        if (result != null && preview != null) {
+            OpenCodeOutputBox(result, preview, showAll, step.error) { showAll = !showAll }
+        }
+    }
+}
+
+/**
+ * One inline tool row. OpenCode's read, glob, grep, fetch and web rows are a
+ * single line: what was read, which pattern found how many matches. A generic
+ * tool opens on tap to show its params and output.
+ */
+@Composable
+private fun OpenCodeToolLine(step: Step, live: Boolean, expandable: Boolean) {
+    val result = step.result?.takeIf { it.isNotBlank() }
+    val running = live && result == null && !step.error
+    val key = step.id ?: step.ts ?: step.summary
+    var expanded by rememberSaveable(key) { mutableStateOf(false) }
+    var showAll by rememberSaveable(key) { mutableStateOf(false) }
+    val preview = remember(result) { result?.let { collapseToolOutput(it, 6, 600) } }
+    val canOpen = expandable && result != null && !step.error
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .then(if (canOpen) Modifier.clickable { expanded = !expanded } else Modifier)
+                .padding(vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.width(15.dp), contentAlignment = Alignment.Center) {
+                if (running) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.5.dp,
+                        color = Amber,
+                    )
+                } else {
+                    Text(
+                        if (step.error) "✗" else openCodeGlyph(step.name),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 13.sp,
+                        lineHeight = 15.sp,
+                        color = if (step.error) Rose else Amber.copy(alpha = 0.9f),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            Text(
+                openCodeLineLabel(step),
+                style = MaterialTheme.typography.labelMedium,
+                color = if (step.error) Rose else TextHi,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (canOpen) {
+                Icon(
+                    if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (expanded) "Collapse" else "Expand",
+                    tint = TextLo.copy(alpha = 0.65f),
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+        when {
+            // A failed call keeps its error in view, without a tap.
+            step.error && result != null -> Text(
+                result,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = Rose.copy(alpha = 0.92f),
+                maxLines = 8,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 23.dp, top = 3.dp),
+            )
+            canOpen && expanded && result != null && preview != null -> Column(
+                Modifier.padding(start = 23.dp, top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                openCodeInput(step).takeIf { it.isNotBlank() }?.let { detail ->
+                    Text(
+                        detail,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp,
+                        color = TextLo.copy(alpha = 0.75f),
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OpenCodeOutputBox(result, preview, showAll, step.error) { showAll = !showAll }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OpenCodeOrphanOutput(step: Step) {
+    val result = step.result?.takeIf { it.isNotBlank() } ?: return
+    var showAll by rememberSaveable(step.id ?: step.ts ?: result) { mutableStateOf(false) }
+    val preview = remember(result) { collapseToolOutput(result, 10, 1_200) }
+    OpenCodeOutputBox(result, preview, showAll, step.error) { showAll = !showAll }
+}
+
+@Composable
+private fun OpenCodeOutputBox(
+    result: String,
+    preview: ToolOutputPreview,
+    showAll: Boolean,
+    error: Boolean,
+    onToggle: () -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    if (error) Rose.copy(alpha = 0.08f) else Ink.copy(alpha = 0.5f),
+                    RoundedCornerShape(8.dp),
+                )
+                .border(
+                    1.dp,
+                    if (error) Rose.copy(alpha = 0.28f) else Line.copy(alpha = 0.55f),
+                    RoundedCornerShape(8.dp),
+                )
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            Text(
+                if (showAll) result else preview.text,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                color = if (error) Rose.copy(alpha = 0.92f) else TextLo.copy(alpha = 0.85f),
+            )
+        }
+        if (preview.overflow) {
+            Text(
+                if (showAll) "Show less" else "Show all ${preview.lines} lines",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (error) Rose else Mint,
+                modifier = Modifier
+                    .padding(top = 3.dp)
+                    .clip(RoundedCornerShape(5.dp))
+                    .clickable(onClick = onToggle)
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
+            )
+        }
+    }
+}
+
+private data class ToolOutputPreview(val text: String, val overflow: Boolean, val lines: Int)
+
+/**
+ * OpenCode's own rule for a long output: show the head, mark that something
+ * was held back, and let the reader open the rest.
+ */
+private fun collapseToolOutput(output: String, maxLines: Int, maxChars: Int): ToolOutputPreview {
+    val clean = output.trim('\n', '\r')
+    val lines = clean.split('\n')
+    val overflow = lines.size > maxLines || clean.length > maxChars
+    if (!overflow) return ToolOutputPreview(clean, false, lines.size)
+    var text = lines.take(maxLines).joinToString("\n")
+    if (text.length > maxChars) text = text.take(maxChars)
+    return ToolOutputPreview(text.trimEnd() + "\n…", true, lines.size)
+}
+
+/** OpenCode's inline-row glyphs, as its TUI draws them. */
+private fun openCodeGlyph(name: String?): String = when (name?.lowercase()) {
+    "read", "skill", "question", "list" -> "→"
+    "glob", "grep" -> "✱"
+    "webfetch", "fetch" -> "%"
+    "websearch" -> "◈"
+    "subagent", "task" -> "↳"
+    "execute" -> "›"
+    "todowrite", "todoread" -> "⚙"
+    else -> "⚙"
+}
+
+/** The one-line label of an OpenCode tool, e.g. `Grep "foo" in src (3 matches)`. */
+private fun openCodeLineLabel(step: Step): String {
+    val name = step.name?.lowercase().orEmpty()
+    val summary = step.summary.trim()
+    val params = openCodeParams(step)
+    fun value(key: String): String? = paramValue(params, key)
+    return when (name) {
+        "read" -> {
+            val file = summary.ifBlank { value("filePath") ?: value("path") ?: "a file" }
+            val offset = value("offset")?.toIntOrNull()
+            val limit = value("limit")?.toIntOrNull()
+            buildString {
+                append("Read ").append(file)
+                if (limit != null && limit > 0) {
+                    val start = offset?.takeIf { it > 0 } ?: 1
+                    append(":").append(start).append("-").append(start + limit - 1)
+                } else if (offset != null && offset > 0) {
+                    append(":").append(offset)
+                }
+            }
+        }
+        "glob", "grep" -> buildString {
+            append(if (name == "glob") "Glob \"" else "Grep \"")
+            append(summary.ifBlank { value("pattern") ?: "" }).append("\"")
+            value("path")?.let { append(" in ").append(it) }
+            append(openCodeMatchCount(step))
+        }
+        "webfetch", "fetch" -> "WebFetch ${summary.ifBlank { value("url") ?: "" }}".trimEnd()
+        "websearch" -> "Web Search \"${summary.ifBlank { value("query") ?: "" }}\""
+        "subagent", "task" -> "Subagent — ${summary.ifBlank { "Delegated" }}"
+        "skill" -> "Skill \"${summary.ifBlank { value("name") ?: value("id") ?: "" }}\""
+        "question" -> "Question"
+        "execute" -> "Execute ${summary}".trimEnd()
+        "todowrite", "todoread" -> "Todo"
+        "list" -> "List ${summary.ifBlank { value("path") ?: "" }}".trimEnd()
+        else -> openCodeToolTitle(step.name) +
+            params.takeIf { it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+    }
+}
+
+/** " (3 matches)" for a finished search, from the lines the tool returned. */
+private fun openCodeMatchCount(step: Step): String {
+    val result = step.result?.trim().orEmpty()
+    if (result.isEmpty()) return ""
+    Regex("^Found (\\d+) files?").find(result)?.let {
+        val n = it.groupValues[1]
+        return " ($n ${if (n == "1") "match" else "matches"})"
+    }
+    val lineRe = Regex("""^(.+?):\d+:""")
+    val hits = result.lineSequence().count { lineRe.containsMatchIn(it) }
+    if (hits > 0) return " ($hits ${if (hits == 1) "match" else "matches"})"
+    // A glob's result is its file list, one path per line. Counting paths is
+    // exact; a grep without "path:line:" lines gets no invented count.
+    if (step.name.equals("glob", true)) {
+        val files = result.lineSequence().count { it.isNotBlank() }
+        if (files > 0) return " ($files ${if (files == 1) "match" else "matches"})"
+    }
+    return ""
+}
+
+private fun openCodeParams(step: Step): String {
+    val desc = step.desc?.trim().orEmpty()
+    val at = desc.indexOf('[')
+    return if (at >= 0) desc.substring(at + 1).trimEnd(']').trim() else ""
+}
+
+private fun paramValue(params: String, key: String): String? =
+    Regex("(?:^|,\\s*)" + Regex.escape(key) + "=([^,\\]]*)")
+        .find(params)
+        ?.groupValues
+        ?.get(1)
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+
+/** OpenCode's tool names, written the way its own transcript writes them. */
+private fun openCodeToolTitle(name: String?): String {
+    val raw = shortToolName(name ?: return "Tool")
+    return when (val lower = raw.lowercase()) {
+        "bash", "shell" -> "Bash"
+        "multiedit" -> "Multi-edit"
+        "webfetch", "fetch" -> "WebFetch"
+        "websearch" -> "WebSearch"
+        "todowrite", "todoread" -> "Todo"
+        "subagent" -> "Subagent"
+        else -> raw.split(' ').joinToString(" ") { word ->
+            word.replaceFirstChar { it.uppercaseChar() }
+        }
+    }
+}
+
+/**
+ * The params line under a generic tool: OpenCode writes the call's identifying
+ * params as `[key=value, …]`; bash keeps its whole command from the row
+ * summary so a 300-character command is not cut to the 110 of the params line.
+ */
+private fun openCodeInput(step: Step): String {
+    val name = step.name?.lowercase().orEmpty()
+    val summary = step.summary.trim()
+    if (name == "bash" || name == "shell") return summary
+    val desc = step.desc?.trim().orEmpty()
+    val at = desc.indexOf('[')
+    if (at >= 0) return desc.substring(at).trim()
+    return summary
+}
+
+/**
  * The Code tab's file-edit card: "Edited README.md +11 -4", opening to the
  * hunk with removed lines red and added lines green. The bridge already
  * trimmed the common head and tail, so this shows the actual change.
  */
 @Composable
-private fun EditCard(row: TimelineRow.Edit) {
-    var expanded by rememberSaveable(row.key) { mutableStateOf(false) }
+private fun EditCard(row: TimelineRow.Edit, openByDefault: Boolean = false) {
+    var expanded by rememberSaveable(row.key) { mutableStateOf(openByDefault) }
     val diff = row.diff
 
     Column(
@@ -1582,6 +1964,14 @@ private fun EditCard(row: TimelineRow.Edit) {
 @Composable
 private fun ThoughtRow(row: TimelineRow.Thought, live: Boolean = false) {
     var expanded by rememberSaveable(row.key) { mutableStateOf(false) }
+    // OpenCode heads a settled thought with what it was about: "Thought: the
+    // failing test · 13s". The first line is that title for our purposes.
+    val title = remember(row.text) {
+        row.text.lineSequence()
+            .map { it.trim().trimStart('#', '*', '`', '-', ' ').trim() }
+            .firstOrNull { it.isNotBlank() }
+            ?.take(90)
+    }
     Column(
         Modifier
             .fillMaxWidth()
@@ -1592,10 +1982,21 @@ private fun ThoughtRow(row: TimelineRow.Thought, live: Boolean = false) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 // OpenCode says "Thinking" while the thought is still being
-                // written and "Thought 13s" once it settles.
-                if (live) "Thinking…" else row.ms?.let { "Thought ${msText(it)}" } ?: "Thought",
+                // written and "Thought: title · 13s" once it settles.
+                if (live) {
+                    "Thinking…"
+                } else {
+                    buildString {
+                        append("Thought")
+                        title?.takeIf { it.isNotBlank() }?.let { append(": ").append(it) }
+                        row.ms?.let { append(" · ").append(msText(it)) }
+                    }
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = if (live) Amber else TextLo,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             if (row.text.isNotBlank()) {
                 Spacer(Modifier.width(6.dp))
@@ -1856,7 +2257,7 @@ private fun parseTimestamp(iso: String?): Long? {
 }
 
 @Composable
-private fun MessageRow(row: TimelineRow.Message) {
+private fun MessageRow(row: TimelineRow.Message, openCode: Boolean = false) {
     val isUser = row.role == "user"
     // Cross-session messages arrive wrapped in Claude Code's safety note. The
     // "Session message / via bridge" label already says where they came from,
@@ -1873,6 +2274,7 @@ private fun MessageRow(row: TimelineRow.Message) {
                     isUser && row.isMeta -> "Session message"
                     isUser -> "You"
                     row.role == "system" -> "System"
+                    openCode -> "OpenCode"
                     else -> "Claude"
                 },
                 style = MaterialTheme.typography.labelMedium,
