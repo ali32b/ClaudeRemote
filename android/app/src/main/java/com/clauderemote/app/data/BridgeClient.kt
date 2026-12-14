@@ -21,6 +21,9 @@ data class Session(
     val inbound: InboundPolicy? = null,
 )
 
+/** A folder OpenCode has open on the computer, offered when starting a session. */
+data class Project(val directory: String, val active: Long)
+
 /**
  * Claude Code's gate for messages that arrive from another session. The bridge
  * is not a Claude session, so it must be allowed explicitly; otherwise a
@@ -221,19 +224,44 @@ class BridgeClient(baseUrl: String, private val token: String) {
         return buildList {
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
-                add(
-                    Session(
-                        sessionId = o.optString("sessionId"),
-                        name = o.optString("name").ifBlank { "Untitled session" },
-                        cwd = o.optString("cwd"),
-                        status = o.optString("status", "idle"),
-                        kind = o.optString("kind"),
-                        startedAt = o.optLong("startedAt"),
-                        inbound = parseInbound(o.optJSONObject("inbound")),
-                    )
-                )
+                add(parseSession(o))
             }
         }
+    }
+
+    private fun parseSession(o: JSONObject): Session = Session(
+        sessionId = o.optString("sessionId"),
+        name = o.optString("name").ifBlank { "Untitled session" },
+        cwd = o.optString("cwd"),
+        status = o.optString("status", "idle"),
+        kind = o.optString("kind"),
+        startedAt = o.optLong("startedAt"),
+        inbound = parseInbound(o.optJSONObject("inbound")),
+    )
+
+    /** Folders OpenCode has open on the computer, recent first. */
+    suspend fun projects(): List<Project> {
+        val o = JSONObject(call("GET", "/api/opencode/projects"))
+        val arr = o.optJSONArray("projects") ?: JSONArray()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val directory = item.optString("directory")
+                if (directory.isNotBlank()) {
+                    add(Project(directory = directory, active = item.optLong("active")))
+                }
+            }
+        }
+    }
+
+    /** Opens a new OpenCode session in [directory], with an optional title. */
+    suspend fun createSession(directory: String, title: String?): Session {
+        val body = JSONObject().put("directory", directory)
+        if (!title.isNullOrBlank()) body.put("title", title.trim())
+        val o = JSONObject(call("POST", "/api/opencode/sessions", body.toString()))
+        val session = o.optJSONObject("session")
+            ?: throw IllegalStateException("The bridge returned no session")
+        return parseSession(session)
     }
 
     /**

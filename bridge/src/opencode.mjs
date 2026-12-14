@@ -892,6 +892,42 @@ export function createOpencode(config = {}, log = console) {
     return { delivery: 'direct' };
   }
 
+  async function projects() {
+    const list = await api('GET', '/api/project');
+    const rows = (Array.isArray(list) ? list : [])
+      .map((item) => ({
+        directory: typeof item?.canonical === 'string' ? item.canonical : '',
+        active:
+          num(item?.time?.active) || num(item?.time?.updated) || num(item?.time?.created) || 0,
+      }))
+      .filter((item) => item.directory && fs.existsSync(item.directory));
+    const seen = new Set();
+    const unique = [];
+    for (const item of rows.sort((a, b) => b.active - a.active)) {
+      const key = process.platform === 'win32' ? item.directory.toLowerCase() : item.directory;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(item);
+      if (unique.length >= 30) break;
+    }
+    return unique;
+  }
+
+  async function createSession({ directory, title }) {
+    const payload = { location: { directory } };
+    if (title) payload.title = title;
+    const res = await api('POST', '/api/session', payload);
+    const item = res?.data;
+    if (!item?.id) {
+      const err = new Error('OpenCode did not return a session');
+      err.statusCode = 502;
+      throw err;
+    }
+    // The next session-list read must include the new row immediately.
+    sessions.at = 0;
+    return toPublic(item);
+  }
+
   async function ping() {
     try {
       await refresh(0);
@@ -901,5 +937,5 @@ export function createOpencode(config = {}, log = console) {
     }
   }
 
-  return { listSessions, drainChats, transcript, image, send, ping };
+  return { listSessions, drainChats, transcript, image, send, projects, createSession, ping };
 }

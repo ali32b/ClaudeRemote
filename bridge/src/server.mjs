@@ -16,6 +16,7 @@ import {
   readTail,
   readBefore,
   readHeadMode,
+  scanPlanEntries,
   textOf,
   imageByRef,
   applyPlanDelta,
@@ -226,6 +227,9 @@ export function startServer(config, log = console) {
   // even while no chat is open on the phone.
   const planApplied = new Map();
   const planCursors = new Map();
+  // One in-flight plan scan per session. Scans are async and yield between
+  // chunks, so the watcher must not start a second one on the next tick.
+  const planScans = new Map();
   // The turn-wrap-up tool records its question box too. A question stays in
   // the transcript (the app draws it as a card); its result text is noise, and
   // recap-only calls are internal and drop out entirely.
@@ -503,46 +507,38 @@ button above. Pair on your own network — at home, or through your own tunnel.<
   /**
    * Scan a transcript from its start once, so the newest full plan and every
    * delta after it are applied in order, and remember how far that scan read.
+   * The scan runs in yielding chunks and parses only plan-tool lines: a
+   * synchronous whole-file read on a long transcript blocked the event loop
+   * for seconds and made the bridge look offline. Returns the scan promise,
+   * or null when there is nothing new to read.
    */
-  function seedPlans(sessionId, file) {
-    const page = readFrom(file, 0);
-    notePlans(sessionId, page.entries);
-    planCursors.set(sessionId, page.nextOffset);
-  }
-
-  /**
-   * Apply plan calls appended since the last look. The Code tab writes its
-   * task list into the transcript while the phone may have no chat open; if
-   * the cache only learned about plans from client reads, a later open would
-   * apply one small delta on top of a stale checklist and show the wrong
-   * tasks. Returns true when it did a full seed (one per watcher tick, so a
-   * bridge start with several long transcripts stays responsive).
-   */
-  function followPlans(sessionId, file, size) {
+  function schedulePlans(sessionId, file, size) {
+    const active = planScans.get(sessionId);
+    if (active) return active;
     const cursor = planCursors.get(sessionId);
-    if (cursor === undefined || size < cursor) {
-      if (cursor !== undefined) {
-        // The transcript was replaced or truncated: start that session over.
-        plans.delete(sessionId);
-        planApplied.delete(sessionId);
-        planCallIds.delete(sessionId);
-      }
-      try {
-        seedPlans(sessionId, file);
-      } catch {
-        planCursors.delete(sessionId);
-      }
-      return true;
-    }
-    if (size <= cursor) return false;
-    try {
-      const grown = readFrom(file, cursor);
-      notePlans(sessionId, grown.entries);
-      planCursors.set(sessionId, grown.nextOffset);
-    } catch {
+    const full = cursor === undefined || size < cursor;
+    if (!full && size <= cursor) return null;
+    if (full && cursor !== undefined) {
+      // The transcript was replaced or truncated: start that session over.
+      plans.delete(sessionId);
+      planApplied.delete(sessionId);
+      planCallIds.delete(sessionId);
       planCursors.delete(sessionId);
     }
-    return false;
+    const start = full ? 0 : cursor;
+    const run = (async () => {
+      try {
+        const page = await scanPlanEntries(file, start);
+        notePlans(sessionId, page.entries);
+        planCursors.set(sessionId, page.nextOffset);
+      } catch {
+        if (full) planCursors.delete(sessionId);
+      } finally {
+        if (planScans.get(sessionId) === run) planScans.delete(sessionId);
+      }
+    })();
+    planScans.set(sessionId, run);
+    return run;
   }
 
   function hidePlanCalls(sessionId, entries) {
@@ -793,6 +789,42 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
+      if (req.method === 'GET' && path === '/api/opencode/projects') {
+        sendJson(res, 200, { projects: await opencode.projects() });
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/opencode/sessions') {
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        const directory = typeof parsed.directory === 'string' ? parsed.directory.trim() : '';
+        if (!directory) {
+          sendJson(res, 400, { error: 'directory is required' });
+          return;
+        }
+        const title = typeof parsed.title === 'string' ? parsed.title.trim().slice(0, 120) : '';
+        const session = await opencode.createSession({ directory, title });
+        log.log(`[bridge] opencode session created id=${session.sessionId}`);
+        sendJson(res, 200, { session });
+        return;
+      }
+
       if (req.method === 'GET' && path === '/api/events') {
         res.writeHead(200, {
           ...CORS,
@@ -1024,7 +1056,8 @@ there again, or restart the bridge.</p></main></body></html>`);
           const tail = readTail(file, limit);
           if (!planCursors.has(sessionId)) {
             try {
-              seedPlans(sessionId, file);
+              const scan = schedulePlans(sessionId, file, fs.statSync(file).size);
+              if (scan) await scan;
             } catch {
               /* transcript vanished between reads */
             }
@@ -1244,7 +1277,12 @@ there again, or restart the bridge.</p></main></body></html>`);
         // Follow the task list even while no chat is open on the phone: the
         // Code tab keeps writing update_plan calls that must not be missed.
         if (file && mark && (planCursors.has(s.sessionId) || seedBudget > 0)) {
-          if (followPlans(s.sessionId, file, size)) seedBudget -= 1;
+          const hadCursor = planCursors.has(s.sessionId);
+          const before = planScans.get(s.sessionId);
+          const scan = schedulePlans(s.sessionId, file, size);
+          // At most one fresh full seed starts per tick; incremental scans are
+          // cheap and run alongside it.
+          if (!hadCursor && scan && scan !== before) seedBudget -= 1;
         }
       }
       // Sessions end; everything derived from them would otherwise accumulate

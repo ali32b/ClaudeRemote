@@ -18,6 +18,7 @@ import com.clauderemote.app.data.PairLink
 import com.clauderemote.app.data.PairNotice
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
+import com.clauderemote.app.data.Project
 import com.clauderemote.app.data.PushInfo
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
@@ -149,6 +150,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _sessionsError = MutableStateFlow<String?>(null)
     val sessionsError: StateFlow<String?> = _sessionsError.asStateFlow()
 
+    // Projects for the New session sheet. Loaded only when the sheet opens;
+    // nothing here runs while the session list is simply sitting on screen.
+    private val _projects = MutableStateFlow<List<Project>>(emptyList())
+    val projects: StateFlow<List<Project>> = _projects.asStateFlow()
+    private val _projectsLoading = MutableStateFlow(false)
+    val projectsLoading: StateFlow<Boolean> = _projectsLoading.asStateFlow()
+    private val _projectsError = MutableStateFlow<String?>(null)
+    val projectsError: StateFlow<String?> = _projectsError.asStateFlow()
+    private val _creatingSession = MutableStateFlow(false)
+    val creatingSession: StateFlow<Boolean> = _creatingSession.asStateFlow()
+    private val _createSessionError = MutableStateFlow<String?>(null)
+    val createSessionError: StateFlow<String?> = _createSessionError.asStateFlow()
+
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
     // Keys of the entries currently held, kept in step with _entries. Every
@@ -182,6 +196,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _notify = MutableStateFlow(prefs.getBoolean("notify", true))
     val notify: StateFlow<Boolean> = _notify.asStateFlow()
+
+    // Off by default: keeping the display awake costs battery, so it is only
+    // on when the user asks for it, and only while the app window is visible.
+    private val _keepScreenOn = MutableStateFlow(prefs.getBoolean("keepScreenOn", false))
+    val keepScreenOn: StateFlow<Boolean> = _keepScreenOn.asStateFlow()
 
     private val _sendError = MutableStateFlow<String?>(null)
     val sendError: StateFlow<String?> = _sendError.asStateFlow()
@@ -992,6 +1011,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val before = Push.projectId(getApplication())
         syncPushConfig(candidate)
         return Push.projectId(getApplication()) != before
+    }
+
+    fun setKeepScreenOn(enabled: Boolean) {
+        prefs.edit().putBoolean("keepScreenOn", enabled).apply()
+        _keepScreenOn.value = enabled
+    }
+
+    /** Loads OpenCode's recent projects for the New session sheet. */
+    fun loadProjects() {
+        if (_projectsLoading.value) return
+        _projectsLoading.value = true
+        _projectsError.value = null
+        _createSessionError.value = null
+        viewModelScope.launch {
+            val c = client
+            if (c == null) {
+                _projectsError.value = "Not connected to your computer."
+                _projectsLoading.value = false
+                return@launch
+            }
+            try {
+                val list = c.projects()
+                if (client === c) {
+                    _projects.value = list
+                    _projectsError.value = null
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                if (client === c) {
+                    _projectsError.value = err.message ?: "Could not load projects."
+                }
+            } finally {
+                _projectsLoading.value = false
+            }
+        }
+    }
+
+    /**
+     * Creates an OpenCode session in [directory] and hands it back on the main
+     * thread. The sheet stays open on failure and shows [createSessionError].
+     */
+    fun createNewSession(directory: String, title: String, onCreated: (Session?) -> Unit) {
+        if (_creatingSession.value) return
+        _creatingSession.value = true
+        _createSessionError.value = null
+        viewModelScope.launch {
+            var created: Session? = null
+            var failure: String? = null
+            val c = client
+            if (c == null) {
+                failure = "Not connected to your computer."
+            } else {
+                try {
+                    val session = c.createSession(directory, title.trim().take(120).ifBlank { null })
+                    if (client === c) {
+                        _sessions.value = listOf(session) + _sessions.value.filterNot {
+                            it.sessionId == session.sessionId
+                        }
+                        _sessionsError.value = null
+                        _connected.value = true
+                        created = session
+                    } else {
+                        failure = "The connection changed. Try again."
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    failure = err.message ?: "Could not create the session."
+                }
+            }
+            _creatingSession.value = false
+            _createSessionError.value = failure
+            onCreated(created)
+        }
     }
 
     /**

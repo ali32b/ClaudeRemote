@@ -67,6 +67,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
+    val keepScreenOn by vm.keepScreenOn.collectAsStateWithLifecycle()
     var info by remember { mutableStateOf<PushInfo?>(null) }
     var loading by remember { mutableStateOf(true) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -126,6 +127,12 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                 NotifyCard(
                     enabled = notifyEnabled,
                     onToggle = { vm.setNotificationsEnabled(it) },
+                )
+
+                Spacer(Modifier.height(12.dp))
+                KeepScreenOnCard(
+                    enabled = keepScreenOn,
+                    onToggle = { vm.setKeepScreenOn(it) },
                 )
 
                 Spacer(Modifier.height(28.dp))
@@ -207,6 +214,40 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
 
 @Composable
 private fun NotifyCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    ToggleCard(
+        title = "Notifications",
+        subtitle = if (enabled) {
+            "On — instant push when your computer can send it, the " +
+                "background watcher otherwise."
+        } else {
+            "Off — nothing is delivered while the app is closed."
+        },
+        enabled = enabled,
+        onToggle = onToggle,
+    )
+}
+
+@Composable
+private fun KeepScreenOnCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    ToggleCard(
+        title = "Keep screen on",
+        subtitle = if (enabled) {
+            "On — the screen stays awake while the app is open."
+        } else {
+            "Off — the screen sleeps normally."
+        },
+        enabled = enabled,
+        onToggle = onToggle,
+    )
+}
+
+@Composable
+private fun ToggleCard(
+    title: String,
+    subtitle: String,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
     Card(
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = Line.copy(alpha = 0.22f)),
@@ -218,18 +259,13 @@ private fun NotifyCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Notifications",
+                    title,
                     style = MaterialTheme.typography.titleMedium,
                     color = TextHi,
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (enabled) {
-                        "On — instant push when your computer can send it, the " +
-                            "background watcher otherwise."
-                    } else {
-                        "Off — nothing is delivered while the app is closed."
-                    },
+                    subtitle,
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextLo,
                 )

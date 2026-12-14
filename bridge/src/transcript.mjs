@@ -700,6 +700,106 @@ export function readHeadMode(file, maxBytes = 128 * 1024) {
   return mode;
 }
 
+const PLAN_LINE_MARKERS = [
+  Buffer.from('mcp__ccd_turn__update_plan'),
+  Buffer.from('TodoWrite'),
+];
+const PLAN_SCAN_CHUNK = 1024 * 1024;
+const PLAN_TAIL_BYTES = 40;
+
+/**
+ * Plan-only incremental scan. A full readFrom() of a large transcript blocks
+ * the event loop for seconds, which made the bridge look offline to the tray
+ * and the phone while it seeded the plan cache. This walks the file in small
+ * chunks, yields between them, and parses only the few lines that mention a
+ * plan tool — the watcher only needs those calls. The cursor has the same
+ * meaning as readFrom(): the byte after the last complete line.
+ */
+export async function scanPlanEntries(file, offset = 0) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    let start = offset;
+    if (start < 0 || start > size) start = 0;
+    let pos = start;
+    let nextOffset = start;
+    let parts = [];
+    let candidate = false;
+    let tail = Buffer.alloc(0);
+    const entries = [];
+    const buf = Buffer.allocUnsafe(Math.min(PLAN_SCAN_CHUNK, Math.max(1, size - start)));
+
+    const resetLine = () => {
+      parts = [];
+      candidate = false;
+      tail = Buffer.alloc(0);
+    };
+    const finishLine = () => {
+      if (candidate) {
+        try {
+          const entry = compact(JSON.parse(Buffer.concat(parts).toString('utf8')));
+          if (entry) entries.push(entry);
+        } catch {
+          /* skip malformed line */
+        }
+      }
+      resetLine();
+    };
+
+    while (pos < size) {
+      const want = Math.min(buf.length, size - pos);
+      const chunkStart = pos;
+      const bytesRead = fs.readSync(fd, buf, 0, want, pos);
+      if (!bytesRead) break;
+      pos += bytesRead;
+      const chunk = buf.subarray(0, bytesRead);
+      let i = 0;
+      while (i < chunk.length) {
+        const nl = chunk.indexOf(0x0a, i);
+        const end = nl < 0 ? chunk.length : nl;
+        const segment = chunk.subarray(i, end);
+        if (segment.length) {
+          // The read buffer is reused for the next chunk, so keep a copy of
+          // this piece; a line that spans chunks is parsed only at its end.
+          parts.push(Buffer.from(segment));
+          if (!candidate) {
+            if (PLAN_LINE_MARKERS.some((marker) => segment.includes(marker))) {
+              candidate = true;
+            } else if (tail.length) {
+              const head = segment.subarray(0, PLAN_TAIL_BYTES);
+              const probe = Buffer.concat([tail, head]);
+              if (PLAN_LINE_MARKERS.some((marker) => probe.includes(marker))) candidate = true;
+            }
+            if (!candidate) {
+              if (segment.length >= PLAN_TAIL_BYTES) {
+                tail = Buffer.from(segment.subarray(segment.length - PLAN_TAIL_BYTES));
+              } else {
+                const joined = Buffer.concat([tail, segment]);
+                tail = Buffer.from(
+                  joined.subarray(Math.max(0, joined.length - PLAN_TAIL_BYTES)),
+                );
+              }
+            }
+          }
+        }
+        if (nl < 0) {
+          i = chunk.length;
+        } else {
+          finishLine();
+          nextOffset = chunkStart + nl + 1;
+          i = nl + 1;
+        }
+      }
+      // Give timers, probes and sockets a turn between chunks so a big
+      // transcript never stalls /api/ping.
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return { entries, nextOffset, size };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 /**
  * Incremental read. Returns entries from `offset` and `nextOffset` pointing at
  * the first byte of the next unread line (a trailing partial line is left for

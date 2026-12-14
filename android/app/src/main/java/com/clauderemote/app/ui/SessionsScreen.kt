@@ -95,6 +95,7 @@ fun SessionsScreen(
     val active = machines.firstOrNull { it.id == activeId } ?: machines.firstOrNull()
 
     var showMachines by remember { mutableStateOf(false) }
+    var showNewSession by remember { mutableStateOf(false) }
     var pendingRemove by remember { mutableStateOf<Machine?>(null) }
     val sheetState = rememberModalBottomSheetState()
 
@@ -187,6 +188,29 @@ fun SessionsScreen(
                 } else if (err != null) {
                     item { NoticeCard("Bridge unreachable", err, Rose) }
                 }
+                if (connected) {
+                    item {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Accent.copy(alpha = 0.12f), RoundedCornerShape(16.dp))
+                                .clickable {
+                                    vm.loadProjects()
+                                    showNewSession = true
+                                }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = Accent)
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                "New session",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = TextHi,
+                            )
+                        }
+                    }
+                }
                 // Claude and OpenCode sessions are different jobs sharing one
                 // list, so each kind gets its own section. A working session
                 // leads: the section that has one comes first, and busy rows
@@ -273,6 +297,17 @@ fun SessionsScreen(
                 }
             }
         }
+    }
+
+    if (showNewSession) {
+        NewSessionSheet(
+            vm = vm,
+            onDismiss = { showNewSession = false },
+            onCreated = { session ->
+                showNewSession = false
+                onOpen(session)
+            },
+        )
     }
 
     val target = pendingRemove

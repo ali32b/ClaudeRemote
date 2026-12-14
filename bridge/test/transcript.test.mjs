@@ -16,6 +16,7 @@ import {
   readFrom,
   readHeadMode,
   imageByRef,
+  scanPlanEntries,
 } from '../src/transcript.mjs';
 
 test('update_plan becomes a structured task list', () => {
@@ -440,6 +441,42 @@ test('a half-written newest record is left for the next read', () => {
   assert.deepEqual(next.entries.map((e) => e.uuid), ['u3']);
   assert.equal(next.entries[0].text, 'the third record');
 
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('the plan scanner walks chunks, keeps only plan calls, and leaves a partial tail', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-planscan-'));
+  const file = path.join(dir, 'session.jsonl');
+  const filler = Array.from({ length: 180 }, (_, i) =>
+    JSON.stringify({
+      uuid: `f${i}`,
+      type: 'user',
+      message: { content: [{ type: 'text', text: 'x'.repeat(6000) }] },
+    }),
+  );
+  const planLine = JSON.stringify({
+    uuid: 'p1',
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [{
+        type: 'tool_use',
+        id: 'tu-plan',
+        name: 'mcp__ccd_turn__update_plan',
+        input: { items: [{ content: 'Step', status: 'in_progress' }] },
+      }],
+    },
+  });
+  const partial = JSON.stringify({ uuid: 'tail', type: 'user', message: { content: 'half' } }).slice(0, 20);
+  fs.writeFileSync(file, `${filler.join('\n')}\n${planLine}\n${partial}`);
+  const first = await scanPlanEntries(file, 0);
+  assert.equal(first.entries.length, 1);
+  assert.equal(first.entries[0].blocks[0].plan.items[0].content, 'Step');
+  assert.equal(first.nextOffset, fs.statSync(file).size - Buffer.byteLength(partial, 'utf8'));
+  fs.appendFileSync(file, `${partial.slice(20)}\n`);
+  const second = await scanPlanEntries(file, first.nextOffset);
+  assert.equal(second.entries.length, 0);
+  assert.equal(second.nextOffset, fs.statSync(file).size);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 

@@ -1,13 +1,18 @@
 package com.clauderemote.app
 
+import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.clauderemote.app.data.PairLink
 import com.clauderemote.app.ui.AppRoot
@@ -30,6 +35,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             ClaudeRemoteTheme {
                 val vm: AppViewModel = viewModel()
+                val keepScreenOn by vm.keepScreenOn.collectAsState()
+                val view = LocalView.current
+                // The flag lives on this window only, so it cannot wake the
+                // screen once the app is gone, and it costs nothing while off.
+                DisposableEffect(keepScreenOn, view) {
+                    val window = (view.context as? Activity)?.window
+                    if (keepScreenOn) {
+                        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    } else {
+                        window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                    onDispose {
+                        window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    }
+                }
                 AppRoot(
                     vm = vm,
                     openSessionId = openSessionId,

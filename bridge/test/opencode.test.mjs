@@ -84,7 +84,7 @@ function longMessages() {
 
 /** A stand-in for OpenCode's service: only the routes the bridge calls. */
 function startMock() {
-  const state = { busy: false, prompts: [], badAuth: 0, longPages: 0 };
+  const state = { busy: false, prompts: [], badAuth: 0, longPages: 0, projects: [], created: [] };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.headers.authorization !== EXPECTED_AUTH) {
@@ -99,6 +99,35 @@ function startMock() {
     };
     if (url.pathname === '/api/info') {
       json(200, { version: 'test', pid: 1 });
+      return;
+    }
+    if (url.pathname === '/api/project' && req.method === 'GET') {
+      json(200, state.projects);
+      return;
+    }
+    if (url.pathname === '/api/session' && req.method === 'POST') {
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (c) => {
+        raw += c;
+      });
+      req.on('end', () => {
+        let body = {};
+        try {
+          body = JSON.parse(raw);
+        } catch {
+          /* not JSON */
+        }
+        state.created.push(body);
+        json(200, {
+          data: {
+            id: 'ses_new',
+            ...(body.title ? { title: body.title } : {}),
+            location: body.location,
+            time: { created: BASE + 90_000, updated: BASE + 90_000 },
+          },
+        });
+      });
       return;
     }
     if (url.pathname === '/api/session' && req.method === 'GET') {
@@ -268,6 +297,40 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(session.startedAt, BASE);
     assert.equal(session.inbound, null);
     assert.equal(mock.state.badAuth, 0, 'the bridge used Basic opencode:<password>');
+  });
+
+  await t.test('projects are listed recent-first, deduped and only if they exist', async () => {
+    const projectDir = tempDir('cr-project-');
+    t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+    mock.state.projects = [
+      { canonical: projectDir, time: { active: 50 } },
+      { canonical: path.join(projectDir, 'gone'), time: { active: 100 } },
+      { canonical: projectDir, time: { active: 10 } },
+    ];
+    const res = await request(app, 'GET', '/api/opencode/projects');
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json.projects, [{ directory: projectDir, active: 50 }]);
+  });
+
+  await t.test('a new session can be opened from the phone', async () => {
+    const projectDir = tempDir('cr-project-');
+    t.after(() => fs.rmSync(projectDir, { recursive: true, force: true }));
+    const res = await request(app, 'POST', '/api/opencode/sessions', {
+      directory: projectDir,
+      title: 'From the phone',
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.session.sessionId, 'opencode:ses_new');
+    assert.equal(res.json.session.name, 'From the phone');
+    assert.equal(res.json.session.cwd, projectDir);
+    assert.equal(res.json.session.kind, 'opencode');
+    assert.equal(res.json.session.status, 'idle');
+    assert.deepEqual(mock.state.created.at(-1), {
+      location: { directory: projectDir },
+      title: 'From the phone',
+    });
+    const missing = await request(app, 'POST', '/api/opencode/sessions', { title: 'No folder' });
+    assert.equal(missing.status, 400);
   });
 
   await t.test('a transcript maps to the app shape, tools included', async () => {
