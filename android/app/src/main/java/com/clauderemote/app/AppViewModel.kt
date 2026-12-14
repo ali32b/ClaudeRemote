@@ -1580,6 +1580,36 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Answers an OpenCode question form. Unlike [send], this resolves the
+     * waiting tool call instead of starting another turn, so the agent can
+     * continue with the answer it asked for.
+     */
+    fun answerForm(formId: String, answer: Map<String, Any>): Boolean {
+        val c = client ?: run {
+            _sendError.value = "Not connected to the bridge"
+            return false
+        }
+        val sessionId = openSessionId ?: return false
+        if (formId.isBlank() || answer.isEmpty()) return false
+        _sendError.value = null
+        val gen = chatGen
+        viewModelScope.launch {
+            runCatching { c.answerForm(sessionId, formId, answer) }
+                .onSuccess {
+                    if (gen != chatGen) return@onSuccess
+                    // The form reply wakes the tool; its result reaches the
+                    // transcript through the chat event. Pull once now so the
+                    // card does not linger until the next idle tick.
+                    if (uiVisible) startChatPolling(sessionId)
+                }
+                .onFailure {
+                    if (gen == chatGen) _sendError.value = it.message ?: "Could not answer the question"
+                }
+        }
+        return true
+    }
+
+    /**
      * Uploads a photo picked in the chat and returns its path on the computer.
      * The caller owns the progress UI, so a failure surfaces there instead of
      * in the shared send-error slot.

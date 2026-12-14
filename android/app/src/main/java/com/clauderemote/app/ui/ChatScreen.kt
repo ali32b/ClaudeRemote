@@ -443,6 +443,7 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                                 row = row,
                                 live = index == timeline.lastIndex && session.status == "busy",
                                 onAnswer = { label -> vm.send(label) },
+                                onFormAnswer = { formId, values -> vm.answerForm(formId, values) },
                             )
                         }
                     }
@@ -886,13 +887,20 @@ private fun QuestionCard(
     row: TimelineRow.Question,
     live: Boolean,
     onAnswer: (String) -> Unit,
+    onFormAnswer: (String, Map<String, Any>) -> Unit,
 ) {
+    val formId = row.ask?.formId
+    if (formId != null) {
+        OpenQuestionCard(row = row, formId = formId, onAnswer = onFormAnswer)
+        return
+    }
     var sent by remember(row.id) { mutableStateOf(false) }
     // Not every question comes with buttons or options: the model may simply ask
     // in prose ("which do you prefer?"). Every unanswered card carries its own
     // reply box, so the answer does not depend on the card's shape.
     var reply by rememberSaveable(row.key) { mutableStateOf("") }
-    val unanswered = row.answer == null && !sent
+    val answered = row.answer != null || row.ask?.questions?.all { it.answer != null } == true
+    val unanswered = !answered && !sent
     Column(
         Modifier
             .fillMaxWidth()
@@ -903,7 +911,7 @@ private fun QuestionCard(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                if (live && row.answer == null && row.turn != null) "Waiting for you" else "Question",
+                if (live && !answered && row.turn != null) "Waiting for you" else "Question",
                 style = MaterialTheme.typography.labelMedium,
                 color = Accent,
             )
@@ -920,8 +928,8 @@ private fun QuestionCard(
         row.ask?.questions?.forEach { q ->
             AskQuestionBody(
                 q = q,
-                answer = row.answer,
-                enabled = row.answer == null && !sent,
+                answer = q.answer ?: row.answer,
+                enabled = q.answer == null && row.answer == null && !sent,
                 onAnswer = { value ->
                     sent = true
                     onAnswer(value)
@@ -1015,6 +1023,216 @@ private fun QuestionCard(
                 style = MaterialTheme.typography.labelSmall,
                 color = Mint,
             )
+        }
+    }
+}
+
+@Composable
+private fun OpenQuestionCard(
+    row: TimelineRow.Question,
+    formId: String,
+    onAnswer: (String, Map<String, Any>) -> Unit,
+) {
+    val questions = row.ask?.questions.orEmpty()
+    var sent by remember(formId) { mutableStateOf(false) }
+    // OpenCode answers a whole form at once, keyed by the field id (q0, q1…).
+    // Keep picks and free text separate until the one submit.
+    val answers = remember(formId) { mutableStateMapOf<String, Any>() }
+    val typed = remember(formId) { mutableStateMapOf<String, String>() }
+    fun keyOf(q: AskQuestion, index: Int) = q.key ?: "q$index"
+    fun pickedOf(key: String): List<String> =
+        (answers[key] as? List<*>)?.mapNotNull { it as? String }.orEmpty()
+    fun hasAnswer(q: AskQuestion, key: String): Boolean {
+        if (q.multiSelect) return pickedOf(key).isNotEmpty() || !typed[key].isNullOrBlank()
+        val text = typed[key]?.trim().orEmpty()
+        return text.isNotBlank() || !(answers[key] as? String).isNullOrBlank()
+    }
+    fun scalar(q: AskQuestion, raw: String): Any = when (q.kind) {
+        "number" -> raw.toDoubleOrNull() ?: raw
+        "integer" -> raw.toLongOrNull() ?: raw
+        "boolean" -> raw.equals("true", true) || raw.equals("yes", true)
+        else -> raw
+    }
+    val complete = questions.withIndex().all { (index, q) ->
+        !q.required || hasAnswer(q, keyOf(q, index))
+    }
+    val submit = {
+        val payload = mutableMapOf<String, Any>()
+        var valid = true
+        questions.forEachIndexed { index, q ->
+            val key = keyOf(q, index)
+            if (q.multiSelect) {
+                val picked = pickedOf(key).toMutableList()
+                val free = typed[key]?.trim().orEmpty()
+                if (free.isNotEmpty()) picked.add(free)
+                if (picked.isNotEmpty()) payload[key] = picked
+                else if (q.required) valid = false
+            } else {
+                val free = typed[key]?.trim().orEmpty()
+                val raw = free.ifBlank { answers[key] as? String ?: "" }
+                if (raw.isBlank()) {
+                    if (q.required) valid = false
+                } else {
+                    payload[key] = scalar(q, raw)
+                }
+            }
+        }
+        if (valid) {
+            sent = true
+            onAnswer(formId, payload)
+        }
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .background(InkSurface, RoundedCornerShape(14.dp))
+            .border(1.dp, Accent.copy(alpha = 0.30f), RoundedCornerShape(14.dp))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Question", style = MaterialTheme.typography.labelMedium, color = Accent)
+            Spacer(Modifier.weight(1f))
+            row.ts?.let {
+                Text(
+                    formatTime(it),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = TextLo.copy(alpha = 0.55f),
+                )
+            }
+        }
+
+        questions.forEachIndexed { index, q ->
+            val key = keyOf(q, index)
+            q.header?.let {
+                Text(
+                    it.uppercase(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Accent,
+                    modifier = Modifier
+                        .background(Accent.copy(alpha = 0.12f), RoundedCornerShape(5.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                )
+            }
+            Text(
+                q.question,
+                style = MaterialTheme.typography.bodyMedium.copy(textDirection = TextDirection.Content),
+                color = TextHi,
+            )
+            q.options.forEach { option ->
+                val selected = if (q.multiSelect) {
+                    pickedOf(key).contains(option.value)
+                } else {
+                    (answers[key] as? String) == option.value
+                }
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable(enabled = !sent) {
+                            if (q.multiSelect) {
+                                val picked = pickedOf(key).toMutableList()
+                                if (option.value in picked) picked.remove(option.value)
+                                else picked.add(option.value)
+                                answers[key] = picked
+                                typed.remove(key)
+                            } else {
+                                answers[key] = option.value
+                                typed.remove(key)
+                            }
+                        }
+                        .padding(horizontal = 3.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        Modifier
+                            .padding(top = 2.dp)
+                            .size(15.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            Box(
+                                Modifier
+                                    .size(15.dp)
+                                    .background(Accent, CircleShape),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Box(Modifier.size(6.dp).background(Ink, CircleShape))
+                            }
+                        } else {
+                            Box(Modifier.size(13.dp).border(1.3.dp, Line, CircleShape))
+                        }
+                    }
+                    Spacer(Modifier.width(9.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            option.label,
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontSize = 13.sp,
+                                lineHeight = 18.sp,
+                                textDirection = TextDirection.Content,
+                            ),
+                            color = if (selected) TextHi else TextLo,
+                        )
+                        option.description?.let {
+                            Text(
+                                it,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    textDirection = TextDirection.Content,
+                                ),
+                                color = TextLo.copy(alpha = 0.7f),
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            if (q.custom && !sent) {
+                OutlinedTextField(
+                    value = typed[key].orEmpty(),
+                    onValueChange = { value ->
+                        typed[key] = value
+                        if (!q.multiSelect) {
+                            if (value.isBlank()) answers.remove(key) else answers[key] = value
+                        }
+                    },
+                    placeholder = {
+                        Text(
+                            "Type an answer…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextLo.copy(alpha = 0.6f),
+                        )
+                    },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(
+                        color = TextHi,
+                        textDirection = TextDirection.Content,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        if (!sent) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (complete) Brush.linearGradient(listOf(Accent, Violet))
+                        else Brush.linearGradient(listOf(Line, Line))
+                    )
+                    .clickable(enabled = complete) { submit() }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    "Send answer",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (complete) Ink else TextLo,
+                )
+            }
+        } else {
+            Text("Sent to the session", style = MaterialTheme.typography.labelSmall, color = Mint)
         }
     }
 }

@@ -53,16 +53,33 @@ data class PlanItem(val content: String, val status: String)
 data class Plan(val items: List<PlanItem>, val scope: String?)
 
 /** An AskUserQuestion card: what Claude asked and the options it offered. */
-data class AskOption(val label: String, val description: String?)
+data class AskOption(
+    val label: String,
+    val description: String?,
+    // The value the service expects; the question tool uses the label as its
+    // value, but a general form may not.
+    val value: String = label,
+)
 
 data class AskQuestion(
     val question: String,
     val header: String?,
     val multiSelect: Boolean,
     val options: List<AskOption>,
+    // Set for an OpenCode form field; Claude's questions leave these defaults.
+    val key: String? = null,
+    val custom: Boolean = false,
+    val required: Boolean = true,
+    val kind: String = "string",
+    // The answer a finished question tool call recorded, one per question.
+    val answer: String? = null,
 )
 
-data class Ask(val questions: List<AskQuestion>)
+data class Ask(
+    val questions: List<AskQuestion>,
+    // OpenCode forms are answered by form id, not by sending a chat message.
+    val formId: String? = null,
+)
 
 /** The turn-wrap-up question: a prompt plus the answer buttons the Code tab draws. */
 data class TurnAction(val label: String, val action: String?)
@@ -400,7 +417,8 @@ class BridgeClient(baseUrl: String, private val token: String) {
                         val option = optionsArr.optJSONObject(j) ?: continue
                         val label = option.optString("label").trim()
                         if (label.isBlank()) continue
-                        add(AskOption(label, option.optString("description").ifBlank { null }))
+                        val value = option.optString("value").ifBlank { label }
+                        add(AskOption(label, option.optString("description").ifBlank { null }, value))
                     }
                 }
                 add(
@@ -409,12 +427,20 @@ class BridgeClient(baseUrl: String, private val token: String) {
                         header = q.optString("header").ifBlank { null },
                         multiSelect = q.optBoolean("multiSelect"),
                         options = options,
+                        key = q.optString("key").ifBlank { null },
+                        custom = q.optBoolean("custom"),
+                        required = q.optBoolean("required", true),
+                        kind = q.optString("kind").ifBlank { "string" },
+                        answer = q.optString("answer").ifBlank { null },
                     )
                 )
             }
         }
         if (questions.isEmpty()) return null
-        return Ask(questions)
+        return Ask(
+            questions = questions,
+            formId = o.optString("formId").ifBlank { null },
+        )
     }
 
     private fun parseTurn(o: JSONObject?): Turn? {
@@ -550,6 +576,30 @@ class BridgeClient(baseUrl: String, private val token: String) {
         return SendResult(
             delivery = o?.optString("delivery").orEmpty().ifBlank { "direct" },
             inbound = parseInbound(o?.optJSONObject("inbound")),
+        )
+    }
+
+    /**
+     * Answers one OpenCode question form. The answer is keyed by the form
+     * field (q0, q1, …), exactly as the OpenCode app sends it; a chat message
+     * would only start a new turn and leave the tool blocked forever.
+     */
+    suspend fun answerForm(sessionId: String, formId: String, answer: Map<String, Any>) {
+        val values = JSONObject()
+        for ((key, value) in answer) {
+            values.put(
+                key,
+                when (value) {
+                    is List<*> -> JSONArray(value)
+                    is Boolean, is Number, is String -> value
+                    else -> value.toString()
+                },
+            )
+        }
+        call(
+            "POST",
+            "/api/sessions/$sessionId/form",
+            JSONObject().put("formId", formId).put("answer", values).toString(),
         )
     }
 

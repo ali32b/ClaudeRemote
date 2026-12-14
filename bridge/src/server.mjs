@@ -964,7 +964,7 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
-      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message|image))?$/.exec(path);
+      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message|image|form))?$/.exec(path);
       if (!m) {
         sendJson(res, 404, { error: 'not found' });
         return;
@@ -1119,6 +1119,45 @@ there again, or restart the bridge.</p></main></body></html>`);
         }
         const image = imageByRef(file, ref, MAX_IMAGE_BYTES);
         sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
+        return;
+      }
+
+      if (req.method === 'POST' && action === 'form') {
+        if (!opencodeId) {
+          sendJson(res, 400, { error: 'only OpenCode sessions have question forms' });
+          return;
+        }
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        const formId = typeof parsed.formId === 'string' ? parsed.formId.trim() : '';
+        const answer = parsed.answer;
+        if (!formId) {
+          sendJson(res, 400, { error: 'formId is required' });
+          return;
+        }
+        if (!answer || typeof answer !== 'object' || Array.isArray(answer)) {
+          sendJson(res, 400, { error: 'answer must be an object' });
+          return;
+        }
+        await opencode.answer(opencodeId, formId, answer);
+        log.log(`[bridge] opencode form answered session=${sessionId} form=${formId}`);
+        sendJson(res, 200, { ok: true });
         return;
       }
 

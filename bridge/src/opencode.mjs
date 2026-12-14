@@ -311,6 +311,15 @@ function entryOf(message, cwd) {
       const toolId = typeId(part, id);
       const metadata = state.metadata && typeof state.metadata === 'object' ? state.metadata : {};
       const failed = state.status === 'failed' || state.status === 'error';
+      // A finished question is kept as a question card: the pending form is
+      // gone, and a raw "question" tool row would lose the prompt and answer.
+      if (name.toLowerCase() === 'question' && state.status === 'completed') {
+        const ask = askOfQuestionPart(part);
+        if (ask) {
+          blocks.push({ type: 'ask', id: toolId, ask });
+          continue;
+        }
+      }
       // Code Mode: an `execute` part is a script, and the transcript's rows
       // are the tools that script called — "Read 1 file", "Shell", a file row
       // per change — exactly as the desktop draws them. The service lists
@@ -445,6 +454,105 @@ function entryOf(message, cwd) {
     ts,
     isMeta: false,
   };
+}
+
+/**
+ * A pending Form as the app's question card. The OpenCode question tool
+ * creates one form field per question; the desktop draws those fields as a
+ * question flow, and the phone can use the same shape.
+ */
+function questionOfField(field, index) {
+  if (!field || typeof field !== 'object' || field.hidden) return null;
+  const type = typeof field.type === 'string' ? field.type : 'string';
+  const title = typeof field.title === 'string' ? field.title.trim() : '';
+  const description =
+    typeof field.description === 'string' ? field.description.trim() : '';
+  const options = (Array.isArray(field.options) ? field.options : [])
+    .filter((option) => option && typeof option === 'object')
+    .map((option) => ({
+      value: typeof option.value === 'string' ? option.value : String(option.value ?? ''),
+      label: typeof option.label === 'string' ? option.label : String(option.value ?? ''),
+      ...(typeof option.description === 'string' && option.description
+        ? { description: option.description }
+        : {}),
+    }))
+    .filter((option) => option.value || option.label);
+  if (!title && !description && !options.length) return null;
+  return {
+    key: typeof field.key === 'string' && field.key ? field.key : `q${index}`,
+    question: description || title || `Question ${index + 1}`,
+    header: title || null,
+    multiSelect: type === 'multiselect',
+    options,
+    custom: field.custom === true,
+    required: field.required !== false,
+    kind: type,
+  };
+}
+
+function askOfForm(form) {
+  if (!form || typeof form !== 'object' || typeof form.id !== 'string') return null;
+  const fields = Array.isArray(form.fields) ? form.fields : [];
+  const questions = fields
+    .map((field, index) => questionOfField(field, index))
+    .filter(Boolean);
+  if (!questions.length) return null;
+  return {
+    formId: form.id,
+    title: typeof form.title === 'string' ? form.title : 'Questions',
+    questions,
+  };
+}
+
+/**
+ * A finished question tool call as the same ask card the pending form draws.
+ * The form disappears once the answer is sent, so the call's own input and
+ * metadata.answers are the only place the question and its answer survive.
+ */
+function askOfQuestionPart(part) {
+  const state = part.state && typeof part.state === 'object' ? part.state : {};
+  const input = state.input && typeof state.input === 'object' ? state.input : {};
+  const asked = Array.isArray(input.questions) ? input.questions : [];
+  const answers = Array.isArray(state.metadata?.answers) ? state.metadata.answers : [];
+  const questions = asked
+    .map((item, index) => {
+      if (!item || typeof item !== 'object' || typeof item.question !== 'string') return null;
+      const options = (Array.isArray(item.options) ? item.options : [])
+        .map((option) => {
+          if (typeof option === 'string') return { label: option, value: option };
+          if (!option || typeof option !== 'object') return null;
+          const label = typeof option.label === 'string' ? option.label.trim() : '';
+          if (!label) return null;
+          return {
+            label,
+            value: label,
+            ...(typeof option.description === 'string' && option.description
+              ? { description: option.description }
+              : {}),
+          };
+        })
+        .filter(Boolean);
+      const raw = Array.isArray(answers[index])
+        ? answers[index]
+        : typeof answers[index] === 'string'
+          ? [answers[index]]
+          : [];
+      const answer = raw.map((value) => String(value)).filter(Boolean).join(', ');
+      return {
+        key: `q${index}`,
+        question: item.question.trim(),
+        header: typeof item.header === 'string' && item.header.trim() ? item.header.trim() : null,
+        multiSelect: item.multiple === true,
+        options,
+        custom: true,
+        required: false,
+        kind: 'string',
+        ...(answer ? { answer } : {}),
+      };
+    })
+    .filter(Boolean);
+  if (!questions.length) return null;
+  return { title: 'Questions', questions };
 }
 
 function typeId(part, messageId) {
@@ -609,9 +717,11 @@ export function createOpencode(config = {}, log = console) {
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
       const err = new Error(`OpenCode request failed (${res.status})${detail ? `: ${detail.slice(0, 160)}` : ''}`);
-      err.statusCode = res.status === 404 ? 404 : 502;
+      err.statusCode = res.status === 404 || res.status === 400 || res.status === 409 ? res.status : 502;
       throw err;
     }
+    // Form replies and other commands answer 204 with no body.
+    if (res.status === 204) return {};
     return res.json();
   }
 
@@ -793,7 +903,14 @@ export function createOpencode(config = {}, log = console) {
 
   /** The session's current transcript as app entries, oldest first. */
   async function transcript(id, { offset = 0, limit = 300, before = 0 } = {}) {
-    const data = await fetchMessages(id);
+    const [data, pending] = await Promise.all([
+      fetchMessages(id),
+      // Forms are the question tool's pending asks. A service that predates
+      // the form API must still serve a transcript, so this is best effort.
+      api('GET', `/api/session/${encodeURIComponent(id)}/form`)
+        .then((body) => (Array.isArray(body?.data) ? body.data : []))
+        .catch(() => []),
+    ]);
     const list = sessions.list.find((s) => s.sessionId === `opencode:${id}`);
     const cwd = typeof list?.cwd === 'string' ? list.cwd : null;
     // While a run is in flight its newest assistant message is still growing.
@@ -801,6 +918,46 @@ export function createOpencode(config = {}, log = console) {
     // holds when the content changed, so the phone follows the run live
     // instead of freezing until the turn ends.
     const entries = data.map((message) => entryOf(message, cwd)).filter(Boolean);
+    // A question tool part is just a tool call in the message stream. The
+    // form it created is the useful card, so hide the raw call and its result
+    // and add the pending question as the app's own ask block. Without this
+    // the phone showed "Question" as an unknown tool and the prompt was lost.
+    const asks = pending.map(askOfForm).filter(Boolean);
+    if (asks.length) {
+      const hidden = new Set();
+      for (const entry of entries) {
+        for (const block of entry.blocks ?? []) {
+          if (
+            block.type === 'tool_use' &&
+            typeof block.name === 'string' &&
+            block.name.toLowerCase() === 'question'
+          ) {
+            if (block.id) hidden.add(block.id);
+          }
+        }
+      }
+      for (const entry of entries) {
+        entry.blocks = (entry.blocks ?? []).filter((block) => {
+          if (block.type === 'tool_use' && String(block.name).toLowerCase() === 'question') return false;
+          if (block.type === 'tool_result' && block.id && hidden.has(block.id)) return false;
+          return true;
+        });
+      }
+      for (const ask of asks) {
+        entries.push({
+          uuid: `form:${ask.formId}`,
+          role: 'assistant',
+          text: 'Questions',
+          blocks: [{ type: 'ask', id: ask.formId, ask }],
+          ts: new Date().toISOString(),
+          isMeta: false,
+        });
+      }
+      // An entry whose only block was the hidden question call is empty now.
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (!entries[i].blocks?.length && !entries[i].text) entries.splice(i, 1);
+      }
+    }
     const total = entries.length;
     const cap = Math.max(1, Math.min(Number(limit) || 300, 1000));
     if (Number.isFinite(before) && before > 0) {
@@ -892,6 +1049,31 @@ export function createOpencode(config = {}, log = console) {
     return { delivery: 'direct' };
   }
 
+  /** Answers a pending question form the way the OpenCode app does. */
+  async function answer(id, formId, values) {
+    const form = String(formId ?? '').trim();
+    if (!form) {
+      const err = new Error('form is required');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (!values || typeof values !== 'object' || Array.isArray(values)) {
+      const err = new Error('answer must be an object');
+      err.statusCode = 400;
+      throw err;
+    }
+    await api(
+      'POST',
+      `/api/session/${encodeURIComponent(id)}/form/${encodeURIComponent(form)}/reply`,
+      { answer: values },
+    );
+    // The question result is written into the session on the computer; the
+    // next transcript read must not serve the cached pre-answer message list.
+    messages.delete(id);
+    pendingChats.add(id);
+    return { ok: true };
+  }
+
   async function projects() {
     const list = await api('GET', '/api/project');
     const rows = (Array.isArray(list) ? list : [])
@@ -937,5 +1119,5 @@ export function createOpencode(config = {}, log = console) {
     }
   }
 
-  return { listSessions, drainChats, transcript, image, send, projects, createSession, ping };
+  return { listSessions, drainChats, transcript, image, send, answer, projects, createSession, ping };
 }
