@@ -635,6 +635,37 @@ export function createOpencode(config = {}, log = console) {
     };
   }
 
+  /**
+   * The shape of the message a run is still writing, from the newest page of
+   * the session. The service does not move a session's time.updated while a
+   * run streams its reasoning, text and tool calls, so this signature is what
+   * tells the watcher that the chat grew and the phone has something to fetch.
+   */
+  async function busySignature(id) {
+    const page = await api(
+      'GET',
+      `/api/session/${encodeURIComponent(id)}/message?limit=20&order=desc`,
+    );
+    const data = Array.isArray(page?.data) ? page.data : [];
+    for (const message of data) {
+      if (message?.type !== 'assistant') continue;
+      const parts = Array.isArray(message.content) ? message.content : [];
+      return (
+        `${message.id}#` +
+        parts
+          .map((part) => {
+            const text = typeof part?.text === 'string' ? part.text.length : 0;
+            const state = part?.state && typeof part.state === 'object' ? part.state : {};
+            const status = typeof state.status === 'string' ? state.status : '';
+            const out = typeof state.output === 'string' ? state.output.length : 0;
+            return `${part?.type}:${text}:${status}:${out}`;
+          })
+          .join(',')
+      );
+    }
+    return '';
+  }
+
   async function refresh(maxAge = LIST_TTL_MS) {
     if (Date.now() - sessions.at < maxAge && sessions.list.length) return sessions.list;
     let page;
@@ -649,9 +680,23 @@ export function createOpencode(config = {}, log = console) {
     for (const item of items.slice(0, 50)) {
       const id = String(item?.id ?? '');
       const updated = num(item?.time?.updated);
+      const busyAt = num(item?.time?.busy);
+      const idleAt = num(item?.time?.idle);
+      const busy = busyAt > 0 && busyAt > idleAt;
+      let mark;
+      if (busy) {
+        try {
+          mark = `${updated}:${await busySignature(id)}`;
+        } catch {
+          // The service hiccupped; keep the last mark and look again next tick.
+          continue;
+        }
+      } else {
+        mark = String(updated);
+      }
       const prev = marks.get(id);
-      if (prev !== undefined && updated !== prev) pendingChats.add(`opencode:${id}`);
-      marks.set(id, updated);
+      if (prev !== undefined && mark !== prev) pendingChats.add(`opencode:${id}`);
+      marks.set(id, mark);
     }
     sessions.at = Date.now();
     sessions.list = items.slice(0, MAX_SESSIONS).map(toPublic);
@@ -730,27 +775,12 @@ export function createOpencode(config = {}, log = console) {
   async function transcript(id, { offset = 0, limit = 300, before = 0 } = {}) {
     const data = await fetchMessages(id);
     const list = sessions.list.find((s) => s.sessionId === `opencode:${id}`);
-    const busy = list?.status === 'busy';
-    // While a run is in flight its newest assistant message is still growing.
-    // The app never re-reads an entry it already has (it keys them by uuid),
-    // so showing a half-written message would freeze it at that half: hold it
-    // back until the session settles, exactly as a finished turn arrives. A
-    // prompt queued during the run appends after it, so this is the last
-    // assistant message wherever it sits, not necessarily the last message.
-    let heldId = null;
-    if (busy) {
-      for (let i = data.length - 1; i >= 0; i--) {
-        if (data[i]?.type === 'assistant') {
-          heldId = data[i].id;
-          break;
-        }
-      }
-    }
     const cwd = typeof list?.cwd === 'string' ? list.cwd : null;
-    const entries = data
-      .filter((message) => !heldId || message?.id !== heldId)
-      .map((message) => entryOf(message, cwd))
-      .filter(Boolean);
+    // While a run is in flight its newest assistant message is still growing.
+    // It is served like any other entry: the app replaces an entry it already
+    // holds when the content changed, so the phone follows the run live
+    // instead of freezing until the turn ends.
+    const entries = data.map((message) => entryOf(message, cwd)).filter(Boolean);
     const total = entries.length;
     const cap = Math.max(1, Math.min(Number(limit) || 300, 1000));
     if (Number.isFinite(before) && before > 0) {
@@ -778,9 +808,24 @@ export function createOpencode(config = {}, log = console) {
     }
     const from = Math.max(0, Math.min(Math.trunc(offset) || 0, total));
     const page = entries.slice(from, from + cap);
+    const nextOffset = from + page.length;
+    // A reader that is up to date is sent the newest assistant message once
+    // more. While the run is in flight that message keeps growing — text,
+    // tool calls, their results — and the app replaces it in place on every
+    // pull. Without this the slice past the end is empty and the phone would
+    // see nothing new until the whole turn ended, which made a working
+    // OpenCode session look frozen on the phone. The next offset counts the
+    // real page only, so the repeated row never shifts pagination.
+    if (nextOffset >= total) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].role !== 'assistant') continue;
+        if (!page.includes(entries[i])) page.push(entries[i]);
+        break;
+      }
+    }
     return {
       entries: page,
-      nextOffset: from + page.length,
+      nextOffset,
       beforeOffset: -1,
       size: total,
       plan: null,

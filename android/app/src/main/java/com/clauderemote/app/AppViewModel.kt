@@ -134,8 +134,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // Keys of the entries currently held, kept in step with _entries. Every
     // pull used to rebuild this set from the whole transcript; while a chat
     // streams that ran once a second over a growing list. One lookup per
-    // arriving entry replaces it.
+    // arriving entry replaces it. The index alongside turns a repeated key
+    // into the row it already occupies, so a message the bridge is still
+    // writing (the newest OpenCode assistant message) replaces itself in
+    // place instead of being dropped as a duplicate.
     private val openEntryKeys = HashSet<String>()
+    private val openEntryIndex = HashMap<String, Int>()
 
     /**
      * False until the open chat's first page arrives. An empty [entries] then
@@ -513,6 +517,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _sessions.value = emptyList()
         _entries.value = emptyList()
         openEntryKeys.clear()
+        openEntryIndex.clear()
         _chatLoaded.value = false
         _refreshing.value = false
         _plan.value = null
@@ -955,6 +960,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         openSessionId = sessionId
         _entries.value = emptyList()
         openEntryKeys.clear()
+        openEntryIndex.clear()
         _chatLoaded.value = false
         _images.value = emptyMap()
         _plan.value = null
@@ -1037,12 +1043,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     offset = 0
                     _entries.value = emptyList()
                     openEntryKeys.clear()
+                    openEntryIndex.clear()
                     fresh = true
                 } else {
                     if (page.entries.isNotEmpty()) {
-                        val added = page.entries.filter { openEntryKeys.add(entryKey(it)) }
-                        if (added.isNotEmpty()) {
-                            _entries.value = _entries.value + added
+                        val current = _entries.value
+                        var updated: MutableList<TranscriptEntry>? = null
+                        val added = ArrayList<TranscriptEntry>()
+                        for (entry in page.entries) {
+                            val key = entryKey(entry)
+                            if (openEntryKeys.add(key)) {
+                                added += entry
+                                continue
+                            }
+                            // A row the bridge rewrote (an OpenCode message
+                            // that was still being written) takes the place
+                            // it already holds instead of being dropped as
+                            // a repeat.
+                            val idx = openEntryIndex[key] ?: continue
+                            if (idx >= current.size || current[idx] == entry) continue
+                            val list = updated ?: current.toMutableList().also { updated = it }
+                            list[idx] = entry
+                        }
+                        if (updated != null || added.isNotEmpty()) {
+                            val base = updated ?: current
+                            _entries.value = if (added.isEmpty()) base else base + added
+                            for ((i, entry) in added.withIndex()) {
+                                openEntryIndex[entryKey(entry)] = current.size + i
+                            }
                             fresh = true
                         }
                     }
@@ -1132,7 +1160,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .onSuccess { page ->
                     if (openSessionId != sessionId) return@onSuccess
                     val older = page.entries.filter { openEntryKeys.add(entryKey(it)) }
-                    if (older.isNotEmpty()) _entries.value = older + _entries.value
+                    if (older.isNotEmpty()) {
+                        _entries.value = older + _entries.value
+                        // Every held row moved down by the prepend; rebuild
+                        // the key index once, here, where it is rare.
+                        openEntryIndex.clear()
+                        _entries.value.forEachIndexed { i, entry ->
+                            openEntryIndex[entryKey(entry)] = i
+                        }
+                    }
                     beforeOffset = if (page.beforeOffset >= 0) page.beforeOffset else 0
                 }
             loadingOlder = false
