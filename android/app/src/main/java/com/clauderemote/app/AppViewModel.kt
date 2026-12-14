@@ -77,6 +77,25 @@ sealed interface ChatImageState {
 private const val MAX_CACHED_IMAGES = 6
 private const val IMAGE_MAX_SIDE = 1280
 
+// Recently closed chats stay in memory so switching back paints the messages
+// at once and only the bytes that arrived since are fetched. The caps keep a
+// handful of chats bounded; nothing here refreshes while its chat is closed.
+private const val MAX_CACHED_CHATS = 4
+private const val MAX_CACHED_CHAT_ENTRIES = 400
+
+/**
+ * A closed chat's transcript snapshot. Restoring it lets the screen show the
+ * recent messages immediately and lets the next pull resume from [offset]
+ * instead of asking the bridge for the newest page again.
+ */
+private data class CachedChat(
+    val entries: List<TranscriptEntry>,
+    val offset: Long,
+    val beforeOffset: Long,
+    val plan: Plan?,
+    val inbound: InboundPolicy?,
+)
+
 class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val prefs = app.getSharedPreferences("claude-remote", Context.MODE_PRIVATE)
@@ -190,6 +209,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     // event stream. A wake sent while no fetch is waiting stays here, so a
     // change is never lost between two fetches.
     private val chatKicks = ConcurrentHashMap<String, Channel<Unit>>()
+    // Oldest first; a chat is removed on reopen and re-added on close, so the
+    // tail is always the most recently left chat. Passive memory only: no
+    // timers, no polling and no network work for a cached chat.
+    private val chatCache = LinkedHashMap<String, CachedChat>()
     private var offset = 0L
     private var beforeOffset = -1L
     private var loadingOlder = false
@@ -550,6 +573,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _refreshing.value = false
         _plan.value = null
         _sessionsError.value = null
+        // Cached transcripts belong to the computer that was connected.
+        chatCache.clear()
     }
 
     /**
@@ -1008,20 +1033,65 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Saves the open chat before it is replaced or closed. Only a chat that
+     * has actually loaded is kept, and one holding more than
+     * [MAX_CACHED_CHAT_ENTRIES] rows is skipped so a long history cannot pin
+     * unbounded memory.
+     */
+    private fun rememberOpenChat() {
+        val id = openSessionId ?: return
+        if (!_chatLoaded.value) return
+        val entries = _entries.value
+        chatCache.remove(id)
+        if (entries.size > MAX_CACHED_CHAT_ENTRIES) return
+        chatCache[id] = CachedChat(
+            entries = entries,
+            offset = offset,
+            beforeOffset = beforeOffset,
+            plan = _plan.value,
+            inbound = _inbound.value,
+        )
+        while (chatCache.size > MAX_CACHED_CHATS) {
+            val oldest = chatCache.keys.firstOrNull() ?: break
+            chatCache.remove(oldest)
+        }
+    }
+
     fun openChat(sessionId: String) {
+        // Snapshot the chat being left before its state is overwritten.
+        rememberOpenChat()
         chatGen += 1
         openSessionId = sessionId
-        _entries.value = emptyList()
-        openEntryKeys.clear()
-        openEntryIndex.clear()
-        _chatLoaded.value = false
+        val cached = chatCache.remove(sessionId)
+        if (cached != null) {
+            // Paint the recent transcript immediately; the poll below still
+            // runs as usual and pulls only what arrived since the snapshot.
+            _entries.value = cached.entries
+            openEntryKeys.clear()
+            openEntryIndex.clear()
+            cached.entries.forEachIndexed { i, entry ->
+                val key = entryKey(entry)
+                if (openEntryKeys.add(key)) openEntryIndex[key] = i
+            }
+            offset = cached.offset
+            beforeOffset = cached.beforeOffset
+            _chatLoaded.value = true
+            _plan.value = cached.plan
+            _inbound.value = cached.inbound
+        } else {
+            _entries.value = emptyList()
+            openEntryKeys.clear()
+            openEntryIndex.clear()
+            _chatLoaded.value = false
+            _plan.value = null
+            _inbound.value = null
+            // -1 asks the bridge for the newest entries, so a long transcript
+            // opens at the live end instead of replaying from the first message.
+            offset = -1
+            beforeOffset = -1
+        }
         _images.value = emptyMap()
-        _plan.value = null
-        _inbound.value = null
-        // -1 asks the bridge for the newest entries, so a long transcript opens
-        // at the live end instead of replaying from the first message.
-        offset = -1
-        beforeOffset = -1
         loadingOlder = false
         _refreshing.value = false
         _sendError.value = null
@@ -1112,7 +1182,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // chat's entries or its cursor.
                 if (gen != chatGen || openSessionId != sessionId) return@onSuccess
                 if (page.nextOffset < offset) {
-                    offset = 0
+                    // The transcript was replaced or truncated. Reopen at the
+                    // live end on the next pass instead of replaying a long
+                    // file from the beginning.
+                    offset = -1
+                    beforeOffset = -1
                     _entries.value = emptyList()
                     openEntryKeys.clear()
                     openEntryIndex.clear()
@@ -1259,6 +1333,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeChat() {
+        rememberOpenChat()
         chatGen += 1
         chatJob?.cancel()
         chatJob = null

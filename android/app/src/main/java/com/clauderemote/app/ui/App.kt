@@ -123,6 +123,9 @@ fun AppRoot(
         val id = openSessionId ?: return@LaunchedEffect
         if (!connectState.paired) return@LaunchedEffect
         val session = sessions.firstOrNull { it.sessionId == id } ?: return@LaunchedEffect
+        // Open the chat before the route swaps so its cached transcript is
+        // already in place for the first frame.
+        if (vm.openSessionId != id) vm.openChat(id)
         route = Route.Chat(session)
         onSessionOpened()
     }
@@ -200,7 +203,12 @@ fun AppRoot(
                 vm = vm,
                 notifyEnabled = notifyEnabled,
                 onToggleNotify = { vm.setNotificationsEnabled(!notifyEnabled) },
-                onOpen = { route = Route.Chat(it) },
+                onOpen = {
+                    // Start the chat before the route changes so the screen
+                    // draws the cached transcript on its very first frame.
+                    vm.openChat(it.sessionId)
+                    route = Route.Chat(it)
+                },
                 onDisconnect = { vm.disconnect() },
                 onAddComputer = { route = Route.AddMachine },
                 onOpenSettings = { route = Route.Settings },
