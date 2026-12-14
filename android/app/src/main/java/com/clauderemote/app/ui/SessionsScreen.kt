@@ -85,6 +85,7 @@ fun SessionsScreen(
     onOpenSettings: () -> Unit,
 ) {
     val sessions by vm.sessions.collectAsStateWithLifecycle()
+    val noted by vm.notedSessions.collectAsStateWithLifecycle()
     val error by vm.sessionsError.collectAsStateWithLifecycle()
     val connected by vm.connected.collectAsStateWithLifecycle()
     val machines by vm.machineList.collectAsStateWithLifecycle()
@@ -233,7 +234,10 @@ fun SessionsScreen(
                         item(key = "section-$title") { SectionHeader(title, sectionSessions) }
                     }
                     items(sectionSessions, key = { it.sessionId }) { session ->
-                        SessionCard(session) { onOpen(session) }
+                        SessionCard(
+                            session = session,
+                            noted = session.sessionId in noted,
+                        ) { onOpen(session) }
                     }
                 }
                 if (connected && sessions.isEmpty() && err == null) {
@@ -499,7 +503,7 @@ private fun SectionHeader(title: String, list: List<Session>) {
 }
 
 @Composable
-private fun SessionCard(session: Session, onClick: () -> Unit) {
+private fun SessionCard(session: Session, noted: Boolean, onClick: () -> Unit) {
     val busy = session.status == "busy"
     Card(
         shape = RoundedCornerShape(20.dp),
@@ -527,6 +531,15 @@ private fun SessionCard(session: Session, onClick: () -> Unit) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (noted) {
+                Icon(
+                    Icons.Filled.Notifications,
+                    contentDescription = "Update not read yet",
+                    tint = Accent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
             }
             Spacer(Modifier.width(12.dp))
             StatusChip(if (busy) "working" else "idle", if (busy) Amber else Mint)

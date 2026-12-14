@@ -20,6 +20,11 @@ import kotlinx.coroutines.launch
 class QuickReplyReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action == ACTION_DISMISS) {
+            val dismissed = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
+            if (dismissed.isNotBlank()) Notifications.cancel(context, dismissed)
+            return
+        }
         if (intent.action != ACTION_REPLY) return
         val sessionId = intent.getStringExtra(EXTRA_SESSION_ID).orEmpty()
         if (sessionId.isBlank()) return
@@ -53,6 +58,7 @@ class QuickReplyReceiver : BroadcastReceiver() {
 
     companion object {
         const val ACTION_REPLY = "com.clauderemote.app.QUICK_REPLY"
+        const val ACTION_DISMISS = "com.clauderemote.app.NOTIFICATION_DISMISSED"
         const val EXTRA_SESSION_ID = "sessionId"
         const val EXTRA_NAME = "sessionName"
         const val EXTRA_REPLY = "replyText"

@@ -34,7 +34,8 @@ object Notifications {
 
     /** A session stopped working: tap to open it, or reply right here. */
     fun finished(context: Context, sessionId: String, name: String) {
-        post(context, sessionId, name, "Finished working — tap to open, or reply here")
+        NotedSessions.mark(context, sessionId)
+        post(context, sessionId, name, "Finished working - tap to open, or reply here")
     }
 
     /** The inline reply could not be delivered; the notification stays tappable. */
@@ -42,8 +43,10 @@ object Notifications {
         post(context, sessionId, name, "Reply not sent — tap to open the chat and try there")
     }
 
+    /** Removes the shade notification and its unread bell together. */
     fun cancel(context: Context, sessionId: String) {
         manager(context).cancel(id(sessionId))
+        NotedSessions.clear(context, sessionId)
     }
 
     private fun id(sessionId: String) = sessionId.hashCode()
@@ -56,6 +59,7 @@ object Notifications {
             .setContentText(text)
             .setAutoCancel(true)
             .setContentIntent(openApp(context, sessionId))
+            .setDeleteIntent(dismissed(context, sessionId))
             .addAction(replyAction(context, sessionId, name))
             .build()
         manager(context).notify(id(sessionId), notification)
@@ -84,6 +88,20 @@ object Notifications {
             "Reply",
             pending,
         ).addRemoteInput(input).build()
+    }
+
+    /** A swiped-away notification is no longer an unread session. */
+    private fun dismissed(context: Context, sessionId: String): PendingIntent {
+        val intent = Intent(context, QuickReplyReceiver::class.java).apply {
+            action = QuickReplyReceiver.ACTION_DISMISS
+            putExtra(QuickReplyReceiver.EXTRA_SESSION_ID, sessionId)
+        }
+        return PendingIntent.getBroadcast(
+            context,
+            id(sessionId),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun openApp(context: Context, sessionId: String?): PendingIntent {

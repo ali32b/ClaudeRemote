@@ -67,6 +67,7 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val notifyEnabled by vm.notify.collectAsStateWithLifecycle()
+    val notifyWhileOpen by vm.notifyWhileOpen.collectAsStateWithLifecycle()
     val keepScreenOn by vm.keepScreenOn.collectAsStateWithLifecycle()
     var info by remember { mutableStateOf<PushInfo?>(null) }
     var loading by remember { mutableStateOf(true) }
@@ -128,6 +129,14 @@ fun SettingsScreen(vm: AppViewModel, onBack: () -> Unit) {
                     enabled = notifyEnabled,
                     onToggle = { vm.setNotificationsEnabled(it) },
                 )
+
+                if (notifyEnabled) {
+                    Spacer(Modifier.height(12.dp))
+                    NotifyWhileOpenCard(
+                        enabled = notifyWhileOpen,
+                        onToggle = { vm.setNotifyWhileOpen(it) },
+                    )
+                }
 
                 Spacer(Modifier.height(12.dp))
                 KeepScreenOnCard(
@@ -221,6 +230,21 @@ private fun NotifyCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
                 "background watcher otherwise."
         } else {
             "Off — nothing is delivered while the app is closed."
+        },
+        enabled = enabled,
+        onToggle = onToggle,
+    )
+}
+
+@Composable
+private fun NotifyWhileOpenCard(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    ToggleCard(
+        title = "Notify while open",
+        subtitle = if (enabled) {
+            "On - a finished session notifies you even while the app is open. " +
+                "The chat you are already reading stays quiet."
+        } else {
+            "Off - notifications only arrive while the app is in the background."
         },
         enabled = enabled,
         onToggle = onToggle,

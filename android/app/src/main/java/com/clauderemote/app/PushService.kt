@@ -31,9 +31,6 @@ class PushService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         val prefs = prefs()
         if (!prefs.getBoolean("notify", true)) return
-        // With a screen open the chat is already live; a notification would be
-        // noise. The UI polls while it is visible, and that is the only time.
-        if (AppVisibility.foreground) return
 
         val pairing = prefs.getString("token", null)?.trim().orEmpty()
         if (pairing.isBlank()) return
@@ -45,6 +42,15 @@ class PushService : FirebaseMessagingService() {
 
         val sessionId = payload.optString("sessionId")
         if (sessionId.isBlank()) return
+
+        if (AppVisibility.foreground) {
+            // The option is off by default. When on, every finish is announced
+            // except the chat already on screen - that transcript is the
+            // notification, and a banner over it would only be noise.
+            if (!prefs.getBoolean("notifyWhileOpen", false)) return
+            if (AppVisibility.openSessionId == sessionId) return
+        }
+
         Notifications.finished(
             this,
             sessionId,

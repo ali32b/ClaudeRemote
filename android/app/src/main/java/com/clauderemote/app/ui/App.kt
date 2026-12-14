@@ -57,10 +57,12 @@ fun AppRoot(
             when (event) {
                 Lifecycle.Event.ON_START -> {
                     AppVisibility.foreground = true
+                    AppVisibility.openSessionId = vm.openSessionId
                     vm.setUiVisible(true)
                 }
                 Lifecycle.Event.ON_STOP -> {
                     AppVisibility.foreground = false
+                    AppVisibility.openSessionId = null
                     vm.setUiVisible(false)
                 }
                 else -> Unit
@@ -73,6 +75,7 @@ fun AppRoot(
         // first stop/start cycle.
         AppVisibility.foreground =
             lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        AppVisibility.openSessionId = if (AppVisibility.foreground) vm.openSessionId else null
         if (AppVisibility.foreground) vm.setUiVisible(true)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }

@@ -12,4 +12,13 @@ package com.clauderemote.app
 object AppVisibility {
     @Volatile
     var foreground: Boolean = false
+
+    /**
+     * The chat currently on screen, if any. A finish notification for this
+     * session is redundant while its transcript is already being read, so the
+     * push service stays quiet for exactly this one. Null on the session list
+     * and whenever the app is in the background.
+     */
+    @Volatile
+    var openSessionId: String? = null
 }

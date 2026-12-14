@@ -2,6 +2,7 @@ package com.clauderemote.app
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Log
@@ -197,6 +198,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private val _notify = MutableStateFlow(prefs.getBoolean("notify", true))
     val notify: StateFlow<Boolean> = _notify.asStateFlow()
 
+    // Off by default: a notification while the app is already open is useful
+    // for another session, but it is still a sound and a banner, so the user
+    // chooses it explicitly. It only changes how an FCM finish is handled;
+    // nothing new polls.
+    private val _notifyWhileOpen = MutableStateFlow(prefs.getBoolean("notifyWhileOpen", false))
+    val notifyWhileOpen: StateFlow<Boolean> = _notifyWhileOpen.asStateFlow()
+
+    // Sessions whose last finish notification has not been opened. Read once
+    // on launch, then kept current by a preference listener (no timer).
+    private val _notedSessions = MutableStateFlow(NotedSessions.all(app))
+    val notedSessions: StateFlow<Set<String>> = _notedSessions.asStateFlow()
+
+    private val notedListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == NotedSessions.KEY) {
+            _notedSessions.value = NotedSessions.all(getApplication())
+        }
+    }
+
     // Off by default: keeping the display awake costs battery, so it is only
     // on when the user asks for it, and only while the app window is visible.
     private val _keepScreenOn = MutableStateFlow(prefs.getBoolean("keepScreenOn", false))
@@ -274,6 +293,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
         }
+
+        prefs.registerOnSharedPreferenceChangeListener(notedListener)
+    }
+
+    override fun onCleared() {
+        prefs.unregisterOnSharedPreferenceChangeListener(notedListener)
+        super.onCleared()
     }
 
     private fun activeMachine(): Machine? =
@@ -582,6 +608,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         connectionJob = null
         chatGen += 1
         openSessionId = null
+        AppVisibility.openSessionId = null
         activeRemote = false
         _connected.value = false
         _sessions.value = emptyList()
@@ -766,7 +793,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun adopt(candidate: BridgeClient, url: String, sessions: List<Session>) {
         client = candidate
         activeRemote = !Discovery.isLanUrl(url)
-        _sessions.value = sessions
+        showSessions(sessions)
         _sessionsError.value = null
         _connect.value = _connect.value.copy(error = null, busy = false)
         _connected.value = true
@@ -812,6 +839,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val machine = activeMachine() ?: return
         if (machine.origin == url) return
         updateMachine(machine.copy(origin = url), activate = false)
+    }
+
+    /**
+     * One place for a successful session list. Besides painting it, this drops
+     * bells for sessions that no longer exist, so the small preference set
+     * cannot grow forever. It only writes when something is actually stale.
+     */
+    private fun showSessions(sessions: List<Session>) {
+        _sessions.value = sessions
+        NotedSessions.retain(getApplication(), sessions.mapTo(HashSet()) { it.sessionId })
     }
 
     private fun startSessionPolling() {
@@ -884,7 +921,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // An event from a stream whose machine was switched away
                     // from must not overwrite the new machine's list.
                     if (client !== c) return@streamSessions
-                    _sessions.value = sessions
+                    showSessions(sessions)
                     _sessionsError.value = null
                     _connected.value = true
                 }
@@ -900,7 +937,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             // A machine switch or a disconnect while this request was on the
             // wire must not paint the old machine's list onto the new state.
             if (client !== c) return false
-            _sessions.value = sessions
+            showSessions(sessions)
             _sessionsError.value = null
             _connected.value = true
             return true
@@ -943,7 +980,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 if (!_connected.value) return@launch
                 client = candidate
                 activeRemote = false
-                _sessions.value = sessions
+                showSessions(sessions)
                 _sessionsError.value = null
                 rememberLan(url)
                 break
@@ -1067,9 +1104,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 try {
                     val session = c.createSession(directory, title.trim().take(120).ifBlank { null })
                     if (client === c) {
-                        _sessions.value = listOf(session) + _sessions.value.filterNot {
+                        showSessions(listOf(session) + _sessions.value.filterNot {
                             it.sessionId == session.sessionId
-                        }
+                        })
                         _sessionsError.value = null
                         _connected.value = true
                         created = session
@@ -1101,6 +1138,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         if (enabled && c != null) {
             viewModelScope.launch { PushRegistrar.registerOn(getApplication(), c) }
         }
+    }
+
+    /** Allow finish notifications while an activity is visible. */
+    fun setNotifyWhileOpen(enabled: Boolean) {
+        prefs.edit().putBoolean("notifyWhileOpen", enabled).apply()
+        _notifyWhileOpen.value = enabled
     }
 
     /**
@@ -1153,10 +1196,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openChat(sessionId: String) {
+        // Opening the chat is reading the update: drop its bell and any
+        // notification still sitting in the shade.
+        Notifications.cancel(getApplication(), sessionId)
         // Snapshot the chat being left before its state is overwritten.
         rememberOpenChat()
         chatGen += 1
         openSessionId = sessionId
+        AppVisibility.openSessionId = sessionId
         val cached = chatCache.remove(sessionId)
         if (cached != null) {
             // Paint the recent transcript immediately; the poll below still
@@ -1433,6 +1480,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatJob = null
         openSessionId?.let { chatKicks.remove(it) }
         openSessionId = null
+        AppVisibility.openSessionId = null
         _images.value = emptyMap()
         _refreshing.value = false
     }
