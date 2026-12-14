@@ -37,6 +37,9 @@ class WatchService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var client: BridgeClient? = null
+    // The token this connection was built with. The user can switch machines
+    // in the app while this loop runs; the saved token then changes under it.
+    private var clientToken = ""
     private var lastStatus = mutableMapOf<String, String>()
     private var watchText = ""
 
@@ -86,6 +89,15 @@ class WatchService : Service() {
                 stopSelf()
                 return
             }
+            if (client != null && clientToken != token) {
+                // The app switched computers (or paired again) while this loop
+                // was asleep. The old connection's sessions are not this
+                // phone's anymore, and its statuses must not seed a finish.
+                client = null
+                lastStatus.clear()
+                snapshot = ""
+                resuming = true
+            }
 
             if (AppVisibility.foreground) {
                 resuming = true
@@ -106,6 +118,7 @@ class WatchService : Service() {
                     continue
                 }
                 retryMs = RETRY_MIN_MS
+                clientToken = token
             }
             val active = client ?: continue
             val sessions = runCatching { active.sessions() }.getOrNull()

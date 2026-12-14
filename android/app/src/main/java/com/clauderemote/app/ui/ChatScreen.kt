@@ -34,6 +34,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -143,6 +144,15 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** True when the newest row is composed and fully visible at the viewport end. */
+private fun LazyListState.isAtEnd(): Boolean {
+    val info = layoutInfo
+    if (info.totalItemsCount == 0) return true
+    val last = info.visibleItemsInfo.lastOrNull() ?: return false
+    val end = info.viewportEndOffset - info.afterContentPadding
+    return last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
+}
+
 @Composable
 fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val entries by vm.entries.collectAsStateWithLifecycle()
@@ -189,7 +199,12 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val listState = rememberLazyListState()
     val timeline = remember(entries) { buildTimeline(entries) }
 
-    LaunchedEffect(session.sessionId) { vm.openChat(session.sessionId) }
+    // Normally this chat is being opened; after a configuration change the
+    // view model still has it open, and re-opening would wipe the transcript
+    // it already holds.
+    LaunchedEffect(session.sessionId) {
+        if (vm.openSessionId != session.sessionId) vm.openChat(session.sessionId)
+    }
 
     // Follow new entries only while the reader is at the bottom, the way the
     // Code tab behaves. A drag up disarms the follow; reaching the bottom again
@@ -200,16 +215,18 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val readingHistory by listState.interactionSource.collectIsDraggedAsState()
     var follow by remember { mutableStateOf(true) }
     LaunchedEffect(listState) {
-        snapshotFlow { readingHistory }.collect { dragging -> if (dragging) follow = false }
+        snapshotFlow { readingHistory }.collect { dragging ->
+            if (dragging) {
+                follow = false
+            } else if (listState.isAtEnd()) {
+                // A drag that never left the bottom (a short swipe, a bounce)
+                // disarms the follow without any atEnd change to re-arm it.
+                follow = true
+            }
+        }
     }
     LaunchedEffect(listState) {
-        snapshotFlow {
-            val info = listState.layoutInfo
-            if (info.totalItemsCount == 0) return@snapshotFlow true
-            val last = info.visibleItemsInfo.lastOrNull() ?: return@snapshotFlow false
-            val end = info.viewportEndOffset - info.afterContentPadding
-            last.index == info.totalItemsCount - 1 && last.offset + last.size <= end + 1
-        }.collect { atEnd -> if (atEnd) follow = true }
+        snapshotFlow { listState.isAtEnd() }.collect { atEnd -> if (atEnd) follow = true }
     }
     // Ask for the newest row before the frame that lays it out, not after it:
     // a scrollBy here would run only once the new message has already been
@@ -264,16 +281,20 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
         val text = input.trim()
         val attached = photo
         if (text.isNotEmpty() || attached != null) {
-            vm.send(
+            val sent = vm.send(
                 when {
                     attached == null -> text
                     text.isEmpty() -> "[photo: ${attached.path}]"
                     else -> "$text\n\n[photo: ${attached.path}]"
                 }
             )
-            input = ""
-            photo = null
-            photoError = null
+            // Nothing left the phone: keep the text and the photo so the
+            // reader can retry once the bridge is back.
+            if (sent) {
+                input = ""
+                photo = null
+                photoError = null
+            }
         }
     }
 

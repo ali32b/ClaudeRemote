@@ -35,7 +35,10 @@ export function finishedSince(previous, sessions) {
   if (!previous) return [];
   const done = [];
   for (const session of sessions) {
-    if (previous.get(session.sessionId) === 'busy' && session.status === 'idle') done.push(session);
+    const status = session.status ?? 'idle';
+    // A tab that releases or closes its engine while working comes back as
+    // the synthesized "paused" row; that is a finish for the phone too.
+    if (previous.get(session.sessionId) === 'busy' && status !== 'busy') done.push(session);
   }
   return done;
 }

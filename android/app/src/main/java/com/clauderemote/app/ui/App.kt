@@ -79,11 +79,27 @@ fun AppRoot(
 
     // Pairing is the one-time gate. Once paired, the sessions screen stays up
     // and the connection appears and recovers on its own behind it.
+    // The chat the view model still has open comes back after a configuration
+    // change: its entries live in the view model, so rebuilding this screen
+    // must not drop to the list while a hidden chat loop keeps polling.
     var route by remember {
-        mutableStateOf<Route>(if (connectState.paired) Route.Sessions else Route.Connect)
+        mutableStateOf<Route>(
+            when {
+                !connectState.paired -> Route.Connect
+                else -> vm.openSessionId
+                    ?.let { id -> sessions.firstOrNull { it.sessionId == id } }
+                    ?.let { Route.Chat(it) }
+                    ?: Route.Sessions
+            }
+        )
     }
 
+    // Pairing flips this; a fresh composition after a configuration change
+    // starts at the current value and must not overwrite the restored chat.
+    var wasPaired by remember { mutableStateOf(connectState.paired) }
     LaunchedEffect(connectState.paired) {
+        if (connectState.paired == wasPaired) return@LaunchedEffect
+        wasPaired = connectState.paired
         route = if (connectState.paired) Route.Sessions else Route.Connect
     }
 
@@ -120,7 +136,16 @@ fun AppRoot(
     BackHandler(
         enabled = route is Route.Chat || route is Route.AddMachine || route is Route.Settings
     ) {
-        if (route is Route.Chat) closeChat() else route = Route.Sessions
+        when {
+            route is Route.Chat -> closeChat()
+            route is Route.AddMachine -> {
+                // Backing out of the Add screen must restore the live
+                // computer's token that the blank form replaced.
+                vm.cancelAddingComputer()
+                route = Route.Sessions
+            }
+            else -> route = Route.Sessions
+        }
     }
 
     // FCM is the battery-free path: Google Play Services wakes the app only
@@ -166,7 +191,10 @@ fun AppRoot(
             Route.AddMachine -> ConnectScreen(
                 vm = vm,
                 adding = true,
-                onBack = { route = Route.Sessions },
+                onBack = {
+                    vm.cancelAddingComputer()
+                    route = Route.Sessions
+                },
             )
             Route.Sessions -> SessionsScreen(
                 vm = vm,
@@ -180,7 +208,10 @@ fun AppRoot(
             Route.Settings -> SettingsScreen(vm, onBack = { route = Route.Sessions })
             is Route.Chat -> ChatScreen(
                 vm = vm,
-                session = current.session,
+                // The list's copy, so the header's working state keeps up;
+                // the route only remembers which chat is open.
+                session = sessions.firstOrNull { it.sessionId == current.session.sessionId }
+                    ?: current.session,
                 onBack = closeChat,
             )
         }

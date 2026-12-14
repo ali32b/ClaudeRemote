@@ -21,6 +21,7 @@ import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.PushInfo
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -192,7 +193,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var offset = 0L
     private var beforeOffset = -1L
     private var loadingOlder = false
-    private var openSessionId: String? = null
+    /** The chat this view model is polling, if any; the screen reads it back. */
+    var openSessionId: String? = null
+        private set
+    // Bumped whenever the open chat is left or replaced. A request that was
+    // already on the wire when that happened belongs to the old chat and must
+    // not fold its page into the new one — even when the session id matches
+    // (back, then straight back into the same chat).
+    private var chatGen = 0
     private var activeRemote = false
     private var lastResolveAt = 0L
     private var lastScanAt = 0L
@@ -263,6 +271,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             busy = false,
             error = null,
         )
+    }
+
+    /**
+     * Leaving the Add screen without pairing. The blank token in the form
+     * belongs to the computer being added; the live connection goes back to
+     * the active machine's own token so it can reconnect without a restart.
+     */
+    fun cancelAddingComputer() {
+        val state = _connect.value
+        if (!state.paired) return
+        val machine = activeMachine() ?: return
+        if (state.token.trim() == machine.token) return
+        _connect.value = state.copy(
+            token = machine.token,
+            duckName = machine.duckName,
+            busy = false,
+            error = null,
+        )
+        if (!_connected.value) retryConnectionNow()
     }
 
     /**
@@ -511,6 +538,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         streamJob?.cancel()
         client = null
         connectionJob = null
+        chatGen += 1
         openSessionId = null
         activeRemote = false
         _connected.value = false
@@ -532,6 +560,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun startConnectionLoop() {
         if (connectionJob?.isActive == true) return
+        // While the screen is away the background watcher owns connectivity;
+        // a reconnect loop here would only hold the radio awake for nothing.
+        if (!uiVisible) return
         // A fresh loop may be chasing a different machine; let it sweep once
         // right away instead of inheriting the previous loop's cooldown.
         lastScanAt = 0
@@ -567,7 +598,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun attemptConnection(): Attempt {
         val state = _connect.value
-        val token = state.token.trim()
+        // The "Add a computer" form clears the token field while it is open;
+        // the live connection still belongs to the active machine.
+        val token = state.token.trim().ifBlank { activeMachine()?.token.orEmpty() }
         if (token.isBlank()) return Attempt.Unpaired
         var rejected = false
         // LAN addresses cannot answer over cellular; trying them there is only
@@ -705,6 +738,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // notifications on, this connection then carries the phone's FCM
         // token; from then on the bridge pushes finishes and nothing polls.
         viewModelScope.launch {
+            // A switch or disconnect while this was queued must not configure
+            // push for a client that is no longer the live one.
+            if (client !== candidate) return@launch
             syncPushConfig(candidate)
             if (_notify.value) PushRegistrar.registerOn(getApplication<Application>(), candidate)
         }
@@ -801,6 +837,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             .trySend(Unit)
                     },
                 ) { sessions ->
+                    // An event from a stream whose machine was switched away
+                    // from must not overwrite the new machine's list.
+                    if (client !== c) return@streamSessions
                     _sessions.value = sessions
                     _sessionsError.value = null
                     _connected.value = true
@@ -812,22 +851,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** One session-list look; false means it failed and the caller should check the stream. */
     suspend fun refreshSessions(): Boolean {
         val c = client ?: return false
-        return runCatching { c.sessions() }
-            .onSuccess {
-                _sessions.value = it
-                _sessionsError.value = null
-                _connected.value = true
+        try {
+            val sessions = c.sessions()
+            // A machine switch or a disconnect while this request was on the
+            // wire must not paint the old machine's list onto the new state.
+            if (client !== c) return false
+            _sessions.value = sessions
+            _sessionsError.value = null
+            _connected.value = true
+            return true
+        } catch (err: Throwable) {
+            // Cancellation means the screen went away, not that the bridge
+            // died; reporting it as a failure would trip the reconnect path.
+            if (err is CancellationException) throw err
+            if (client !== c) return false
+            // While the live stream is healthy it is the source of truth; one
+            // failed safety poll must not take the screen down.
+            if (streamJob?.isActive != true) {
+                _connected.value = false
+                _sessionsError.value = "Waiting for your bridge…"
+                startConnectionLoop()
             }
-            .onFailure {
-                // While the live stream is healthy it is the source of truth;
-                // one failed safety poll must not take the screen down.
-                if (streamJob?.isActive != true) {
-                    _connected.value = false
-                    _sessionsError.value = "Waiting for your bridge…"
-                    startConnectionLoop()
-                }
-            }
-            .isSuccess
+            return false
+        }
     }
 
     /**
@@ -930,6 +976,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun setNotificationsEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("notify", enabled).apply()
         _notify.value = enabled
+        // Turning notifications on now should start pushes now, over the live
+        // connection, rather than waiting for the next reconnect.
+        val c = client
+        if (enabled && c != null) {
+            viewModelScope.launch { PushRegistrar.registerOn(getApplication(), c) }
+        }
     }
 
     /**
@@ -957,6 +1009,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openChat(sessionId: String) {
+        chatGen += 1
         openSessionId = sessionId
         _entries.value = emptyList()
         openEntryKeys.clear()
@@ -970,6 +1023,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         offset = -1
         beforeOffset = -1
         loadingOlder = false
+        _refreshing.value = false
         _sendError.value = null
         _sendNotice.value = null
         startChatPolling(sessionId)
@@ -982,7 +1036,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
      */
     private fun startChatPolling(sessionId: String) {
         chatJob?.cancel()
-        if (!uiVisible) return
+        // A stale caller (a slow send or manual refresh whose chat has since
+        // been left) must not restart a loop for a chat nothing is showing.
+        if (!uiVisible || openSessionId != sessionId) return
         chatJob = viewModelScope.launch {
             var quietMs = CHAT_POLL_FAST_MS
             var failures = 0
@@ -1002,6 +1058,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     continue
                 }
                 failures = 0
+                if (pull == Pull.Reset || pull == Pull.More) {
+                    // The page ended mid-transcript — a shrunken/replaced
+                    // transcript just reset the cursor, or a backlog longer
+                    // than one page is still waiting. Fetch the next piece
+                    // right away instead of waiting for an event that may
+                    // never come (a finished run wakes no one).
+                    continue
+                }
                 val fresh = pull == Pull.Fresh
                 if (streamJob?.isActive == true) {
                     // The bridge watches this transcript itself and announces
@@ -1031,20 +1095,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** One transcript page's outcome, for the poll loop and manual refresh. */
-    private enum class Pull { Failed, Quiet, Fresh }
+    private enum class Pull { Failed, Quiet, Fresh, Reset, More }
 
     /** Fetches the next page for the open chat and folds it into [entries]. */
     private suspend fun pullTranscript(sessionId: String): Pull {
         val c = client ?: return Pull.Failed
+        val gen = chatGen
+        if (openSessionId != sessionId) return Pull.Failed
         var fresh = false
+        var reset = false
+        var more = false
         val ok = runCatching { c.transcript(sessionId, offset) }
             .onSuccess { page ->
+                // The reader may have left or swapped chats while this page
+                // was on the wire; a stale page must never touch the next
+                // chat's entries or its cursor.
+                if (gen != chatGen || openSessionId != sessionId) return@onSuccess
                 if (page.nextOffset < offset) {
                     offset = 0
                     _entries.value = emptyList()
                     openEntryKeys.clear()
                     openEntryIndex.clear()
-                    fresh = true
+                    reset = true
                 } else {
                     if (page.entries.isNotEmpty()) {
                         val current = _entries.value
@@ -1075,16 +1147,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                     offset = page.nextOffset
+                    more = page.more
                 }
                 if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
                 page.plan?.let { _plan.value = it }
                 page.inbound?.let { _inbound.value = it }
                 // The bridge answered: an empty transcript now really is empty.
-                if (openSessionId == sessionId) _chatLoaded.value = true
+                _chatLoaded.value = true
             }
             .isSuccess
         return when {
             !ok -> Pull.Failed
+            reset -> Pull.Reset
+            more -> Pull.More
             fresh -> Pull.Fresh
             else -> Pull.Quiet
         }
@@ -1102,12 +1177,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _refreshing.value = true
         chatJob?.cancel()
         chatJob = null
+        val gen = chatGen
         viewModelScope.launch {
             try {
                 if (client != null) {
-                    if (pullTranscript(sessionId) == Pull.Failed &&
-                        streamJob?.isActive != true
-                    ) {
+                    val pull = pullTranscript(sessionId)
+                    // The chat was left while this request was in flight;
+                    // its outcome belongs to a chat nothing is showing now.
+                    if (gen != chatGen) return@launch
+                    if (pull == Pull.Failed && streamJob?.isActive != true) {
                         _connected.value = false
                         _sessionsError.value = "Waiting for your bridge…"
                         startConnectionLoop()
@@ -1117,7 +1195,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
             } finally {
-                _refreshing.value = false
+                if (gen == chatGen) _refreshing.value = false
             }
         }
     }
@@ -1155,10 +1233,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val cursor = beforeOffset
         if (loadingOlder || cursor <= 0) return
         loadingOlder = true
+        val gen = chatGen
         viewModelScope.launch {
             runCatching { c.transcript(sessionId, offset = 0, before = cursor) }
                 .onSuccess { page ->
-                    if (openSessionId != sessionId) return@onSuccess
+                    // Reopening the same chat (or leaving it) while this page
+                    // was in flight resets the list; the stale page would
+                    // otherwise prepend itself into a fresh transcript with a
+                    // gap the reader can never fetch across.
+                    if (gen != chatGen || openSessionId != sessionId) return@onSuccess
                     val older = page.entries.filter { openEntryKeys.add(entryKey(it)) }
                     if (older.isNotEmpty()) {
                         _entries.value = older + _entries.value
@@ -1171,16 +1254,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     beforeOffset = if (page.beforeOffset >= 0) page.beforeOffset else 0
                 }
-            loadingOlder = false
+            if (gen == chatGen) loadingOlder = false
         }
     }
 
     fun closeChat() {
+        chatGen += 1
         chatJob?.cancel()
         chatJob = null
         openSessionId?.let { chatKicks.remove(it) }
         openSessionId = null
         _images.value = emptyMap()
+        _refreshing.value = false
     }
 
     /**
@@ -1224,15 +1309,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return images.filterKeys { it !in drop }
     }
 
-    fun send(text: String) {
-        val c = client ?: return
-        val sessionId = openSessionId ?: return
-        if (text.isBlank()) return
+    /**
+     * Sends a prompt to the open chat. False means nothing was sent — the
+     * caller keeps the typed text (and any attached photo) instead of losing
+     * it to a message that never left the phone.
+     */
+    fun send(text: String): Boolean {
+        val c = client ?: run {
+            _sendError.value = "Not connected to the bridge"
+            return false
+        }
+        val sessionId = openSessionId ?: return false
+        if (text.isBlank()) return false
         _sendError.value = null
         _sendNotice.value = null
+        val gen = chatGen
         viewModelScope.launch {
             runCatching { c.send(sessionId, text.trim()) }
                 .onSuccess { result ->
+                    // The chat was left while the request was on the wire; its
+                    // notice belongs to the chat that sent it, not this one.
+                    if (gen != chatGen) return@onSuccess
                     result.inbound?.let { _inbound.value = it }
                     // Claude Code may keep a peer message for review instead of
                     // delivering it; say which happened, so a prompt never
@@ -1251,7 +1348,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
                         delay(if (held) 20_000 else 8_000)
-                        _sendNotice.value = null
+                        if (gen == chatGen) _sendNotice.value = null
                     }
                     // A sent prompt starts a turn. Poll fast now instead of
                     // waiting out an idle backoff on the current session.
@@ -1260,8 +1357,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         startChatPolling(sessionId)
                     }
                 }
-                .onFailure { _sendError.value = it.message ?: "Send failed" }
+                .onFailure { if (gen == chatGen) _sendError.value = it.message ?: "Send failed" }
         }
+        return true
     }
 
     /**
@@ -1283,9 +1381,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         val sessionId = openSessionId
         _sendError.value = null
+        val gen = chatGen
         viewModelScope.launch {
             runCatching { c.enablePeerInbound(sessionId) }
                 .onSuccess { policy ->
+                    // A leave-and-return while the write was on the wire must
+                    // not paint the old chat's answer onto the new one.
+                    if (gen != chatGen) return@onSuccess
                     if (policy != null) _inbound.value = policy
                     val on = policy?.autoDelivery == true
                     _sendNotice.value = SendNotice(
@@ -1299,10 +1401,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
                         delay(12_000)
-                        _sendNotice.value = null
+                        if (gen == chatGen) _sendNotice.value = null
                     }
                 }
-                .onFailure { _sendError.value = it.message ?: "Could not enable auto-delivery" }
+                .onFailure { if (gen == chatGen) _sendError.value = it.message ?: "Could not enable auto-delivery" }
         }
     }
 

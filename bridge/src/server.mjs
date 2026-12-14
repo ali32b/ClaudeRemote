@@ -963,8 +963,15 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
 
       if (req.method === 'GET' && action === null) {
+        // The list route strips the internal transcript path; this one shares
+        // the same rows (a paused session carries `file`), so strip it here
+        // too instead of sending an absolute path to the phone.
+        const { file: _internalFile, ...publicSession } = session;
         sendJson(res, 200, {
-          session: { ...session, inbound: opencodeId || ended ? null : inboundFor(session) },
+          session: {
+            ...publicSession,
+            inbound: opencodeId || ended ? null : inboundFor(session),
+          },
         });
         return;
       }
@@ -1034,14 +1041,23 @@ there again, or restart the bridge.</p></main></body></html>`);
           });
           return;
         }
-        const { entries, nextOffset, size, mode } = readFrom(file, Number.isFinite(offset) ? offset : 0);
+        const { entries, ends, nextOffset, size, mode } = readFrom(
+          file,
+          Number.isFinite(offset) ? offset : 0,
+        );
         notePlans(sessionId, entries);
         noteTurns(sessionId, entries);
         noteMode(sessionId, mode);
-        const sliced = entries.length > limit ? entries.slice(-limit) : entries;
+        // A backlog can be longer than one page — the phone does not pull while
+        // its screen is off. Send it from the oldest end, with the cursor
+        // stopping at the last delivered entry: slicing the newest page and
+        // jumping the cursor to EOF silently dropped everything in between.
+        const truncated = entries.length > limit;
+        const sliced = truncated ? entries.slice(0, limit) : entries;
         sendJson(res, 200, {
           entries: hideTurnCalls(sessionId, hidePlanCalls(sessionId, sliced)),
-          nextOffset,
+          nextOffset: truncated ? ends[limit - 1] : nextOffset,
+          more: truncated,
           size,
           plan: plans.get(sessionId) ?? null,
           inbound: inboundFor(session),
@@ -1162,7 +1178,22 @@ there again, or restart the bridge.</p></main></body></html>`);
       sendJson(res, 405, { error: 'method not allowed' });
     } catch (err) {
       const code = err?.statusCode ?? 500;
-      sendJson(res, code, { error: code === 500 ? 'internal error' : String(err.message ?? err) });
+      if (res.headersSent) {
+        // The failure came after a response had begun — the event stream
+        // writes its headers before its first snapshot. A second writeHead
+        // here would throw inside this catch and, with no process-level
+        // handler, take the whole bridge down. Close the socket instead; the
+        // phone reconnects on its own.
+        try {
+          res.end();
+        } catch {
+          /* already gone */
+        }
+      } else {
+        sendJson(res, code, {
+          error: code === 500 ? 'internal error' : String(err.message ?? err),
+        });
+      }
       if (code === 500) log.error('[bridge] unhandled:', err);
     }
   });
@@ -1216,12 +1247,23 @@ there again, or restart the bridge.</p></main></body></html>`);
           if (followPlans(s.sessionId, file, size)) seedBudget -= 1;
         }
       }
-      // Sessions end; their marks would otherwise accumulate for the process'
-      // lifetime.
-      if (chatMarks.size > sessions.length) {
-        const live = new Set(sessions.map((s) => s.sessionId));
-        for (const id of chatMarks.keys()) {
-          if (!live.has(id)) chatMarks.delete(id);
+      // Sessions end; everything derived from them would otherwise accumulate
+      // for the process' lifetime.
+      const live = new Set(sessions.map((s) => s.sessionId));
+      for (const map of [
+        chatMarks,
+        plans,
+        planCallIds,
+        planApplied,
+        planCursors,
+        turnResultIds,
+        turnHiddenIds,
+        turnErrorIds,
+        sessionModes,
+      ]) {
+        if (map.size <= live.size) continue;
+        for (const id of map.keys()) {
+          if (!live.has(id)) map.delete(id);
         }
       }
       // One look per second is also exactly what push needs: a busy → idle

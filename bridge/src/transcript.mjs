@@ -568,6 +568,12 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
       text = '';
     }
   }
+  // A writer that is appending the newest record leaves a line without its
+  // newline. Serving it would be half a record, and pointing the cursor at the
+  // file end would later start readFrom() in the middle of that line and skip
+  // the finished record for good. So the cursor stops in front of it and the
+  // next incremental read picks the whole line up.
+  const cleanEnd = text.endsWith('\n');
   const lines = text.split('\n');
   if (lines.length && lines[lines.length - 1] === '') lines.pop();
 
@@ -578,7 +584,10 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
 
   const entries = [];
   let mode = null;
+  let nextOffset = size;
+  let lastParsed = false;
   for (const line of kept) {
+    lastParsed = false;
     if (!line.trim()) continue;
     try {
       const raw = JSON.parse(line);
@@ -586,14 +595,23 @@ export function readTail(file, limit = 200, maxBytes = 8 * 1024 * 1024) {
       // the newest one is the session's current class.
       if (typeof raw.permissionMode === 'string') mode = raw.permissionMode;
       const e = compact(raw);
-      if (e) entries.push(e);
+      if (e) {
+        entries.push(e);
+        lastParsed = true;
+      }
     } catch {
       /* skip malformed line */
     }
   }
+  if (!cleanEnd && kept.length && !lastParsed) {
+    // The last kept line is still being written and did not parse. Do not
+    // claim the file end as the cursor: the completed record must still be
+    // read by the next incremental pull.
+    nextOffset = size - Buffer.byteLength(kept[kept.length - 1], 'utf8');
+  }
   // startOffset points at the first byte of the oldest kept entry, so a client
   // can page backwards from it.
-  return { entries, nextOffset: size, size, startOffset: startOffset + droppedBytes, mode };
+  return { entries, nextOffset, size, startOffset: startOffset + droppedBytes, mode };
 }
 
 /**
@@ -709,17 +727,26 @@ export function readFrom(file, offset = 0) {
   const consumed = Buffer.byteLength(text.slice(0, lastNl + 1), 'utf8');
 
   const entries = [];
+  // The byte just past each entry's line, so a caller that can only send part
+  // of this backlog can still hand the client an honest cursor: everything
+  // before it has been delivered, nothing after it was skipped.
+  const ends = [];
   let mode = null;
+  let pos = start;
   for (const line of complete.split('\n')) {
+    pos += Buffer.byteLength(line, 'utf8') + 1;
     if (!line.trim()) continue;
     try {
       const raw = JSON.parse(line);
       if (typeof raw.permissionMode === 'string') mode = raw.permissionMode;
       const e = compact(raw);
-      if (e) entries.push(e);
+      if (e) {
+        entries.push(e);
+        ends.push(pos);
+      }
     } catch {
       /* skip malformed line */
     }
   }
-  return { entries, nextOffset: start + consumed, size: stat.size, mode };
+  return { entries, ends, nextOffset: start + consumed, size: stat.size, mode };
 }

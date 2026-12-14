@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
+import { createOpencode } from '../src/opencode.mjs';
 
 /**
  * The OpenCode half of the bridge, tested against a mock of OpenCode's local
@@ -358,23 +359,37 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(res.json.nextOffset, 5);
   });
 
-  await t.test('a busy run keeps its growing message off the phone', async () => {
+  await t.test('a busy run reaches the phone and refreshes in place', async () => {
     mock.state.busy = true;
     await delay(1700);
     let res = await request(app, 'GET', '/api/sessions');
     assert.equal(res.json.sessions.find((s) => s.sessionId === shortId).status, 'busy');
 
+    // Opening at the live end serves the in-flight assistant message like any
+    // other: the phone follows the run instead of freezing until it ends.
     res = await request(app, 'GET', `${trace(shortId)}?offset=-1&limit=200`);
     assert.equal(res.status, 200);
-    assert.equal(res.json.entries.length, 3, 'the in-flight assistant turn is held back');
-    assert.equal(res.json.entries[2].uuid, 'u2');
+    assert.equal(res.json.entries.length, 4);
+    assert.equal(res.json.entries[3].uuid, 'a2');
+    assert.equal(res.json.nextOffset, 4);
 
+    // A reader already at the end is handed the newest assistant message once
+    // more with the same cursor, so the app replaces that row in place.
+    res = await request(app, 'GET', `${trace(shortId)}?offset=4&limit=200`);
+    assert.equal(res.status, 200);
+    assert.equal(res.json.entries.length, 1);
+    assert.equal(res.json.entries[0].uuid, 'a2');
+    assert.equal(res.json.nextOffset, 4, 'the repeated row never shifts pagination');
+    assert.equal(res.json.more, false);
+
+    // Once the run ends the same pull carries the finished message.
     mock.state.busy = false;
     await delay(1700);
-    res = await request(app, 'GET', `${trace(shortId)}?offset=3&limit=200`);
+    res = await request(app, 'GET', `${trace(shortId)}?offset=4&limit=200`);
     assert.equal(res.status, 200);
-    assert.equal(res.json.entries.length, 1, 'the finished turn arrives whole');
+    assert.equal(res.json.entries.length, 1);
     assert.equal(res.json.entries[0].uuid, 'a2');
+    assert.equal(res.json.nextOffset, 4);
     assert.deepEqual(
       res.json.entries[0].blocks.map((b) => b.type),
       ['thinking', 'text'],
@@ -398,4 +413,71 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(res.status, 404);
     assert.match(res.json.error, /no such live session/);
   });
+});
+
+test('a failed first look does not cache an empty list as fresh', async () => {
+  // A service that hiccups while the bridge starts must not read as "no
+  // sessions" for the cache window: every OpenCode chat on the phone would
+  // 404 for it even after the service is back.
+  let failNext = true;
+  let listCalls = 0;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const json = (code, body) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/api/info') {
+      json(200, { version: 'test', pid: 1 });
+      return;
+    }
+    if (url.pathname === '/api/session') {
+      listCalls += 1;
+      if (failNext) {
+        failNext = false;
+        json(500, { error: 'still starting' });
+        return;
+      }
+      json(200, {
+        data: [
+          {
+            id: 'ses_one',
+            title: 'One',
+            location: { directory: 'C:/work/one' },
+            time: { created: BASE, updated: BASE, busy: 0, idle: BASE },
+          },
+        ],
+        cursor: { next: null },
+      });
+      return;
+    }
+    json(404, { error: 'not found' });
+  });
+  const url = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+  });
+  const stateDir = tempDir();
+  try {
+    const oc = createOpencode(
+      {
+        opencodeUrl: url,
+        opencodePassword: PASSWORD,
+        opencodeServiceFile: path.join(stateDir, 'no-service.json'),
+      },
+      quietLog(),
+    );
+    const first = await oc.listSessions();
+    assert.deepEqual(first, [], 'the hiccup hands back an empty list once');
+    const second = await oc.listSessions();
+    assert.deepEqual(
+      second.map((s) => s.sessionId),
+      ['opencode:ses_one'],
+      'the next look retries instead of serving the cached empty list',
+    );
+    assert.equal(listCalls, 2);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
 });

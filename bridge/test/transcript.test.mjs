@@ -413,3 +413,56 @@ test('tool calls keep the human description for labels', () => {
   assert.equal(blocks[0].desc, 'Building the debug APK');
   assert.equal(blocks[0].text, 'gradle assembleDebug');
 });
+
+test('a half-written newest record is left for the next read', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-partial-'));
+  const file = path.join(dir, 'session.jsonl');
+  const done = [
+    JSON.stringify({ uuid: 'u1', type: 'user', message: { content: [{ type: 'text', text: 'one' }] } }),
+    JSON.stringify({ uuid: 'u2', type: 'assistant', message: { content: [{ type: 'text', text: 'two' }] } }),
+  ];
+  const growing = JSON.stringify({
+    uuid: 'u3',
+    type: 'assistant',
+    message: { content: [{ type: 'text', text: 'the third record' }] },
+  });
+  const complete = `${done.join('\n')}\n`;
+  fs.writeFileSync(file, complete + growing.slice(0, 20));
+
+  const tail = readTail(file, 10);
+  assert.deepEqual(tail.entries.map((e) => e.uuid), ['u1', 'u2'], 'the partial line is not served');
+  assert.equal(tail.nextOffset, Buffer.byteLength(complete, 'utf8'), 'the cursor stops before it');
+
+  // The writer finishes the record; the next incremental read must pick up the
+  // whole line, not start in its middle.
+  fs.appendFileSync(file, `${growing.slice(20)}\n`);
+  const next = readFrom(file, tail.nextOffset);
+  assert.deepEqual(next.entries.map((e) => e.uuid), ['u3']);
+  assert.equal(next.entries[0].text, 'the third record');
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('a truncated backlog reports the cursor of its last delivered entry', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cr-tx-backlog-'));
+  const file = path.join(dir, 'session.jsonl');
+  const lines = Array.from({ length: 6 }, (_, i) =>
+    JSON.stringify({
+      uuid: `u${i}`,
+      type: 'user',
+      message: { content: [{ type: 'text', text: `m${i}` }] },
+    }),
+  );
+  fs.writeFileSync(file, `${lines.join('\n')}\n`);
+
+  const all = readFrom(file, 0);
+  assert.equal(all.entries.length, 6);
+  assert.equal(all.ends.length, 6);
+  // A caller that can only send the first four hands the client ends[3] and
+  // nothing between the fourth record and EOF is ever skipped.
+  assert.equal(all.ends[3], Buffer.byteLength(`${lines.slice(0, 4).join('\n')}\n`, 'utf8'));
+  const rest = readFrom(file, all.ends[3]);
+  assert.deepEqual(rest.entries.map((e) => e.uuid), ['u4', 'u5']);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});

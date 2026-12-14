@@ -313,6 +313,8 @@ class BridgeClient(baseUrl: String, private val token: String) {
         /** Byte cursor for the page before this one; -1 when the server sent none. */
         val beforeOffset: Long = -1,
         val inbound: InboundPolicy? = null,
+        /** True when the bridge withheld entries past this page's limit. */
+        val more: Boolean = false,
     )
 
     private fun optText(o: JSONObject, key: String): String? {
@@ -490,6 +492,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
             plan = parsePlan(o.optJSONObject("plan")),
             beforeOffset = if (o.has("beforeOffset")) o.optLong("beforeOffset", -1) else -1,
             inbound = parseInbound(o.optJSONObject("inbound")),
+            more = o.optBoolean("more", false),
         )
     }
 

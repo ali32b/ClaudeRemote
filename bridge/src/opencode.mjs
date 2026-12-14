@@ -466,6 +466,9 @@ export function createOpencode(config = {}, log = console) {
   let failedAt = 0;
   let announced = false;
   const sessions = { at: 0, list: [] };
+  // Whether the service has ever answered with a list. A failure before that
+  // must not be cached as a fresh empty answer.
+  let listed = false;
   const messages = new Map(); // id -> { at, data }
   const marks = new Map(); // session id -> time.updated
   const pendingChats = new Set();
@@ -667,39 +670,55 @@ export function createOpencode(config = {}, log = console) {
   }
 
   async function refresh(maxAge = LIST_TTL_MS) {
-    if (Date.now() - sessions.at < maxAge && sessions.list.length) return sessions.list;
+    // An empty list is a real answer from the service and is cached like any
+    // other; asking again every tick would be a tight poll of the service.
+    if (Date.now() - sessions.at < maxAge) return sessions.list;
     let page;
     try {
       page = await api('GET', '/api/session?limit=50&order=desc&archived=false');
     } catch (err) {
-      sessions.at = Date.now();
-      sessions.list = [];
+      // Keep the last good list: one timeout must not drop every OpenCode row
+      // from the phone's list or 404 a chat that is still open on it. A
+      // service that has never answered is different — stamping its empty
+      // list as fresh would turn one hiccup at startup into "no such live
+      // session" for every OpenCode request in the cache window.
+      if (listed) sessions.at = Date.now();
       throw err;
     }
     const items = Array.isArray(page?.data) ? page.data : [];
-    for (const item of items.slice(0, 50)) {
+    const recent = items.slice(0, 50);
+    // Ask each busy session for its newest message at once. Awaiting them one
+    // by one let a slow /message stall the whole watcher tick for seconds per
+    // session.
+    const checks = recent.map(async (item) => {
       const id = String(item?.id ?? '');
       const updated = num(item?.time?.updated);
       const busyAt = num(item?.time?.busy);
       const idleAt = num(item?.time?.idle);
       const busy = busyAt > 0 && busyAt > idleAt;
-      let mark;
-      if (busy) {
-        try {
-          mark = `${updated}:${await busySignature(id)}`;
-        } catch {
-          // The service hiccupped; keep the last mark and look again next tick.
-          continue;
-        }
-      } else {
-        mark = String(updated);
+      if (!busy) return { id, mark: String(updated) };
+      try {
+        return { id, mark: `${updated}:${await busySignature(id)}` };
+      } catch {
+        // The service hiccupped; keep the last mark and look again next tick.
+        return null;
       }
-      const prev = marks.get(id);
-      if (prev !== undefined && mark !== prev) pendingChats.add(`opencode:${id}`);
-      marks.set(id, mark);
+    });
+    for (const check of await Promise.all(checks)) {
+      if (!check) continue;
+      const prev = marks.get(check.id);
+      if (prev !== undefined && check.mark !== prev) pendingChats.add(`opencode:${check.id}`);
+      marks.set(check.id, check.mark);
+    }
+    // Sessions end; their marks would otherwise accumulate for the life of
+    // the process.
+    if (marks.size) {
+      const live = new Set(items.map((item) => String(item?.id ?? '')));
+      for (const id of marks.keys()) if (!live.has(id)) marks.delete(id);
     }
     sessions.at = Date.now();
     sessions.list = items.slice(0, MAX_SESSIONS).map(toPublic);
+    listed = true;
     return sessions.list;
   }
 
@@ -707,7 +726,8 @@ export function createOpencode(config = {}, log = console) {
     try {
       return await refresh();
     } catch {
-      return [];
+      // The last good list still describes what the phone is looking at.
+      return sessions.list;
     }
   }
 
@@ -809,6 +829,9 @@ export function createOpencode(config = {}, log = console) {
     const from = Math.max(0, Math.min(Math.trunc(offset) || 0, total));
     const page = entries.slice(from, from + cap);
     const nextOffset = from + page.length;
+    // More entries are waiting behind this page; the phone pulls again right
+    // away instead of waiting for the next chat event to finish catching up.
+    const more = nextOffset < total;
     // A reader that is up to date is sent the newest assistant message once
     // more. While the run is in flight that message keeps growing — text,
     // tool calls, their results — and the app replaces it in place on every
@@ -828,6 +851,7 @@ export function createOpencode(config = {}, log = console) {
       nextOffset,
       beforeOffset: -1,
       size: total,
+      more,
       plan: null,
       inbound: null,
     };
