@@ -22,8 +22,8 @@ android {
         applicationId = "com.clauderemote.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 10
-        versionName = "0.6.4"
+        versionCode = 11
+        versionName = "0.6.5"
     }
 
     signingConfigs {
