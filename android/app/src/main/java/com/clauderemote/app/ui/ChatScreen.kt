@@ -402,7 +402,7 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                         when (row) {
                             is TimelineRow.Message -> MessageRow(
                                 row,
-                                openCode = session.kind == "opencode",
+                                kind = session.kind,
                             )
                             is TimelineRow.Activity -> {
                                 val liveRun = index == timeline.lastIndex && session.status == "busy"
@@ -2628,7 +2628,7 @@ private fun parseTimestamp(iso: String?): Long? {
 }
 
 @Composable
-private fun MessageRow(row: TimelineRow.Message, openCode: Boolean = false) {
+private fun MessageRow(row: TimelineRow.Message, kind: String = "claude") {
     val isUser = row.role == "user"
     // Cross-session messages arrive wrapped in Claude Code's safety note. The
     // "Session message / via bridge" label already says where they came from,
@@ -2645,7 +2645,8 @@ private fun MessageRow(row: TimelineRow.Message, openCode: Boolean = false) {
                     isUser && row.isMeta -> "Session message"
                     isUser -> "You"
                     row.role == "system" -> "System"
-                    openCode -> "OpenCode"
+                    kind == "opencode" -> "OpenCode"
+                    kind == "codex" -> "Codex"
                     else -> "Claude"
                 },
                 style = MaterialTheme.typography.labelMedium,

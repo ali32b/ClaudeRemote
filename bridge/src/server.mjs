@@ -26,6 +26,9 @@ import { peerInboundPolicy, setUserPeerInbound } from './policy.mjs';
 import { deriveKeys, verifyAuthHeader, seal, open, aadFor } from './secure.mjs';
 import { createPush } from './push.mjs';
 import { createOpencode } from './opencode.mjs';
+import { createCodex } from './codex.mjs';
+import { createLauncher } from './newsession.mjs';
+import { browseFolder } from './folders.mjs';
 import { localHttpUrls } from './rendezvous.mjs';
 import { pngQr } from './qr.mjs';
 
@@ -195,7 +198,7 @@ same Wi-Fi as the computer and scan the QR again.</p>
 <code>--pair-remote</code> and accept that trade-off.</p></main></body></html>`;
 }
 
-export function startServer(config, log = console) {
+export function startServer(config, log = console, deps = {}) {
   const sseClients = new Set();
   const keys = deriveKeys(config.token);
   // Instant push is optional; without a service account this object simply
@@ -204,6 +207,13 @@ export function startServer(config, log = console) {
   // OpenCode's local service, when this computer runs one. It contributes its
   // sessions to the same list and chat routes; with no service it stays silent.
   const opencode = createOpencode(config, log);
+  // Codex Desktop's threads sit as rollout JSONL on disk; like Claude's, they
+  // are read incrementally and prompted through the engine bundled with the
+  // Codex app (or a CLI on PATH).
+  const codex = createCodex(config, log, deps.codex);
+  // New sessions: Claude starts in the background, Codex from its first
+  // message, OpenCode through its own service.
+  const launcher = deps.launcher ?? createLauncher(config, log, { codex, opencode });
   // The tunnel URL arrives from the launcher once cloudflared reports it. The
   // tray reads it back over loopback to offer a pairing ticket that works from
   // another network; it changes on every tunnel restart.
@@ -264,6 +274,49 @@ export function startServer(config, log = console) {
       pairRedeems = 0;
     }
     return pairCode;
+  }
+
+  /**
+   * Folders the New session sheet offers without typing: every live agent's
+   * working directory, newest first, plus OpenCode's recent projects.
+   */
+  async function recentFolders() {
+    const rows = [];
+    const seen = new Set();
+    const add = (directory, at) => {
+      if (typeof directory !== 'string' || !directory.trim()) return;
+      const full = nodePath.resolve(directory.trim());
+      let stat;
+      try {
+        stat = fs.statSync(full);
+      } catch {
+        return;
+      }
+      if (!stat.isDirectory()) return;
+      const key = process.platform === 'win32' ? full.toLowerCase() : full;
+      if (seen.has(key)) return;
+      seen.add(key);
+      rows.push({ directory: full, active: Number(at) || 0 });
+    };
+    for (const session of listSessions(config.claudeDir)) {
+      add(session.cwd, session.startedAt);
+    }
+    try {
+      for (const session of await codex.listSessions()) {
+        add(session.cwd, session.startedAt);
+      }
+    } catch {
+      // A missing Codex directory simply contributes no folders.
+    }
+    try {
+      for (const project of await opencode.projects()) {
+        add(project.directory, project.active);
+      }
+    } catch {
+      // OpenCode may not be running; the other agents still have folders.
+    }
+    rows.sort((a, b) => b.active - a.active);
+    return rows.slice(0, 20);
   }
 
   function pairCodeMatches(input) {
@@ -375,9 +428,9 @@ button above. Pair on your own network — at home, or through your own tunnel.<
       .slice(0, ENDED_IN_LIST)
       .map(({ file, ...s }) => ({ ...s, inbound: null }));
     const claude = [...live.map((s) => ({ ...s, inbound: inboundFor(s) })), ...ended];
-    // OpenCode sessions sit in the same list, marked kind "opencode"; when no
-    // OpenCode service is running this is simply empty and nothing changes.
-    return [...claude, ...(await opencode.listSessions())];
+    // Codex and OpenCode sessions sit in the same list, marked by kind; either
+    // source is simply empty when it is not installed or running.
+    return [...claude, ...(await codex.listSessions()), ...(await opencode.listSessions())];
   }
 
   /** Seed the mode cache from the transcript head when a chat first opens. */
@@ -789,6 +842,45 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
+      if (req.method === 'GET' && path === '/api/folders') {
+        sendJson(res, 200, browseFolder(url.searchParams.get('path') ?? ''));
+        return;
+      }
+
+      if (req.method === 'GET' && path === '/api/folders/recent') {
+        sendJson(res, 200, { folders: await recentFolders() });
+        return;
+      }
+
+      if (req.method === 'POST' && path === '/api/sessions') {
+        let raw = await readBody(req);
+        if (res.crEnc) {
+          try {
+            const envelope = JSON.parse(raw || '{}');
+            if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+            raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+          } catch {
+            sendJson(res, 400, { error: 'could not decrypt body' });
+            return;
+          }
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(raw || '{}');
+        } catch {
+          sendJson(res, 400, { error: 'body must be JSON' });
+          return;
+        }
+        const session = await launcher.create({
+          kind: parsed.kind,
+          directory: parsed.directory,
+          title: parsed.title,
+          message: parsed.message,
+        });
+        sendJson(res, 200, { session });
+        return;
+      }
+
       if (req.method === 'GET' && path === '/api/opencode/projects') {
         sendJson(res, 200, { projects: await opencode.projects() });
         return;
@@ -976,10 +1068,15 @@ there again, or restart the bridge.</p></main></body></html>`);
       const opencodeId = sessionId.startsWith('opencode:')
         ? sessionId.slice('opencode:'.length)
         : null;
+      const codexId = sessionId.startsWith('codex:')
+        ? sessionId.slice('codex:'.length)
+        : null;
       let session;
       let ended = null;
       if (opencodeId) {
         session = (await opencode.listSessions()).find((s) => s.sessionId === sessionId) ?? null;
+      } else if (codexId) {
+        session = codex.getSession(codexId);
       } else {
         session = findSession(config.claudeDir, sessionId);
         if (!session) {
@@ -1002,7 +1099,7 @@ there again, or restart the bridge.</p></main></body></html>`);
         sendJson(res, 200, {
           session: {
             ...publicSession,
-            inbound: opencodeId || ended ? null : inboundFor(session),
+            inbound: opencodeId || codexId || ended ? null : inboundFor(session),
           },
         });
         return;
@@ -1022,6 +1119,11 @@ there again, or restart the bridge.</p></main></body></html>`);
           // The OpenCode service has no file to tail; its module pages the
           // message list itself and returns the app's transcript shape.
           sendJson(res, 200, await opencode.transcript(opencodeId, { offset, limit, before }));
+          return;
+        }
+        if (codexId) {
+          // Codex's rollout offsets are entry indexes, paged by its module.
+          sendJson(res, 200, await codex.transcript(codexId, { offset, limit, before }));
           return;
         }
         // An ended tab's file is whatever the scan found; a live session's
@@ -1112,6 +1214,11 @@ there again, or restart the bridge.</p></main></body></html>`);
           sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
           return;
         }
+        if (codexId) {
+          const image = await codex.image(codexId, ref);
+          sendJson(res, 200, { ok: true, mime: image.mime, data: image.data });
+          return;
+        }
         const file = ended ? ended.file : transcriptPathFor(config.claudeDir, session);
         if (!file) {
           sendJson(res, 404, { error: 'transcript not found for this session' });
@@ -1199,6 +1306,15 @@ there again, or restart the bridge.</p></main></body></html>`);
           return;
         }
 
+        if (codexId) {
+          // Busy threads queue through the app server; idle threads resume
+          // headlessly and fall back to the queue if the app holds the lock.
+          await codex.send(codexId, text);
+          log.log(`[bridge] codex message sent session=${sessionId} chars=${text.length}`);
+          sendJson(res, 200, { ok: true, delivery: 'direct', inbound: null });
+          return;
+        }
+
         if (ended) {
           // The tab's engine is paused, so nothing on the computer would read
           // this message. Say why instead of failing like a broken bridge.
@@ -1281,12 +1397,15 @@ there again, or restart the bridge.</p></main></body></html>`);
         lastSnapshot = snap;
         broadcast('sessions', JSON.parse(snap));
       }
-      // An OpenCode session has no transcript file here: its service reports
-      // when a session's updated time moves, and that is its chat growing.
+      // OpenCode sessions have no transcript file here, and Codex keeps its
+      // own: each module reports when its thread grew.
       for (const sessionId of opencode.drainChats()) {
         broadcast('chat', { sessionId });
       }
-      // Claude's chats are followed on disk, so OpenCode entries are skipped.
+      for (const sessionId of codex.drainChats()) {
+        broadcast('chat', { sessionId });
+      }
+      // Claude's chats are followed on disk, so other kinds are skipped.
       // The same look notices a session's transcript growing. A phone with a
       // screen open receives {sessionId} here and fetches only that transcript,
       // instead of asking the bridge for it every couple of seconds — the poll
@@ -1295,7 +1414,7 @@ there again, or restart the bridge.</p></main></body></html>`);
       // most one seed runs per tick.
       let seedBudget = 1;
       for (const s of sessions) {
-        if (s.kind === 'opencode') continue;
+        if (s.kind === 'opencode' || s.kind === 'codex') continue;
         const file = transcriptPathFor(config.claudeDir, s);
         let mark = '';
         let size = 0;

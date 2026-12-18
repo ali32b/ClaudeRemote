@@ -27,7 +27,7 @@ object Notifications {
                 "Session updates",
                 NotificationManager.IMPORTANCE_DEFAULT,
             ).apply {
-                description = "Tells you when a Claude session finishes working."
+                description = "Tells you when a Claude, Codex or OpenCode session finishes working."
             }
         )
     }

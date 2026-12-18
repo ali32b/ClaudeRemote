@@ -1,6 +1,6 @@
 # ClaudeRemote
 
-**Drive Claude Desktop's _Code_ tab — and OpenCode — from your phone.**
+**Drive Claude Desktop's _Code_ tab, Codex and OpenCode from your phone.**
 
 A small bridge on your PC + a native Android app. Works on your home Wi-Fi with
 **zero internet**, or remotely through an outbound-only tunnel — no server, no
@@ -16,8 +16,9 @@ account, no cloud in the middle.
 
 > **Status:** M1–M4 complete, verified live on a Galaxy A73. The inbox
 > protocol is verified end-to-end ([`docs/protocol.md`](docs/protocol.md)); the
-> **bridge** ([`bridge/`](bridge)) serves live Code sessions and OpenCode
-> sessions, incremental transcripts, message delivery and SSE; the **Android
+> **bridge** ([`bridge/`](bridge)) serves live Code sessions, Codex Desktop
+> threads and OpenCode sessions, incremental transcripts, message delivery and
+> SSE; the **Android
 > app** ([`android/`](android)) connects over LAN or a public tunnel. Remote
 > access works through a Cloudflare quick tunnel over WARP with an
 > end-to-end-encrypted transport and two discovery channels — DuckDNS and
@@ -27,6 +28,12 @@ account, no cloud in the middle.
 > bridge by itself, preferring your LAN and falling back to the tunnel — no URL
 > or connection mode to choose. The chat renders like the Code tab (live task
 > list, collapsible tool activity, file-edit diffs, compaction markers), and
+> Codex Desktop threads join as their own section: the bridge tails their local
+> rollout files read-only and uses the engine bundled with the Codex Windows app
+> (no separate CLI install needed), queuing behind a running turn exactly like
+> typing in the desktop. A **New session** sheet starts Claude, Codex or
+> OpenCode from the phone — pick the agent, choose a recent folder or browse
+> the computer, and give Codex its first message.
 > OpenCode sessions get the OpenCode TUI's own look — thoughts, `tool [param=…]`
 > lines, output line counts and created-file cards. A
 > foreground watcher raises a notification when a session finishes, even with
@@ -154,7 +161,7 @@ node scripts/spike-deliver.mjs --pid <pid> --text "hello"
 | **M1 — bridge** ✅ | session list, incremental transcript, send, SSE events, bearer auth (`bridge/`) |
 | **M2 — Android app** ✅ | Kotlin + Jetpack Compose app in `android/` (connect, sessions, chat, send); verified on a Galaxy A73 over LAN and remote |
 | **M3 — remote** ✅ | Cloudflare quick tunnel over WARP, signed + AES-256-GCM transport, DuckDNS + ntfy.sh discovery, one-time pairing (QR or token) with automatic LAN/remote reconnection |
-| **M4 — experience** ✅ | Code-tab-style chat (live task list, collapsible + nested tool groups, question cards, backwards history paging), background notifications, start at login, home-screen widget + Quick Settings tile, photo attachments, OpenCode sessions beside Claude's, signed release APK, security review |
+| **M4 — experience** ✅ | Code-tab-style chat (live task list, collapsible + nested tool groups, question cards, backwards history paging), background notifications, start at login, home-screen widget + Quick Settings tile, photo attachments, OpenCode and Codex sessions beside Claude's, signed release APK, security review |
 | **M5 — Windows app** ✅ | tray state icon with crash recovery, dashboard (status, pairing QR on Same Wi-Fi / Anywhere, settings), opt-in remote pairing ticket (`windows/tray`, `--pair-remote`) |
 
 ## Security model
@@ -206,6 +213,16 @@ widget and a Quick Settings tile list the live sessions at a glance. A photo
 picked from the phone is attached to a prompt, and a model-sent image opens
 full-size on tap. OpenCode sessions (the Rune desktop app, or `opencode serve`)
 appear in the same list, marked as OpenCode, and take prompts the same way.
+Codex Desktop threads have their own section too: the bridge reads their local
+rollout files and talks to the engine bundled with the Codex desktop app, so
+there is no separate CLI to install. A busy turn queues just like typing in the
+desktop; an idle thread resumes headlessly, falling back to the queue when the
+app holds the thread's writer lock.
+
+A **New session** sheet starts any of the three from the phone: pick the agent,
+reuse a recent folder or browse the computer's folders, set an optional title,
+and give Codex the first message it needs to open a thread. Folders are listed
+only while the sheet is open.
 
 A foreground watcher service keeps the connection while the app is closed and
 raises a notification when a session stops working; tapping it opens that
@@ -389,6 +406,8 @@ troubleshooting: [`docs/remote-access.md`](docs/remote-access.md).
 ## Requirements
 
 - Claude Desktop with a Code tab session (Claude Code ≥ 2.1.234 on Windows).
+- Optional: Codex Desktop, and/or an OpenCode service, for their sessions in
+  the same list.
 - Node.js 20+ for the bridge and scripts.
 - Android 10+ for the app (APK sideload).
 - Remote only: `cloudflared` and an HTTP CONNECT proxy or the Aether sidecar
@@ -413,7 +432,7 @@ Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir)
 
 ## فارسی
 
-**ClaudeRemote** — کنترل تب **Code** نرم‌افزار Claude Desktop از روی گوشی.
+**ClaudeRemote** — کنترل تب **Code** نرم‌افزار Claude Desktop و Codex از روی گوشی.
 
 یک بریج کوچک روی کامپیوتر + یک اپ اندروید بومی. در خانه روی وای‌فای **بدون
 اینترنت** کار می‌کند، و برای حالت ریموت از یک تونل خروجی‌محور استفاده می‌کند؛
@@ -425,9 +444,14 @@ Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir)
 می‌شود. URL متغیر تونل از طریق DuckDNS و ntfy.sh به‌صورت خودکار خوانده
 می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). چت مثل خود تب
 Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)؛ سشن‌های
-OpenCode هم در بخش جدا کنار سشن‌های Claude می‌آیند و با ظاهر خود OpenCode
-نمایش داده می‌شوند — Thought، خط‌های `tool [param=…]`، شمارش خطوط خروجی و
-کارت فایل ساخته‌شده. پوش فوری هم از تنظیمات خود اپ با پروژهٔ Firebase
+Codex Desktop هم در بخش جدا کنار Claude می‌آیند؛ بریج فایل‌های rollout محلی
+را فقط می‌خواند و از موتور داخل خود اپ Codex استفاده می‌کند؛ نیازی به نصب
+CLI جدا نیست. پیام پشت یک turn در حال اجرا دقیقاً مثل تایپ در خود دسکتاپ صف
+می‌شود و سشن idle هم به‌صورت headless ادامه پیدا می‌کند. سشن‌های OpenCode هم
+با ظاهر خودشان نمایش داده می‌شوند — Thought، خط‌های `tool [param=…]`، شمارش
+خطوط خروجی و کارت فایل ساخته‌شده. با دکمهٔ New session هم می‌شود از گوشی سشن
+تازه ساخت — ایجنت (Claude، Codex یا OpenCode)، پوشه از اخیرها یا مرورگر
+پوشه‌ها، و برای Codex پیام اول. پوش فوری هم از تنظیمات خود اپ با پروژهٔ Firebase
 رایگانت تنظیم می‌شود. ویجت صفحهٔ اصلی و کاشی Quick Settings سشن‌های زنده
 را نشان می‌دهند، عکس از گوشی به پیام ضمیمه می‌شود، و اگر اپ بسته باشد هم
 سرویس watcher پایان کار هر سشن را نوتیفیکیشن می‌دهد. روی ویندوز بریج داخل یک

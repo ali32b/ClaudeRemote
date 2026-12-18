@@ -212,23 +212,23 @@ fun SessionsScreen(
                         }
                     }
                 }
-                // Claude and OpenCode sessions are different jobs sharing one
-                // list, so each kind gets its own section. A working session
-                // leads: the section that has one comes first, and busy rows
-                // sit on top of their section.
+                // Claude, Codex and OpenCode sessions are different jobs
+                // sharing one list, so each kind gets its own section. A
+                // working session leads: sections with one come first, and
+                // busy rows sit on top of their section.
                 val busyFirst = { list: List<Session> ->
                     list.sortedByDescending { it.status == "busy" }
                 }
-                val claude = busyFirst(sessions.filter { it.kind != "opencode" })
+                val claude = busyFirst(
+                    sessions.filter { it.kind != "opencode" && it.kind != "codex" }
+                )
+                val codex = busyFirst(sessions.filter { it.kind == "codex" })
                 val opencode = busyFirst(sessions.filter { it.kind == "opencode" })
                 val sections = buildList {
                     if (claude.isNotEmpty()) add("Claude" to claude)
+                    if (codex.isNotEmpty()) add("Codex" to codex)
                     if (opencode.isNotEmpty()) add("OpenCode" to opencode)
-                }.let { list ->
-                    val secondHasWork = list.getOrNull(1)?.second?.any { it.status == "busy" } == true
-                    val firstIdle = list.firstOrNull()?.second?.none { it.status == "busy" } == true
-                    if (list.size == 2 && firstIdle && secondHasWork) list.reversed() else list
-                }
+                }.sortedByDescending { (_, list) -> list.any { it.status == "busy" } }
                 for ((title, sectionSessions) in sections) {
                     if (sections.size > 1) {
                         item(key = "section-$title") { SectionHeader(title, sectionSessions) }
@@ -478,7 +478,7 @@ private fun machineAddress(machine: Machine): String {
     }
 }
 
-/** "Claude" / "OpenCode", with what that section is doing right now. */
+/** "Claude" / "Codex" / "OpenCode", with what that section is doing right now. */
 @Composable
 private fun SectionHeader(title: String, list: List<Session>) {
     val busy = list.count { it.status == "busy" }
@@ -491,7 +491,11 @@ private fun SectionHeader(title: String, list: List<Session>) {
         Text(
             title,
             style = MaterialTheme.typography.labelLarge,
-            color = if (title == "OpenCode") Violet else Accent,
+            color = when (title) {
+                "Codex" -> Mint
+                "OpenCode" -> Violet
+                else -> Accent
+            },
         )
         Spacer(Modifier.weight(1f))
         Text(
@@ -671,7 +675,7 @@ private fun EmptyState() {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Open a Code tab in Claude Desktop and it will appear here.",
+            "Start a session in Claude Desktop, Codex or OpenCode and it will appear here.",
             style = MaterialTheme.typography.bodyMedium,
             color = TextLo,
             textAlign = TextAlign.Center,

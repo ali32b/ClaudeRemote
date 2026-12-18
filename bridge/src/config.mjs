@@ -23,6 +23,8 @@ export function parseArgs(argv) {
     else if (a === '--pair-remote') opts.pairRemote = true;
     else if (a === '--token') opts.token = next();
     else if (a === '--claude-dir') opts.claudeDir = next();
+    else if (a === '--codex-dir') opts.codexDir = next();
+    else if (a === '--codex-bin') opts.codexBin = next();
     else if (a === '--opencode-url') opts.opencodeUrl = next();
     else if (a === '--opencode-service') opts.opencodeServiceFile = next();
     else if (a === '--state-dir') opts.stateDir = next();
@@ -65,6 +67,9 @@ Usage: claude-remote-bridge [options]
                      one-time code; pair at home instead unless you must)
   --token <value>    bearer token (default: stored in ~/.claude-remote/token)
   --claude-dir <p>   Claude data directory (default $CLAUDE_CONFIG_DIR or ~/.claude)
+  --codex-dir <p>    Codex data directory (default $CODEX_HOME or ~/.codex)
+  --codex-bin <p>    Codex engine executable (default: bundled with the Codex
+                     app, then PATH; also $CODEX_BIN)
   --opencode-url <u> OpenCode service URL (default: found automatically on
                      this computer)
   --opencode-service <p>  OpenCode service.json (default ~/.config/opencode/service.json)
@@ -115,6 +120,8 @@ export function loadConfig(argv = process.argv.slice(2)) {
     process.exit(0);
   }
   const claudeDir = args.claudeDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
+  const codexDir = args.codexDir || process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
+  const codexBin = args.codexBin || process.env.CODEX_BIN || null;
   const stateDir = args.stateDir || DEFAULT_STATE_DIR;
 
   let token = args.token || process.env.BRIDGE_TOKEN || null;
@@ -195,6 +202,12 @@ export function loadConfig(argv = process.argv.slice(2)) {
     name: String(args.name || os.hostname() || 'this computer').trim().slice(0, 64),
     pairRemote: Boolean(args.pairRemote),
     claudeDir,
+    // Codex Desktop keeps its threads as rollout JSONL under <codex>/sessions.
+    // A missing directory simply contributes no Codex sessions.
+    codexDir,
+    // The Codex desktop app bundles its engine under WindowsApps, which is not
+    // on the normal PATH. Null means resolve it automatically at startup.
+    codexBin,
     // OpenCode's own local service, when this computer runs one. Absent, the
     // bridge is exactly the Claude-only bridge it was before.
     opencodeUrl: args.opencodeUrl || process.env.OPENCODE_URL || null,

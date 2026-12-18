@@ -1,7 +1,7 @@
 # ClaudeRemote bridge
 
 A tiny local service that lets the ClaudeRemote Android app see and message the
-Code sessions running in Claude Desktop.
+Code sessions running in Claude Desktop, Codex Desktop, and OpenCode.
 
 - **No dependencies** — plain Node.js 20+, built-in `http` only.
 - **Localhost by default** — `--lan` exposes it on your network, still behind
@@ -16,6 +16,15 @@ Code sessions running in Claude Desktop.
 node bridge/bin/claude-remote-bridge.mjs            # http://127.0.0.1:8787
 node bridge/bin/claude-remote-bridge.mjs --lan      # reachable on your LAN
 ```
+
+`--codex-dir <path>` points at a different Codex data directory (default
+`$CODEX_HOME` or `~/.codex`). A missing directory simply contributes no Codex
+sessions.
+
+`--codex-bin <path>` overrides the Codex engine executable (also `$CODEX_BIN`).
+By default the bridge uses the `codex.exe` bundled with the Codex Windows app
+(or `Codex.app` on macOS), then falls back to `codex` on `PATH` — no separate
+CLI install is needed when the desktop app is installed.
 
 First run creates a pairing token in `~/.claude-remote/token` and prints it
 once. Send it on every request:
@@ -132,9 +141,12 @@ requests go through it; every other bridge request stays direct.
 | GET | `/api/health` | liveness, no auth |
 | GET | `/api/ping` | authenticated no-op probe (candidate selection) |
 | GET | `/api/sessions` | live sessions (id, name, cwd, busy/idle) |
+| GET | `/api/folders?path=…` | browse folders for the New session sheet (subfolders, parent, roots) |
+| GET | `/api/folders/recent` | recent Claude, Codex and OpenCode workspaces |
+| POST | `/api/sessions` `{"kind":"codex","directory":"…","title":"…","message":"…"}` | start a new session (`kind`: claude, codex or opencode; `message` is required for Codex) |
 | GET | `/api/sessions/:id` | one session |
 | GET | `/api/sessions/:id/transcript?offset=0&limit=200` | incremental transcript tail |
-| GET | `/api/sessions/:id/transcript?before=<cursor>&limit=200` | one page of older history (backwards from a byte cursor) |
+| GET | `/api/sessions/:id/transcript?before=<cursor>&limit=200` | one page of older history (backwards from a cursor) |
 | POST | `/api/sessions/:id/message` `{"text":"…"}` | deliver a message; returns `{ok, delivery, inbound}` |
 | POST | `/api/settings/peer-inbound` `{"value":"accept","sessionId":"…"}` | one-key opt-in for direct cross-session delivery |
 | POST | `/api/push/register` `{"fcmToken":"…"}` | register a phone for instant push (idempotent) |
@@ -142,9 +154,16 @@ requests go through it; every other bridge request stays direct.
 | GET | `/api/push` | push status `{ready, devices}` |
 | GET | `/api/events?token=…` | SSE: `sessions` events on change, heartbeat |
 
+Claude session ids are plain. Codex and OpenCode sessions are addressed as
+`codex:<thread>` and `opencode:<id>`.
+
 Transcript reads are incremental: pass the returned `nextOffset` back as
-`offset` to get only new entries. If `size` shrinks, the file was replaced —
-restart from `offset=0`.
+`offset` to get only new entries. If `size` shrinks, the source was replaced or
+truncated — restart from `offset=0`.
+
+Claude's offsets are byte cursors; Codex's are entry indexes (its `before`
+cursor is an entry index too); OpenCode pages inside its service. The app
+treats each cursor as opaque, so one client works with all three.
 
 Each entry has a flat `text` plus typed `blocks` (`text`, `tool_use` with a
 tool `name` and call `id`, or `tool_result`) so clients can render prose, code
@@ -157,6 +176,11 @@ per session is returned as a top-level `plan` (`{items:[{content,status}],
 scope}`) on every transcript response, and the raw calls and their results are
 filtered out of `entries`. The first open scans a wider tail so the checklist
 appears even in a long session.
+
+Codex's `update_plan` calls are lifted the same way once
+`[tools.update_plan] enabled = true` is set in Codex's config. A call the
+runtime rejects (for example `unsupported call: update_plan`) is ignored, so it
+never freezes a stale checklist on the phone.
 
 To open a long session at the live end, request `offset=-1`: the newest
 `limit` entries are returned (scanned backwards from the end of the file) and
@@ -180,12 +204,36 @@ The common head and tail are trimmed with two lines of context kept, so the
 app can draw the Code tab's "Edited README.md +11 -4" card and its colored
 hunk without diffing anything itself. A `Write` reads as pure addition.
 
-**Older history.** Every transcript response carries `beforeOffset`, a byte
-cursor for the page just before what it returned (`0` at the start of the
-file). Request it with `before=<cursor>` to walk backwards through a long
+**Older history.** Every transcript response carries `beforeOffset`, a cursor
+for the page just before what it returned (`0` at the start of the session).
+Request it with `before=<cursor>` to walk backwards through a long
 session; that page also carries its own `beforeOffset`, so the calls tile the
 transcript without gaps. Task-list and wrap-up bookkeeping is updated from
 these pages too, but an older checklist never replaces the newest cached one.
+
+## Codex Desktop
+
+Codex (the ChatGPT desktop app's Codex panel, and the `codex` CLI) keeps every
+thread as an append-only JSONL rollout under
+`<codex>/sessions/YYYY/MM/DD/rollout-<time>-<thread>.jsonl`. A forked thread
+gets a second file that shares the thread id and carries only its tail; the
+bridge merges the files by each record's global ordinal. Threads appear as
+`kind:"codex"` with a `codex:<thread>` id, named from Codex's
+`session_index.jsonl` (or the first prompt), and are tailed read-only.
+Messages, reasoning, tool calls/results, `apply_patch` edits, plans, compaction
+markers and inline images map to the same `entries` shape as Claude's. The
+harness's own user turns (environment context, AGENTS.md) are filtered out.
+
+The bridge talks to the engine bundled with the desktop app (or `--codex-bin`,
+`$CODEX_BIN`, or a CLI on `PATH`). A busy thread is sent with
+`codex queue --thread <thread> --message <text>`, which hands the prompt to the
+running Codex app server exactly like typing in the desktop. An idle thread is
+resumed headlessly with `codex exec resume`; if the desktop app's writer lock
+rejects that resume, the bridge falls back to `codex queue` so the message is
+not lost. New Codex threads can be started from the phone with a chosen folder
+and first message. Codex has no question-form route, so `/form` stays
+OpenCode-only. A started turn whose rollout has been quiet for 30 minutes no
+longer reads as working (the app can be closed mid-run).
 
 ## Sending and the cross-session gate
 

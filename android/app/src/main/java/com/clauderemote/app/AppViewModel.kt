@@ -10,6 +10,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.clauderemote.app.data.BridgeClient
 import com.clauderemote.app.data.Discovery
+import com.clauderemote.app.data.FolderListing
 import com.clauderemote.app.data.InboundPolicy
 import com.clauderemote.app.data.Machine
 import com.clauderemote.app.data.Machines
@@ -163,6 +164,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val creatingSession: StateFlow<Boolean> = _creatingSession.asStateFlow()
     private val _createSessionError = MutableStateFlow<String?>(null)
     val createSessionError: StateFlow<String?> = _createSessionError.asStateFlow()
+
+    // Folder picker for the New session sheet. Each request carries a
+    // sequence number so a slow answer from a folder the reader already left
+    // cannot replace the current listing.
+    private val _folderListing = MutableStateFlow<FolderListing?>(null)
+    val folderListing: StateFlow<FolderListing?> = _folderListing.asStateFlow()
+    private val _folderLoading = MutableStateFlow(false)
+    val folderLoading: StateFlow<Boolean> = _folderLoading.asStateFlow()
+    private val _folderError = MutableStateFlow<String?>(null)
+    val folderError: StateFlow<String?> = _folderError.asStateFlow()
+    private var folderRequest = 0
 
     private val _entries = MutableStateFlow<List<TranscriptEntry>>(emptyList())
     val entries: StateFlow<List<TranscriptEntry>> = _entries.asStateFlow()
@@ -1055,8 +1067,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _keepScreenOn.value = enabled
     }
 
-    /** Loads OpenCode's recent projects for the New session sheet. */
+    /** Loads recent Claude, Codex and OpenCode workspaces for the sheet. */
     fun loadProjects() {
+        resetFolderBrowser()
         if (_projectsLoading.value) return
         _projectsLoading.value = true
         _projectsError.value = null
@@ -1087,10 +1100,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Creates an OpenCode session in [directory] and hands it back on the main
-     * thread. The sheet stays open on failure and shows [createSessionError].
+     * Opens one directory in the New session folder picker. A blank path
+     * starts at the computer's home folder.
      */
-    fun createNewSession(directory: String, title: String, onCreated: (Session?) -> Unit) {
+    fun loadFolder(path: String) {
+        val request = ++folderRequest
+        _folderLoading.value = true
+        _folderError.value = null
+        viewModelScope.launch {
+            val c = client
+            if (c == null) {
+                if (request == folderRequest) {
+                    _folderError.value = "Not connected to your computer."
+                    _folderLoading.value = false
+                }
+                return@launch
+            }
+            try {
+                val listing = c.folders(path)
+                if (request == folderRequest && client === c) {
+                    _folderListing.value = listing
+                    _folderError.value = null
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                if (request == folderRequest && client === c) {
+                    _folderError.value = err.message ?: "Could not open this folder."
+                }
+            } finally {
+                if (request == folderRequest) _folderLoading.value = false
+            }
+        }
+    }
+
+    /** Clears the previous picker session when the sheet opens again. */
+    fun resetFolderBrowser() {
+        folderRequest += 1
+        _folderListing.value = null
+        _folderLoading.value = false
+        _folderError.value = null
+    }
+
+    /**
+     * Creates a Claude, Codex or OpenCode session in [directory] and hands it
+     * back on the main thread. The sheet stays open on failure and shows
+     * [createSessionError].
+     */
+    fun createNewSession(
+        kind: String,
+        directory: String,
+        title: String,
+        message: String,
+        onCreated: (Session?) -> Unit,
+    ) {
         if (_creatingSession.value) return
         _creatingSession.value = true
         _createSessionError.value = null
@@ -1102,7 +1165,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 failure = "Not connected to your computer."
             } else {
                 try {
-                    val session = c.createSession(directory, title.trim().take(120).ifBlank { null })
+                    val session = c.createSession(
+                        kind = kind,
+                        directory = directory.trim(),
+                        title = title.trim().take(120).ifBlank { null },
+                        message = message.trim().take(100_000).ifBlank { null },
+                    )
                     if (client === c) {
                         showSessions(listOf(session) + _sessions.value.filterNot {
                             it.sessionId == session.sessionId
@@ -1365,7 +1433,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     more = page.more
                 }
                 if (page.beforeOffset >= 0) beforeOffset = page.beforeOffset
-                page.plan?.let { _plan.value = it }
+                // Live pages always carry `plan` (null when the session has
+                // none). Honor an explicit null so a plan the bridge dropped —
+                // e.g. a rejected update_plan call — does not stay on screen;
+                // an older bridge that omits the key leaves the last one alone.
+                if (page.planProvided) _plan.value = page.plan
                 page.inbound?.let { _inbound.value = it }
                 // The bridge answered: an empty transcript now really is empty.
                 _chatLoaded.value = true

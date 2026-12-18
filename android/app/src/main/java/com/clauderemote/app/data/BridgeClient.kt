@@ -10,6 +10,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 
 data class Session(
     val sessionId: String,
@@ -21,8 +22,20 @@ data class Session(
     val inbound: InboundPolicy? = null,
 )
 
-/** A folder OpenCode has open on the computer, offered when starting a session. */
+/** A folder a recent agent session (or OpenCode project) used on the computer. */
 data class Project(val directory: String, val active: Long)
+
+/** One folder in the computer's directory tree. */
+data class FolderEntry(val name: String, val path: String)
+
+/** The subfolders of one directory, plus the roots the picker can jump to. */
+data class FolderListing(
+    val path: String,
+    val parent: String?,
+    val roots: List<FolderEntry>,
+    val entries: List<FolderEntry>,
+    val truncated: Boolean = false,
+)
 
 /**
  * Claude Code's gate for messages that arrive from another session. The bridge
@@ -256,10 +269,10 @@ class BridgeClient(baseUrl: String, private val token: String) {
         inbound = parseInbound(o.optJSONObject("inbound")),
     )
 
-    /** Folders OpenCode has open on the computer, recent first. */
+    /** Recent agent workspaces on the computer, newest first. */
     suspend fun projects(): List<Project> {
-        val o = JSONObject(call("GET", "/api/opencode/projects"))
-        val arr = o.optJSONArray("projects") ?: JSONArray()
+        val o = JSONObject(call("GET", "/api/folders/recent"))
+        val arr = o.optJSONArray("folders") ?: JSONArray()
         return buildList {
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
@@ -271,11 +284,44 @@ class BridgeClient(baseUrl: String, private val token: String) {
         }
     }
 
-    /** Opens a new OpenCode session in [directory], with an optional title. */
-    suspend fun createSession(directory: String, title: String?): Session {
-        val body = JSONObject().put("directory", directory)
+    /** Lists the folders under [path]; a blank path starts at the home folder. */
+    suspend fun folders(path: String): FolderListing {
+        val query = if (path.isBlank()) ""
+        else "?path=" + URLEncoder.encode(path, Charsets.UTF_8.name())
+        val o = JSONObject(call("GET", "/api/folders$query"))
+        fun entries(key: String): List<FolderEntry> {
+            val arr = o.optJSONArray(key) ?: JSONArray()
+            return buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val name = item.optString("name")
+                    val folder = item.optString("path")
+                    if (folder.isNotBlank()) add(FolderEntry(name.ifBlank { folder }, folder))
+                }
+            }
+        }
+        return FolderListing(
+            path = o.optString("path"),
+            parent = o.optString("parent").ifBlank { null },
+            roots = entries("roots"),
+            entries = entries("entries"),
+            truncated = o.optBoolean("truncated", false),
+        )
+    }
+
+    /** Opens a new session for [kind] in [directory]. */
+    suspend fun createSession(
+        kind: String,
+        directory: String,
+        title: String?,
+        message: String?,
+    ): Session {
+        val body = JSONObject()
+            .put("kind", kind)
+            .put("directory", directory)
         if (!title.isNullOrBlank()) body.put("title", title.trim())
-        val o = JSONObject(call("POST", "/api/opencode/sessions", body.toString()))
+        if (!message.isNullOrBlank()) body.put("message", message.trim())
+        val o = JSONObject(call("POST", "/api/sessions", body.toString()))
         val session = o.optJSONObject("session")
             ?: throw IllegalStateException("The bridge returned no session")
         return parseSession(session)
@@ -355,6 +401,8 @@ class BridgeClient(baseUrl: String, private val token: String) {
         val entries: List<TranscriptEntry>,
         val nextOffset: Long,
         val plan: Plan? = null,
+        /** True when the bridge sent a `plan` key, even when its value is null. */
+        val planProvided: Boolean = false,
         /** Byte cursor for the page before this one; -1 when the server sent none. */
         val beforeOffset: Long = -1,
         val inbound: InboundPolicy? = null,
@@ -544,6 +592,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
             entries = entries,
             nextOffset = o.optLong("nextOffset"),
             plan = parsePlan(o.optJSONObject("plan")),
+            planProvided = o.has("plan"),
             beforeOffset = if (o.has("beforeOffset")) o.optLong("beforeOffset", -1) else -1,
             inbound = parseInbound(o.optJSONObject("inbound")),
             more = o.optBoolean("more", false),
