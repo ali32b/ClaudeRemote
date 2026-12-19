@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
-import { CODEX_MISSING_MESSAGE, resolveCodexBinary } from './codex-bin.mjs';
+import {
+  CODEX_MISSING_MESSAGE,
+  createCodexBinaryResolver,
+  isSpawnUnavailable,
+} from './codex-bin.mjs';
 
 /**
  * Codex Desktop support for the bridge.
@@ -345,7 +349,7 @@ function lastTimestampAt(file, size) {
 export function createCodex(config = {}, log = console, deps = {}) {
   const run = deps.execFile ?? execFile;
   const spawnCodex = deps.spawn ?? spawn;
-  const codexBin = resolveCodexBinary(config, deps);
+  const codexBinary = createCodexBinaryResolver(config, deps);
   const root = typeof config.codexDir === 'string' ? config.codexDir : null;
   const sessionsRoot = root ? path.join(root, 'sessions') : null;
   const indexPath = root ? path.join(root, 'session_index.jsonl') : null;
@@ -1118,37 +1122,60 @@ export function createCodex(config = {}, log = console, deps = {}) {
    * resolves the thread's own model and sandbox settings, so nothing here has
    * to guess them.
    */
-  async function queueMessage(state, message) {
-    await new Promise((resolve, reject) => {
-      run(
-        codexBin,
-        ['queue', '--thread', state.uuid, '--message', message],
-        {
-          windowsHide: true,
-          timeout: 15_000,
-          env: { ...process.env, ...(root ? { CODEX_HOME: root } : {}) },
-        },
-        (err, stdout, stderr) => {
-          if (!err) {
-            resolve();
-            return;
-          }
-          const detail = String(stderr || err.message || '')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .slice(0, 240);
-          if (err.code === 'ENOENT') {
-            reject(httpError(503, CODEX_MISSING_MESSAGE));
-            return;
-          }
-          if (err.killed) {
-            reject(httpError(502, 'codex did not answer in time'));
-            return;
-          }
-          reject(httpError(502, `codex did not accept the message: ${detail || 'unknown error'}`));
-        },
-      );
+  function queueWith(binary, state, message) {
+    return new Promise((resolve, reject) => {
+      try {
+        run(
+          binary,
+          ['queue', '--thread', state.uuid, '--message', message],
+          {
+            windowsHide: true,
+            timeout: 15_000,
+            env: { ...process.env, ...(root ? { CODEX_HOME: root } : {}) },
+          },
+          (err, stdout, stderr) => {
+            if (!err) {
+              resolve('ok');
+              return;
+            }
+            if (isSpawnUnavailable(err)) {
+              resolve('missing');
+              return;
+            }
+            const detail = String(stderr || err.message || '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 240);
+            if (err.killed) {
+              reject(httpError(502, 'codex did not answer in time'));
+              return;
+            }
+            reject(httpError(502, `codex did not accept the message: ${detail || 'unknown error'}`));
+          },
+        );
+      } catch (err) {
+        if (isSpawnUnavailable(err)) {
+          resolve('missing');
+          return;
+        }
+        reject(httpError(502, `codex did not accept the message: ${err?.message ?? err}`));
+      }
     });
+  }
+
+  async function queueMessage(state, message) {
+    const tried = new Set();
+    let binary = codexBinary.resolve();
+    while (binary) {
+      tried.add(binary);
+      const outcome = await queueWith(binary, state, message);
+      if (outcome === 'ok') {
+        codexBinary.remember(binary);
+        return;
+      }
+      binary = codexBinary.next(tried);
+    }
+    throw httpError(503, CODEX_MISSING_MESSAGE);
   }
 
   /**
@@ -1156,14 +1183,11 @@ export function createCodex(config = {}, log = console, deps = {}) {
    * rollout the desktop reads, so a thread started from the phone keeps
    * working even when no Codex window has it open.
    */
-  async function resumeMessage(state, message) {
-    if (running.has(state.uuid)) {
-      throw httpError(409, 'Codex is still working on the previous message');
-    }
+  async function resumeWith(binary, state, message) {
     let child;
     try {
       child = spawnCodex(
-        codexBin,
+        binary,
         ['exec', 'resume', state.uuid, '--skip-git-repo-check', '--json', '-'],
         {
           cwd: typeof state.cwd === 'string' && state.cwd ? state.cwd : undefined,
@@ -1174,9 +1198,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
         },
       );
     } catch (err) {
-      if (err?.code === 'ENOENT') {
-        throw httpError(503, CODEX_MISSING_MESSAGE);
-      }
+      if (isSpawnUnavailable(err)) return 'missing';
       throw httpError(502, `codex did not resume the thread: ${err?.message ?? err}`);
     }
 
@@ -1241,9 +1263,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
       else if (started) finish({ started: true });
     });
 
-    if (early?.error?.code === 'ENOENT') {
-      throw httpError(503, CODEX_MISSING_MESSAGE);
-    }
+    if (isSpawnUnavailable(early?.error)) return 'missing';
     if (early?.error) {
       throw httpError(502, `codex did not resume the thread: ${early.error.message ?? early.error}`);
     }
@@ -1279,6 +1299,24 @@ export function createCodex(config = {}, log = console, deps = {}) {
       });
     }
     return { delivery: 'direct', resumed: true };
+  }
+
+  async function resumeMessage(state, message) {
+    if (running.has(state.uuid)) {
+      throw httpError(409, 'Codex is still working on the previous message');
+    }
+    const tried = new Set();
+    let binary = codexBinary.resolve();
+    while (binary) {
+      tried.add(binary);
+      const outcome = await resumeWith(binary, state, message);
+      if (outcome !== 'missing') {
+        if (outcome && typeof outcome === 'object') codexBinary.remember(binary);
+        return outcome;
+      }
+      binary = codexBinary.next(tried);
+    }
+    throw httpError(503, CODEX_MISSING_MESSAGE);
   }
 
   async function send(uuid, text) {

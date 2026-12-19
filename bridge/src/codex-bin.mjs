@@ -14,6 +14,9 @@ import { execFileSync } from 'node:child_process';
 const WIN_PACKAGES_KEY =
   'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
 const WIN_PACKAGE_PREFIX = 'OpenAI.Codex_';
+const WIN_APPX_SCRIPT =
+  'Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | ' +
+  'ForEach-Object { $_.InstallLocation }';
 
 export const CODEX_MISSING_MESSAGE = 'the Codex app was not found on this computer';
 
@@ -30,7 +33,7 @@ function pathValue(env) {
   return String(env.PATH ?? env.Path ?? env.path ?? '');
 }
 
-function findOnPath(name, env, platform, existsSync) {
+export function findOnPath(name, env, platform, existsSync) {
   const delimiter = platform === 'win32' ? ';' : ':';
   const join = platform === 'win32' ? path.win32.join : path.posix.join;
   for (const raw of pathValue(env).split(delimiter)) {
@@ -58,7 +61,7 @@ function comparePackages(left, right) {
   return left.localeCompare(right);
 }
 
-function windowsAppPackages(run) {
+function registryPackages(run) {
   let output = '';
   try {
     output = String(
@@ -80,7 +83,32 @@ function windowsAppPackages(run) {
   return found.sort(comparePackages).reverse();
 }
 
-function windowsAppBinary(env, deps, existsSync) {
+function appxLocations(run) {
+  let output = '';
+  try {
+    output = String(
+      run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WIN_APPX_SCRIPT], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 4000,
+      }) ?? '',
+    );
+  } catch {
+    return [];
+  }
+  const found = [];
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const packageName = line.split(/[\\/]/).pop() || '';
+    if (/^OpenAI\.Codex_/i.test(packageName) && !found.includes(line)) found.push(line);
+  }
+  return found.sort((left, right) =>
+    comparePackages(left.split(/[\\/]/).pop() || '', right.split(/[\\/]/).pop() || ''),
+  ).reverse();
+}
+
+function windowsAppBinaries(env, deps, existsSync) {
   const run = deps.execFileSync ?? execFileSync;
   const roots = [
     env.ProgramFiles,
@@ -88,7 +116,8 @@ function windowsAppBinary(env, deps, existsSync) {
     env.ProgramW6432,
     'C:\\Program Files',
   ].filter(Boolean);
-  for (const packageName of windowsAppPackages(run)) {
+  const out = [];
+  for (const packageName of registryPackages(run)) {
     for (const root of roots) {
       const candidate = path.win32.join(
         root,
@@ -98,13 +127,62 @@ function windowsAppBinary(env, deps, existsSync) {
         'resources',
         'codex.exe',
       );
-      if (hasFile(candidate, existsSync)) return candidate;
+      if (hasFile(candidate, existsSync) && !out.includes(candidate)) out.push(candidate);
     }
   }
-  return null;
+  if (out.length) return out;
+
+  // The registry is the fastest source, but the same packages can also be
+  // read through the Appx cmdlets on machines where that key is restricted.
+  for (const location of appxLocations(run)) {
+    const candidate = path.win32.join(location, 'app', 'resources', 'codex.exe');
+    if (hasFile(candidate, existsSync) && !out.includes(candidate)) out.push(candidate);
+  }
+  return out;
 }
 
-function macAppBinary(env, existsSync) {
+function windowsLocalBinaries(env, deps, existsSync) {
+  const local = env.LOCALAPPDATA || env.LocalAppData || '';
+  if (!local) return [];
+  const readdirSync = deps.readdirSync ?? fs.readdirSync;
+  const statSync = deps.statSync ?? fs.statSync;
+  const out = [];
+
+  // Recent Codex desktop builds keep a runnable copy of their engine under
+  // %LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe. The hash changes with
+  // app updates, so scan that folder and prefer the newest copy.
+  const binRoot = path.win32.join(local, 'OpenAI', 'Codex', 'bin');
+  let entries = [];
+  try {
+    entries = readdirSync(binRoot, { withFileTypes: true });
+  } catch {
+    entries = [];
+  }
+  const found = [];
+  for (const entry of entries) {
+    const name = typeof entry === 'string' ? entry : entry?.name;
+    if (!name) continue;
+    if (entry && typeof entry.isDirectory === 'function' && !entry.isDirectory()) continue;
+    const candidate = path.win32.join(binRoot, name, 'codex.exe');
+    if (!hasFile(candidate, existsSync)) continue;
+    let mtime = 0;
+    try {
+      mtime = Number(statSync(candidate).mtimeMs) || 0;
+    } catch {
+      mtime = 0;
+    }
+    found.push({ candidate, mtime });
+  }
+  found.sort((left, right) => right.mtime - left.mtime || left.candidate.localeCompare(right.candidate));
+  for (const row of found) out.push(row.candidate);
+
+  // Standalone CLI installed for the current user by the Codex installer.
+  const standalone = path.win32.join(local, 'Programs', 'OpenAI', 'Codex', 'bin', 'codex.exe');
+  if (hasFile(standalone, existsSync) && !out.includes(standalone)) out.push(standalone);
+  return out;
+}
+
+function macAppBinaries(env, existsSync) {
   const home = env.HOME || '';
   const candidates = [
     '/Applications/Codex.app/Contents/Resources/codex',
@@ -117,25 +195,32 @@ function macAppBinary(env, existsSync) {
         )
       : '',
   ];
-  for (const candidate of candidates) {
-    if (hasFile(candidate, existsSync)) return candidate;
-  }
-  return null;
+  return candidates.filter((candidate) => hasFile(candidate, existsSync));
 }
 
-export function resolveCodexBinary(config = {}, deps = {}) {
+function explicitCodexBinary(config = {}, deps = {}) {
+  const env = deps.env ?? process.env;
+  return String(deps.codexBin ?? config.codexBin ?? env.CODEX_BIN ?? '').trim();
+}
+
+/**
+ * Every place this machine could have a runnable Codex engine, best first.
+ * Keeping the full list lets a sender retry the next candidate when the
+ * current app package disappears mid-update.
+ */
+export function resolveCodexBinaries(config = {}, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const env = deps.env ?? process.env;
   const existsSync = deps.existsSync ?? fs.existsSync;
-  const explicit = String(deps.codexBin ?? config.codexBin ?? env.CODEX_BIN ?? '').trim();
-  if (explicit) return explicit;
+  const explicit = explicitCodexBinary(config, deps);
+  if (explicit) return [explicit];
 
+  const out = [];
   if (platform === 'win32') {
-    const bundled = windowsAppBinary(env, deps, existsSync);
-    if (bundled) return bundled;
+    out.push(...windowsAppBinaries(env, deps, existsSync));
+    out.push(...windowsLocalBinaries(env, deps, existsSync));
   } else if (platform === 'darwin') {
-    const bundled = macAppBinary(env, existsSync);
-    if (bundled) return bundled;
+    out.push(...macAppBinaries(env, existsSync));
   }
 
   const onPath = findOnPath(
@@ -144,5 +229,58 @@ export function resolveCodexBinary(config = {}, deps = {}) {
     platform,
     existsSync,
   );
-  return onPath ?? 'codex';
+  if (onPath) out.push(onPath);
+  out.push('codex');
+
+  const seen = new Set();
+  return out.filter((value) => {
+    const key = platform === 'win32' ? value.toLowerCase() : value;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+export function resolveCodexBinary(config = {}, deps = {}) {
+  return resolveCodexBinaries(config, deps)[0];
+}
+
+export function isSpawnUnavailable(err) {
+  return Boolean(err) && ['ENOENT', 'EACCES', 'EPERM'].includes(err?.code);
+}
+
+/**
+ * Caches the discovered engine between messages but revalidates the path on
+ * every use. Codex desktop installs each update into a new versioned
+ * WindowsApps folder, so a path that worked at startup stops existing after
+ * an auto-update; when that happens the resolver rediscovers the new package
+ * instead of failing every phone prompt with "Codex app was not found".
+ */
+export function createCodexBinaryResolver(config = {}, deps = {}) {
+  const existsSync = deps.existsSync ?? fs.existsSync;
+  const explicit = Boolean(explicitCodexBinary(config, deps));
+  let cached = null;
+
+  function resolve() {
+    if (explicit) return explicitCodexBinary(config, deps);
+    if (cached && cached !== 'codex' && hasFile(cached, existsSync)) return cached;
+    cached = resolveCodexBinaries(config, deps)[0];
+    return cached;
+  }
+
+  function next(tried = new Set()) {
+    if (explicit) return null;
+    for (const candidate of resolveCodexBinaries(config, deps)) {
+      if (tried.has(candidate)) continue;
+      cached = candidate;
+      return candidate;
+    }
+    return null;
+  }
+
+  function remember(binary) {
+    if (!explicit && binary) cached = binary;
+  }
+
+  return { resolve, next, remember, explicit };
 }

@@ -739,3 +739,71 @@ test('a rejected plan call never becomes the task list', async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a prompt after a Codex auto-update retries with the newly installed package', async () => {
+  const dir = tempDir('cr-codex-update-');
+  try {
+    const day = path.join(dir, 'sessions', '2026', '12', '18');
+    fs.mkdirSync(day, { recursive: true });
+    fs.writeFileSync(
+      path.join(day, `rollout-2026-12-18T00-00-00-${UUID}.jsonl`),
+      [meta(0), userMessage(1, 'hello'), task(2, 'task_started')].join(''),
+    );
+
+    const oldPackage = 'OpenAI.Codex_26.1212.5555.0_x64__aaaa';
+    const newPackage = 'OpenAI.Codex_26.1215.2850.0_x64__bbbb';
+    const oldPath = `C:\\Program Files\\WindowsApps\\${oldPackage}\\app\\resources\\codex.exe`;
+    const newPath = `C:\\Program Files\\WindowsApps\\${newPackage}\\app\\resources\\codex.exe`;
+    const packagesKey =
+      'HKCU\\Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages';
+    let activePackage = oldPackage;
+    let oldBroken = false;
+    const tried = [];
+
+    const codex = createCodex(
+      { codexDir: dir },
+      quietLog(),
+      {
+        platform: 'win32',
+        env: {
+          ProgramFiles: 'C:\\Program Files',
+          LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local',
+          Path: '',
+        },
+        // A removed package normally fails the pre-spawn existence check;
+        // keep the old path "present" here to exercise the ENOENT retry too.
+        existsSync: (file) => file === oldPath || file === newPath,
+        execFileSync: (command) =>
+          command === 'reg.exe' ? `${packagesKey}\\${activePackage}\r\n` : '',
+        readdirSync: () => [],
+        statSync: () => ({ mtimeMs: 0 }),
+        execFile: (command, args, options, callback) => {
+          tried.push(command);
+          if (command === oldPath && oldBroken) {
+            callback(Object.assign(new Error('spawn codex ENOENT'), { code: 'ENOENT' }), '', '');
+            return;
+          }
+          callback(null, '', '');
+        },
+      },
+    );
+
+    const first = await codex.send(UUID, 'first');
+    assert.equal(first.delivery, 'direct');
+    assert.deepEqual(tried, [oldPath]);
+
+    // Codex auto-updates while the bridge is running: the registry now lists
+    // the new WindowsApps package and launching the cached old one fails.
+    oldBroken = true;
+    activePackage = newPackage;
+    const second = await codex.send(UUID, 'second');
+    assert.equal(second.delivery, 'direct');
+    assert.deepEqual(tried, [oldPath, oldPath, newPath]);
+
+    // The working binary is remembered, so the next prompt goes straight to it.
+    await codex.send(UUID, 'third');
+    assert.deepEqual(tried, [oldPath, oldPath, newPath, newPath]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

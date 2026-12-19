@@ -5,7 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
-import { createOpencode } from '../src/opencode.mjs';
+import { createOpencode, opencodeServiceFiles } from '../src/opencode.mjs';
 
 /**
  * The OpenCode half of the bridge, tested against a mock of OpenCode's local
@@ -543,4 +543,29 @@ test('a failed first look does not cache an empty list as fresh', async () => {
     await new Promise((r) => server.close(r));
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test('OpenCode looks for its service password in Windows app-data fallbacks', () => {
+  assert.deepEqual(
+    opencodeServiceFiles(
+      { opencodeServiceFile: 'D:\\custom\\service.json' },
+      {},
+      'C:\\Users\\u',
+      'win32',
+    ),
+    ['D:\\custom\\service.json'],
+  );
+
+  const home = 'C:\\Users\\u';
+  const env = {
+    APPDATA: 'C:\\Users\\u\\AppData\\Roaming',
+    LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local',
+  };
+  const files = opencodeServiceFiles({}, env, home, 'win32');
+  assert.equal(files[0], path.join(home, '.config', 'opencode', 'service.json'));
+  assert.ok(files.includes(path.join(env.APPDATA, 'opencode', 'service.json')));
+  assert.ok(files.includes(path.join(env.APPDATA, 'rune-opencode.stable', 'service.json')));
+  assert.ok(files.includes(path.join(env.LOCALAPPDATA, 'opencode', 'service.json')));
+  assert.ok(files.includes(path.join(home, '.opencode', 'service.json')));
+  assert.equal(new Set(files).size, files.length);
 });

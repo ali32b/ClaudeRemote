@@ -561,9 +561,34 @@ function typeId(part, messageId) {
   return messageId ? `${messageId}:${typeof part.name === 'string' ? part.name : 'tool'}` : null;
 }
 
+/**
+ * Where OpenCode keeps its local service password. The canonical location is
+ * ~/.config/opencode/service.json on every platform; on Windows some builds
+ * have used the app-data folders as well, so try those if the canonical file
+ * is absent. An explicit --opencode-service path is respected on its own.
+ */
+export function opencodeServiceFiles(
+  config = {},
+  env = process.env,
+  home = os.homedir(),
+  platform = process.platform,
+) {
+  const explicit = String(config.opencodeServiceFile ?? '').trim();
+  if (explicit) return [explicit];
+  const files = [path.join(home, '.config', 'opencode', 'service.json')];
+  if (platform === 'win32') {
+    const appData = env.APPDATA || '';
+    const localAppData = env.LOCALAPPDATA || '';
+    if (appData) files.push(path.join(appData, 'opencode', 'service.json'));
+    if (appData) files.push(path.join(appData, 'rune-opencode.stable', 'service.json'));
+    if (localAppData) files.push(path.join(localAppData, 'opencode', 'service.json'));
+    if (home) files.push(path.join(home, '.opencode', 'service.json'));
+  }
+  return [...new Set(files)];
+}
+
 export function createOpencode(config = {}, log = console) {
-  const serviceFile =
-    config.opencodeServiceFile || path.join(os.homedir(), '.config', 'opencode', 'service.json');
+  const serviceFiles = opencodeServiceFiles(config);
   const explicitUrl = (config.opencodeUrl || process.env.OPENCODE_URL || '')
     .trim()
     .replace(/\/+$/, '');
@@ -583,12 +608,15 @@ export function createOpencode(config = {}, log = console) {
 
   function password() {
     if (explicitPassword) return explicitPassword;
-    try {
-      const saved = JSON.parse(fs.readFileSync(serviceFile, 'utf8'));
-      return typeof saved.password === 'string' && saved.password ? saved.password : null;
-    } catch {
-      return null;
+    for (const serviceFile of serviceFiles) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(serviceFile, 'utf8'));
+        if (typeof saved.password === 'string' && saved.password) return saved.password;
+      } catch {
+        /* try the next known location */
+      }
     }
+    return null;
   }
 
   function scanPorts() {
@@ -596,14 +624,23 @@ export function createOpencode(config = {}, log = console) {
       const done = (ports) => resolve(ports);
       try {
         if (process.platform === 'win32') {
-          const script =
-            "Get-CimInstance Win32_Process -Filter \"Name like 'opencode%'\" | " +
-            'ForEach-Object { Get-NetTCPConnection -OwningProcess $_.ProcessId -State Listen ' +
-            '-ErrorAction SilentlyContinue } | Select-Object -ExpandProperty LocalPort -Unique';
+          // OpenCode's service normally runs as opencode-cli.exe or
+          // opencode.exe, but on some installs it is a node/bun wrapper whose
+          // command line mentions opencode. Look for both, without probing
+          // every listener on the machine.
+          const script = [
+            '$pids = @(Get-CimInstance Win32_Process -Filter "Name like \'opencode%\'" | ForEach-Object { $_.ProcessId })',
+            'if ($pids.Count -eq 0) {',
+            '  $pids = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -notmatch \'^(powershell|pwsh|cmd|conhost)\\.exe$\' -and $_.CommandLine -and $_.CommandLine -match \'opencode\' } | ForEach-Object { $_.ProcessId })',
+            '}',
+            'if ($pids.Count -gt 0) {',
+            '  Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $pids -contains $_.OwningProcess } | Select-Object -ExpandProperty LocalPort -Unique',
+            '}',
+          ].join('\n');
           execFile(
             'powershell.exe',
             ['-NoProfile', '-NonInteractive', '-Command', script],
-            { windowsHide: true, timeout: 3000 },
+            { windowsHide: true, timeout: 12_000 },
             (err, stdout) => {
               if (err) return done([]);
               done(
@@ -653,23 +690,42 @@ export function createOpencode(config = {}, log = console) {
       const bases = [];
       if (explicitUrl) bases.push(explicitUrl);
       else {
-        for (const port of [...(await scanPorts()), 28894, 4096]) {
+        // Default ports are tried first so the usual install connects
+        // immediately; the process/port scan is only a fallback for builds
+        // that picked another port.
+        for (const port of [28894, 4096]) {
           const base = `http://127.0.0.1:${port}`;
           if (!bases.includes(base)) bases.push(base);
         }
       }
-      for (const base of bases) {
-        try {
-          const info = await getJson(base, '/api/info', auth, 1500);
-          if (info && typeof info === 'object') {
-            connection = { base, auth };
-            log.log(`[opencode] connected to ${base} (version ${info.version ?? '?'})`);
-            return connection;
+      const tried = new Set();
+      const attempt = async (list) => {
+        for (const base of list) {
+          if (tried.has(base)) continue;
+          tried.add(base);
+          try {
+            const info = await getJson(base, '/api/info', auth, 1500);
+            if (info && typeof info === 'object') {
+              connection = { base, auth };
+              log.log(`[opencode] connected to ${base} (version ${info.version ?? '?'})`);
+              return connection;
+            }
+          } catch {
+            /* try the next candidate */
           }
-        } catch {
-          /* try the next candidate */
         }
+        return null;
+      };
+      let found = await attempt(bases);
+      if (!found && !explicitUrl) {
+        const scanned = [];
+        for (const port of await scanPorts()) {
+          const base = `http://127.0.0.1:${port}`;
+          if (!tried.has(base)) scanned.push(base);
+        }
+        found = await attempt(scanned);
       }
+      if (found) return found;
       failedAt = Date.now();
       if (!announced) {
         announced = true;
