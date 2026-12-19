@@ -8,9 +8,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -28,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,6 +41,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -50,6 +54,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Done
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowRight
@@ -76,6 +81,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -90,10 +96,12 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -113,7 +121,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import com.clauderemote.app.AppViewModel
 import com.clauderemote.app.ChatImageState
 import com.clauderemote.app.data.Ask
@@ -124,6 +135,7 @@ import com.clauderemote.app.data.InboundPolicy
 import com.clauderemote.app.data.Photo
 import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.PlanItem
+import com.clauderemote.app.data.QueuedMessage
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
 import com.clauderemote.app.data.Turn
@@ -161,12 +173,17 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val sendError by vm.sendError.collectAsStateWithLifecycle()
     val sendNotice by vm.sendNotice.collectAsStateWithLifecycle()
     val inbound by vm.inbound.collectAsStateWithLifecycle()
+    val queued by vm.queued.collectAsStateWithLifecycle()
+    val queueBusyId by vm.queueBusyId.collectAsStateWithLifecycle()
     val connected by vm.connected.collectAsStateWithLifecycle()
     val chatLoaded by vm.chatLoaded.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
     val connectionError by vm.sessionsError.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var confirmEnable by remember { mutableStateOf(false) }
+    var editTarget by remember { mutableStateOf<QueuedMessage?>(null) }
+    var editText by remember { mutableStateOf("") }
+    var deleteTarget by remember { mutableStateOf<QueuedMessage?>(null) }
     // A picked photo uploads at once; the send then carries the path the
     // bridge saved it to, which is exactly what the session can read.
     var photo by remember { mutableStateOf<PhotoReady?>(null) }
@@ -203,6 +220,8 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     // view model still has it open, and re-opening would wipe the transcript
     // it already holds.
     LaunchedEffect(session.sessionId) {
+        editTarget = null
+        deleteTarget = null
         if (vm.openSessionId != session.sessionId) vm.openChat(session.sessionId)
     }
 
@@ -485,8 +504,9 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
             if (notice != null) {
                 Text(
                     notice.text,
-                    // A held message is not a success; amber says so.
-                    color = if (notice.held) Amber else Mint,
+                    // A held or queued message is not a completed delivery;
+                    // amber says so.
+                    color = if (notice.held || notice.queued) Amber else Mint,
                     style = MaterialTheme.typography.labelSmall,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                 )
@@ -494,6 +514,21 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
 
             inbound?.takeIf { !it.autoDelivery }?.let { policy ->
                 DeliveryBanner(policy = policy, onEnable = { confirmEnable = true })
+            }
+
+            if (session.kind == "codex" && queued.isNotEmpty()) {
+                QueuedMessagesPanel(
+                    items = queued,
+                    busyId = queueBusyId,
+                    onEdit = { item ->
+                        editTarget = item
+                        editText = item.text
+                    },
+                    onDelete = { item -> deleteTarget = item },
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp)
+                        .padding(bottom = 4.dp),
+                )
             }
 
             Composer(
@@ -531,6 +566,70 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 },
                 dismissButton = {
                     TextButton(onClick = { confirmEnable = false }) { Text("Cancel") }
+                },
+                containerColor = InkElevated,
+                titleContentColor = TextHi,
+                textContentColor = TextLo,
+            )
+        }
+
+        editTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { editTarget = null },
+                title = { Text("Edit queued message") },
+                text = {
+                    OutlinedTextField(
+                        value = editText,
+                        onValueChange = { editText = it },
+                        placeholder = { Text("Message…") },
+                        maxLines = 6,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 100.dp),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = editText.isNotBlank() && queueBusyId == null,
+                        onClick = {
+                            val targetId = target.id
+                            val updated = editText.trim()
+                            editTarget = null
+                            vm.editQueued(targetId, updated)
+                        },
+                    ) { Text("Save") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { editTarget = null }) { Text("Cancel") }
+                },
+                containerColor = InkElevated,
+                titleContentColor = TextHi,
+                textContentColor = TextLo,
+            )
+        }
+
+        deleteTarget?.let { target ->
+            AlertDialog(
+                onDismissRequest = { deleteTarget = null },
+                title = { Text("Delete queued message?") },
+                text = {
+                    Text(
+                        target.text.trim().take(600),
+                        color = TextLo,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = queueBusyId == null,
+                        onClick = {
+                            val targetId = target.id
+                            deleteTarget = null
+                            vm.deleteQueued(targetId)
+                        },
+                    ) { Text("Delete", color = Rose) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deleteTarget = null }) { Text("Cancel") }
                 },
                 containerColor = InkElevated,
                 titleContentColor = TextHi,
@@ -1653,13 +1752,19 @@ private fun ActivityGroup(
     // this group: they draw every tool inline below.
     val header = actionLabel(latest, live)
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    val lifecycleOwner = LocalLifecycleOwner.current
     // The run's elapsed time, refreshed five times rarer than once a second.
     // Every refresh recomposes this header and draws a frame; a one-second
     // tick was sixty of them a minute on a screen that was otherwise still.
-    LaunchedEffect(live) {
-        while (live) {
-            now = System.currentTimeMillis()
-            delay(5_000)
+    // The timer follows the screen: once the app is backgrounded it stops
+    // waking the CPU until the reader comes back.
+    LaunchedEffect(live, lifecycleOwner) {
+        if (!live) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                now = System.currentTimeMillis()
+                delay(5_000)
+            }
         }
     }
     val duration = durationText(
@@ -2706,6 +2811,7 @@ private fun stripPeerWrapper(text: String): String {
  * a tall screenshot is not cropped to the card's shape and pinch zooms in.
  */
 @Composable
+@OptIn(ExperimentalFoundationApi::class)
 private fun SessionImageCard(
     row: TimelineRow.Image,
     state: ChatImageState?,
@@ -2742,6 +2848,10 @@ private fun SessionImageCard(
         when (state) {
             is ChatImageState.Ready -> {
                 var zoom by remember { mutableStateOf(false) }
+                val context = LocalContext.current
+                val scope = rememberCoroutineScope()
+                val ready = state
+                val share: () -> Unit = { scope.launch { shareChatImage(context, ready) } }
                 val bitmap = remember(state.bitmap) { state.bitmap.asImageBitmap() }
                 Image(
                     bitmap = bitmap,
@@ -2752,14 +2862,19 @@ private fun SessionImageCard(
                         .aspectRatio((bitmap.width.toFloat() / bitmap.height).coerceIn(0.5f, 3f))
                         .clip(shape)
                         .border(1.dp, Line, shape)
-                        .clickable { zoom = true },
+                        .combinedClickable(
+                            onClickLabel = "View image",
+                            onLongClickLabel = "Share image",
+                            onClick = { zoom = true },
+                            onLongClick = share,
+                        ),
                 )
                 if (zoom) {
                     Dialog(
                         onDismissRequest = { zoom = false },
                         properties = DialogProperties(usePlatformDefaultWidth = false),
                     ) {
-                        ZoomedImage(bitmap, onDismiss = { zoom = false })
+                        ZoomedImage(bitmap, onDismiss = { zoom = false }, onShare = share)
                     }
                 }
             }
@@ -2831,11 +2946,13 @@ private fun SessionImageCard(
  * jumps between fit and 2.5x.
  */
 @Composable
-private fun ZoomedImage(bitmap: ImageBitmap, onDismiss: () -> Unit) {
+private fun ZoomedImage(bitmap: ImageBitmap, onDismiss: () -> Unit, onShare: () -> Unit) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var view by remember { mutableStateOf(IntSize.Zero) }
     val ratio = bitmap.width.toFloat() / bitmap.height
+    val haptics = LocalHapticFeedback.current
+    val currentOnShare by rememberUpdatedState(onShare)
 
     fun fitted(): Size {
         val boxW = view.width.toFloat()
@@ -2871,6 +2988,10 @@ private fun ZoomedImage(bitmap: ImageBitmap, onDismiss: () -> Unit) {
                 detectTapGestures(
                     onTap = { if (scale > 1.01f) reset() else onDismiss() },
                     onDoubleTap = { if (scale > 1.01f) reset() else scale = 2.5f },
+                    onLongPress = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        currentOnShare()
+                    },
                 )
             },
         contentAlignment = Alignment.Center,
@@ -3098,6 +3219,108 @@ private fun displayName(context: Context, uri: Uri): String {
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
     }.getOrNull()
     return own?.takeIf { it.isNotBlank() } ?: "photo"
+}
+
+@Composable
+private fun QueuedMessagesPanel(
+    items: List<QueuedMessage>,
+    busyId: String?,
+    onEdit: (QueuedMessage) -> Unit,
+    onDelete: (QueuedMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Amber.copy(alpha = 0.06f), RoundedCornerShape(16.dp))
+            .border(1.dp, Amber.copy(alpha = 0.25f), RoundedCornerShape(16.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Queued",
+                style = MaterialTheme.typography.labelMedium,
+                color = Amber,
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                items.size.toString(),
+                style = MaterialTheme.typography.labelSmall,
+                color = Amber.copy(alpha = 0.8f),
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                "Runs after this turn",
+                style = MaterialTheme.typography.labelSmall,
+                color = TextLo.copy(alpha = 0.75f),
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(max = 176.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items.forEach { item ->
+                val busy = busyId == item.id
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Amber.copy(alpha = 0.09f), RoundedCornerShape(12.dp))
+                        .border(1.dp, Amber.copy(alpha = 0.30f), RoundedCornerShape(12.dp))
+                        .padding(start = 11.dp, top = 9.dp, end = 4.dp, bottom = 9.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        item.text,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextHi,
+                        maxLines = 4,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (busy) {
+                        Box(
+                            modifier = Modifier.size(36.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = Amber,
+                            )
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { onEdit(item) },
+                            enabled = item.canEdit,
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Edit,
+                                contentDescription = "Edit queued message",
+                                tint = if (item.canEdit) TextLo else TextLo.copy(alpha = 0.35f),
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = { onDelete(item) },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "Delete queued message",
+                                tint = TextLo,
+                                modifier = Modifier.size(17.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

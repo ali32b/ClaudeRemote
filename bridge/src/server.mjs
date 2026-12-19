@@ -620,13 +620,38 @@ button above. Pair on your own network — at home, or through your own tunnel.<
     return res.crEnc ? JSON.stringify({ enc: seal(res.crEnc.key, res.crEnc.aad, json) }) : json;
   }
 
+  function writeEvent(res, event, data) {
+    try {
+      res.write(`event: ${event}\ndata: ${sseData(res, data)}\n\n`);
+    } catch {
+      sseClients.delete(res);
+    }
+  }
+
   function broadcast(event, data) {
+    for (const res of sseClients) writeEvent(res, event, data);
+  }
+
+  /**
+   * A chat event says "this transcript grew", and only the chat on screen can
+   * use it. The app subscribes with ?chat=<sessionId> while a chat is open
+   * and ?chat= while it is on the session list; an older app sends no chat
+   * parameter and still receives every event. That keeps one phone watching
+   * one chat from waking its radio for every other thread working away.
+   */
+  function broadcastChat(sessionId) {
     for (const res of sseClients) {
-      try {
-        res.write(`event: ${event}\ndata: ${sseData(res, data)}\n\n`);
-      } catch {
-        sseClients.delete(res);
-      }
+      const wanted = res.crChat;
+      if (wanted != null && wanted !== sessionId) continue;
+      writeEvent(res, 'chat', { sessionId });
+    }
+  }
+
+  function broadcastQueue(sessionId, items) {
+    for (const res of sseClients) {
+      const wanted = res.crChat;
+      if (wanted != null && wanted !== sessionId) continue;
+      writeEvent(res, 'queue', { sessionId, items });
     }
   }
 
@@ -918,6 +943,11 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
 
       if (req.method === 'GET' && path === '/api/events') {
+        // ?chat=<sessionId> narrows chat events to the one chat on screen;
+        // ?chat= marks a new app that has no chat open. A missing parameter
+        // keeps the old broadcast-to-everyone behaviour for older apps.
+        const chatParam = url.searchParams.get('chat');
+        res.crChat = chatParam === null ? null : chatParam;
         res.writeHead(200, {
           ...CORS,
           'content-type': 'text/event-stream; charset=utf-8',
@@ -928,6 +958,10 @@ there again, or restart the bridge.</p></main></body></html>`);
         res.write(`event: sessions\ndata: ${sseData(res, JSON.parse(await snapshot()))}\n\n`);
         sseClients.add(res);
         log.log(`[bridge] session stream opened (${sseClients.size} open)`);
+        // Confirm a fresh subscription with one chat event for its chat: a
+        // change that lands between the app's first transcript pull and this
+        // stream opening would otherwise wait for the next change.
+        if (res.crChat) writeEvent(res, 'chat', { sessionId: res.crChat });
         const heartbeat = setInterval(() => {
           try {
             res.write(': ping\n\n');
@@ -1053,6 +1087,67 @@ there again, or restart the bridge.</p></main></body></html>`);
           );
         }
         sendJson(res, 200, { ok: true, ...push.status() });
+        return;
+      }
+
+      const queueMatch = /^\/api\/sessions\/([^/]+)\/queue(?:\/([^/]+))?$/.exec(path);
+      if (queueMatch) {
+        const sessionId = decodeURIComponent(queueMatch[1]);
+        const queuedId = queueMatch[2] ? decodeURIComponent(queueMatch[2]) : null;
+        if (!sessionId.startsWith('codex:')) {
+          sendJson(res, 400, { error: 'only Codex sessions have a message queue' });
+          return;
+        }
+        const codexId = sessionId.slice('codex:'.length);
+        const session = codex.getSession(codexId);
+        if (!session) {
+          sendJson(res, 404, { error: 'no such live session' });
+          return;
+        }
+        if (req.method === 'GET' && !queuedId) {
+          sendJson(res, 200, { ok: true, ...(await codex.listQueue(codexId)) });
+          return;
+        }
+        if (req.method === 'PATCH' && queuedId) {
+          let raw = await readBody(req);
+          if (res.crEnc) {
+            try {
+              const envelope = JSON.parse(raw || '{}');
+              if (typeof envelope.enc !== 'string') throw new Error('encrypted body required');
+              raw = open(res.crEnc.key, res.crEnc.aad, envelope.enc);
+            } catch {
+              sendJson(res, 400, { error: 'could not decrypt body' });
+              return;
+            }
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(raw || '{}');
+          } catch {
+            sendJson(res, 400, { error: 'body must be JSON' });
+            return;
+          }
+          const text = typeof parsed.text === 'string' ? parsed.text.trim() : '';
+          if (!text) {
+            sendJson(res, 400, { error: 'text is required' });
+            return;
+          }
+          if (text.length > MAX_TEXT) {
+            sendJson(res, 413, { error: `text longer than ${MAX_TEXT} characters` });
+            return;
+          }
+          const result = await codex.updateQueued(codexId, queuedId, text);
+          if (Array.isArray(result.items)) broadcastQueue(sessionId, result.items);
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        if (req.method === 'DELETE' && queuedId) {
+          const result = await codex.deleteQueued(codexId, queuedId);
+          if (Array.isArray(result.items)) broadcastQueue(sessionId, result.items);
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        sendJson(res, 405, { error: 'method not allowed' });
         return;
       }
 
@@ -1309,9 +1404,20 @@ there again, or restart the bridge.</p></main></body></html>`);
         if (codexId) {
           // Busy threads queue through the app server; idle threads resume
           // headlessly and fall back to the queue if the app holds the lock.
-          await codex.send(codexId, text);
-          log.log(`[bridge] codex message sent session=${sessionId} chars=${text.length}`);
-          sendJson(res, 200, { ok: true, delivery: 'direct', inbound: null });
+          // Say which one happened: the phone must not call a queued prompt
+          // delivered when it only waits behind the running turn.
+          const result = await codex.send(codexId, text);
+          const delivery = result?.delivery === 'queued' ? 'queued' : 'direct';
+          log.log(
+            `[bridge] codex message sent session=${sessionId} chars=${text.length} delivery=${delivery}`,
+          );
+          const payload = { ok: true, delivery, inbound: null };
+          if (Array.isArray(result?.queue)) payload.queue = result.queue;
+          if (typeof result?.queueSupported === 'boolean') {
+            payload.queueSupported = result.queueSupported;
+          }
+          if (Array.isArray(result?.queue)) broadcastQueue(sessionId, result.queue);
+          sendJson(res, 200, payload);
           return;
         }
 
@@ -1387,6 +1493,53 @@ there again, or restart the bridge.</p></main></body></html>`);
   });
 
   let watcherBusy = false;
+  let queuePollBusy = false;
+  const queueWatch = new Map();
+
+  async function pollWatchedQueues(sessions) {
+    const watched = new Set();
+    for (const res of sseClients) {
+      if (typeof res.crChat === 'string' && res.crChat.startsWith('codex:')) {
+        watched.add(res.crChat);
+      }
+    }
+    for (const sid of [...queueWatch.keys()]) {
+      if (!watched.has(sid)) queueWatch.delete(sid);
+    }
+    const now = Date.now();
+    for (const sid of watched) {
+      const previous = queueWatch.get(sid);
+      if (previous?.unsupported) continue;
+      if (previous && now - previous.at < 2000) continue;
+      const session = sessions.find((item) => item.sessionId === sid);
+      if (!session) {
+        queueWatch.delete(sid);
+        continue;
+      }
+      try {
+        const listed = await codex.listQueue(sid.slice('codex:'.length));
+        if (!listed.supported) {
+          queueWatch.set(sid, { at: now, snapshot: '[]', unsupported: true });
+          continue;
+        }
+        const items = Array.isArray(listed.items) ? listed.items : [];
+        const snapshot = JSON.stringify(items);
+        if (!previous) {
+          queueWatch.set(sid, { at: now, snapshot });
+          if (items.length) broadcastQueue(sid, items);
+          continue;
+        }
+        if (previous.snapshot !== snapshot) {
+          broadcastQueue(sid, items);
+        }
+        queueWatch.set(sid, { at: now, snapshot });
+      } catch {
+        // A transient app-server failure is retried on a later tick.
+        queueWatch.set(sid, { at: now, snapshot: previous?.snapshot ?? '[]' });
+      }
+    }
+  }
+
   const watcher = setInterval(async () => {
     if (closed || watcherBusy) return;
     watcherBusy = true;
@@ -1400,10 +1553,18 @@ there again, or restart the bridge.</p></main></body></html>`);
       // OpenCode sessions have no transcript file here, and Codex keeps its
       // own: each module reports when its thread grew.
       for (const sessionId of opencode.drainChats()) {
-        broadcast('chat', { sessionId });
+        broadcastChat(sessionId);
       }
       for (const sessionId of codex.drainChats()) {
-        broadcast('chat', { sessionId });
+        broadcastChat(sessionId);
+      }
+      if (!queuePollBusy && sseClients.size > 0) {
+        queuePollBusy = true;
+        pollWatchedQueues(sessions)
+          .catch((err) => log.error('[bridge] queue watcher:', err))
+          .finally(() => {
+            queuePollBusy = false;
+          });
       }
       // Claude's chats are followed on disk, so other kinds are skipped.
       // The same look notices a session's transcript growing. A phone with a
@@ -1430,7 +1591,7 @@ there again, or restart the bridge.</p></main></body></html>`);
         const prev = chatMarks.get(s.sessionId);
         chatMarks.set(s.sessionId, mark);
         if (prev !== undefined && prev !== mark) {
-          broadcast('chat', { sessionId: s.sessionId });
+          broadcastChat(s.sessionId);
         }
         // Follow the task list even while no chat is open on the phone: the
         // Code tab keeps writing update_plan calls that must not be missed.
@@ -1495,6 +1656,8 @@ there again, or restart the bridge.</p></main></body></html>`);
         close() {
           closed = true;
           clearInterval(watcher);
+          queueWatch.clear();
+          codex.close?.();
           for (const res of sseClients) {
             try {
               res.end();

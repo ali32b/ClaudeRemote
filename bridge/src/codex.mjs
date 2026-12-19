@@ -6,6 +6,7 @@ import {
   createCodexBinaryResolver,
   isSpawnUnavailable,
 } from './codex-bin.mjs';
+import { createCodexQueueClient } from './codex-app-server.mjs';
 
 /**
  * Codex Desktop support for the bridge.
@@ -44,6 +45,8 @@ const BUSY_STALE_MS = 30 * 60 * 1000;
 // reports the conflict after a few seconds, so wait long enough to notice it
 // and fall back to `codex queue` instead of reporting a lost message.
 const RESUME_START_TIMEOUT_MS = 8000;
+const QUEUE_START_WAIT_MS = 3000;
+const QUEUE_START_POLL_MS = 150;
 const LOCK_CONFLICT = /lock|in use|already|writer/i;
 const IMAGE_DATA_URI = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([A-Za-z0-9+/=\s]+)$/i;
 const ROLLOUT_NAME =
@@ -84,6 +87,35 @@ function firstLine(value, max = 300) {
   const text = String(value ?? '').trim();
   if (!text) return '';
   return text.split('\n')[0].slice(0, max);
+}
+
+/** Plain text of a queued submission's input list, for the phone's bubble. */
+function queuedText(input) {
+  const parts = Array.isArray(input) ? input : [];
+  return parts
+    .map((part) => {
+      if (!part || typeof part !== 'object') return '';
+      if (part.type === 'text') return typeof part.text === 'string' ? part.text : '';
+      if (part.type === 'localImage' || part.type === 'image') {
+        const file =
+          typeof part.path === 'string' ? part.path.split(/[\\/]/).pop() : '';
+        return file ? `[image: ${file}]` : '[image]';
+      }
+      if (part.type === 'mention' || part.type === 'skill') {
+        const name = part.name || part.path || '';
+        return name ? `[${part.type}: ${name}]` : `[${part.type}]`;
+      }
+      return `[${String(part.type || 'attachment')}]`;
+    })
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+    .slice(0, MAX_TEXT);
+}
+
+function queuedMessage(raw) {
+  const id = typeof raw?.id === 'string' ? raw.id : '';
+  return { id, text: queuedText(raw?.input), canEdit: Boolean(id) };
 }
 
 /**
@@ -271,6 +303,7 @@ function emptyFile(file) {
     meta: null,
     lastOrd: -1,
     lastTs: null,
+    turnId: null,
     mtime: 0,
   };
 }
@@ -354,6 +387,18 @@ export function createCodex(config = {}, log = console, deps = {}) {
   const sessionsRoot = root ? path.join(root, 'sessions') : null;
   const indexPath = root ? path.join(root, 'session_index.jsonl') : null;
   const running = new Map();
+  const queueStartWaitMs =
+    Number.isFinite(deps.queueStartWaitMs) && deps.queueStartWaitMs >= 0
+      ? deps.queueStartWaitMs
+      : QUEUE_START_WAIT_MS;
+  const queueClient =
+    deps.queueClient ??
+    createCodexQueueClient({
+      codexBinary,
+      root,
+      spawn: deps.spawnAppServer ?? spawn,
+      log,
+    });
 
   const states = new Map();
   const pendingChats = new Set();
@@ -466,6 +511,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
         cwd: null,
         startedAt: null,
         lastTs: null,
+        lastUserTs: null,
         lastTask: null,
         mark: undefined,
         built: false,
@@ -509,11 +555,19 @@ export function createCodex(config = {}, log = console, deps = {}) {
     if (record.type === 'event_msg') {
       const kind = payload.type;
       if (kind === 'task_started' || kind === 'task_complete' || kind === 'turn_aborted') {
+        const turnId =
+          typeof payload.turn_id === 'string'
+            ? payload.turn_id
+            : typeof payload.turn_attribution?.turn_id === 'string'
+              ? payload.turn_attribution.turn_id
+              : null;
+        if (turnId) file.turnId = turnId;
         file.items.push({
           ord,
           ts,
           kind: 'task',
           task: kind === 'task_started' ? 'started' : kind === 'task_complete' ? 'complete' : 'aborted',
+          turnId,
         });
         return true;
       }
@@ -588,7 +642,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
       if (rawName === 'update_plan') {
         const plan = planOf(input);
         if (!plan || !callId) return false;
-        file.items.push({ ord, ts, kind: 'plan', callId, plan });
+        file.items.push({ ord, ts, kind: 'plan', callId, plan, turnId: file.turnId });
         return true;
       }
       const name = TOOL_ALIASES[rawName] ?? rawName;
@@ -685,6 +739,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
       file.loc.clear();
       file.meta = null;
       file.lastOrd = -1;
+      file.turnId = null;
       changed = true;
     }
     file.mtime = stat.mtimeMs;
@@ -747,9 +802,16 @@ export function createCodex(config = {}, log = console, deps = {}) {
       if (item.kind === 'result' && item.callId && item.error) failed.add(item.callId);
     }
     let plan = null;
+    let planTurnId = null;
+    let currentTurnId = null;
     let lastTask = null;
     let firstUser = '';
     let lastTs = null;
+    // When the person last wrote in this thread. The session list is ordered
+    // by it so a working turn (tool calls and results landing every few
+    // seconds) cannot keep swapping two active threads' places and making the
+    // bridge rebroadcast the whole list to the phone.
+    let lastUserTs = null;
     let cwd = null;
     let startedAt = null;
 
@@ -766,12 +828,14 @@ export function createCodex(config = {}, log = console, deps = {}) {
       if (item.ts && (!lastTs || item.ts > lastTs)) lastTs = item.ts;
       if (item.kind === 'task') {
         lastTask = item;
+        if (item.turnId) currentTurnId = item.turnId;
         continue;
       }
       if (item.kind === 'plan') {
         hidden.add(item.callId);
         if (failed.has(item.callId)) continue;
         plan = item.plan;
+        planTurnId = item.turnId ?? null;
         entries.push({
           uuid: `c${item.ord}`,
           role: 'assistant',
@@ -868,6 +932,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
       }
       if (item.kind === 'user') {
         if (!firstUser && item.text) firstUser = item.text;
+        if (item.ts && (!lastUserTs || item.ts > lastUserTs)) lastUserTs = item.ts;
         entries.push({
           uuid: `c${item.ord}`,
           role: 'user',
@@ -921,10 +986,16 @@ export function createCodex(config = {}, log = console, deps = {}) {
 
     const title = loadTitles().get(state.uuid);
     state.entries = entries;
-    state.plan = plan;
+    // Codex treats the checklist as per-turn state (`turn/plan/updated`
+    // carries a turnId). A plan left behind by an earlier turn — or by a
+    // turn that has already ended — is stale, so the phone must not keep
+    // showing it as if work were still on those steps.
+    const planTurnMatches = !planTurnId || !currentTurnId || planTurnId === currentTurnId;
+    state.plan = plan && lastTask?.task === 'started' && planTurnMatches ? plan : null;
     state.cwd = cwd;
     state.startedAt = startedAt;
     state.lastTs = lastTs;
+    state.lastUserTs = lastUserTs;
     state.lastTask = lastTask?.task ?? null;
     state.name =
       title || firstLine(firstUser, 120) || (entries.length ? 'Codex session' : 'Codex session');
@@ -1017,7 +1088,9 @@ export function createCodex(config = {}, log = console, deps = {}) {
     list.sort((a, b) => {
       const left = states.get(a.sessionId.slice('codex:'.length));
       const right = states.get(b.sessionId.slice('codex:'.length));
-      return String(right?.lastTs ?? '').localeCompare(String(left?.lastTs ?? ''));
+      const rightKey = right?.lastUserTs ?? right?.lastTs ?? '';
+      const leftKey = left?.lastUserTs ?? left?.lastTs ?? '';
+      return String(rightKey).localeCompare(String(leftKey));
     });
     // Threads end; their parsed state would otherwise live for the life of
     // the process.
@@ -1117,6 +1190,172 @@ export function createCodex(config = {}, log = console, deps = {}) {
     throw httpError(404, 'image not found');
   }
 
+  function queueHttpError(err, action) {
+    const kind = err?.queueKind;
+    if (kind === 'unsupported') {
+      return httpError(501, 'This Codex version does not support queue controls');
+    }
+    if (kind === 'unavailable') return httpError(503, CODEX_MISSING_MESSAGE);
+    if (kind === 'uncertain') {
+      return httpError(
+        502,
+        'Codex did not answer in time — the message may already be queued; check the chat before sending it again',
+      );
+    }
+    const detail = String(err?.message ?? err ?? 'unknown error')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 240);
+    return httpError(502, `Codex could not ${action}: ${detail || 'unknown error'}`);
+  }
+
+  async function rawQueue(uuid) {
+    const data = [];
+    let cursor = null;
+    for (let page = 0; page < 10; page += 1) {
+      const result = await queueClient.list(uuid, { cursor, limit: 100 });
+      const chunk = Array.isArray(result?.data) ? result.data : [];
+      data.push(...chunk);
+      const next =
+        typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : null;
+      if (!next || chunk.length === 0) break;
+      cursor = next;
+    }
+    return data;
+  }
+
+  async function queueSnapshot(uuid) {
+    const raw = await rawQueue(uuid);
+    return raw.map(queuedMessage).filter((item) => item.id);
+  }
+
+  async function listQueue(uuid) {
+    const state = ensure(String(uuid ?? '').toLowerCase());
+    if (!state) throw httpError(404, 'no such Codex thread');
+    try {
+      return { supported: true, items: await queueSnapshot(state.uuid) };
+    } catch (err) {
+      if (err?.queueKind === 'unsupported') return { supported: false, items: [] };
+      throw queueHttpError(err, 'list the queue');
+    }
+  }
+
+  async function updateQueued(uuid, queuedSubmissionId, text) {
+    const message = String(text ?? '').trim();
+    if (!message) throw httpError(400, 'text is required');
+    const id = String(queuedSubmissionId ?? '').trim();
+    if (!id) throw httpError(400, 'queuedSubmissionId is required');
+    const state = ensure(String(uuid ?? '').toLowerCase());
+    if (!state) throw httpError(404, 'no such Codex thread');
+    try {
+      const raw = await rawQueue(state.uuid);
+      const existing = raw.find((item) => item?.id === id);
+      if (!existing) throw httpError(404, 'this queued message is no longer waiting');
+      // Replace only the text input; attached images and other input parts
+      // survive an edit exactly as they were queued.
+      const extras = Array.isArray(existing.input)
+        ? existing.input.filter(
+            (part) => part && typeof part === 'object' && part.type !== 'text',
+          )
+        : [];
+      const input = [{ type: 'text', text: message, text_elements: [] }, ...extras];
+      await queueClient.update(state.uuid, id, input);
+      return { supported: true, items: await queueSnapshot(state.uuid) };
+    } catch (err) {
+      if (err?.statusCode) throw err;
+      throw queueHttpError(err, 'update the queued message');
+    }
+  }
+
+  async function deleteQueued(uuid, queuedSubmissionId) {
+    const id = String(queuedSubmissionId ?? '').trim();
+    if (!id) throw httpError(400, 'queuedSubmissionId is required');
+    const state = ensure(String(uuid ?? '').toLowerCase());
+    if (!state) throw httpError(404, 'no such Codex thread');
+    try {
+      const result = await queueClient.delete(state.uuid, id);
+      if (result && result.deleted === false) {
+        throw httpError(404, 'this queued message is no longer waiting');
+      }
+      return { supported: true, items: await queueSnapshot(state.uuid) };
+    } catch (err) {
+      if (err?.statusCode) throw err;
+      throw queueHttpError(err, 'delete the queued message');
+    }
+  }
+
+  async function addQueued(state, message, { waitForStart = false } = {}) {
+    try {
+      const response = await queueClient.add(state.uuid, message);
+      const added = queuedMessage(response?.queuedSubmission);
+      let items = null;
+      try {
+        items = await queueSnapshot(state.uuid);
+      } catch {
+        items = null;
+      }
+      if (!items) {
+        return {
+          delivery: 'queued',
+          queue: added.id ? [added] : [],
+          queueSupported: true,
+        };
+      }
+      let waiting = !added.id || items.some((item) => item.id === added.id);
+      if (!waiting) {
+        return {
+          delivery: 'direct',
+          resumed: false,
+          queue: items,
+          queueSupported: true,
+        };
+      }
+      // The desktop app drains an idle thread's queue almost immediately.
+      // Wait briefly so an idle send that started right away is reported as
+      // delivered instead of flashing a stale "Queued" bubble.
+      if (waitForStart && added.id) {
+        const deadline = Date.now() + queueStartWaitMs;
+        while (waiting && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, QUEUE_START_POLL_MS));
+          try {
+            items = await queueSnapshot(state.uuid);
+          } catch {
+            break;
+          }
+          waiting = items.some((item) => item.id === added.id);
+        }
+      }
+      return {
+        delivery: waiting ? 'queued' : 'direct',
+        ...(waiting ? {} : { resumed: false }),
+        queue: items,
+        queueSupported: true,
+      };
+    } catch (err) {
+      const kind = err?.queueKind;
+      if (kind === 'unsupported' || kind === 'unavailable') {
+        await queueMessage(state, message);
+        let listed = null;
+        if (kind === 'unsupported') {
+          try {
+            listed = await listQueue(state.uuid);
+          } catch {
+            listed = null;
+          }
+        }
+        return {
+          delivery: 'queued',
+          queue: listed?.items ?? null,
+          queueSupported: listed?.supported ?? false,
+        };
+      }
+      if (kind === 'uncertain') {
+        throw queueHttpError(err, 'accept the message');
+      }
+      throw queueHttpError(err, 'accept the message');
+    }
+  }
+
   /**
    * Hands a prompt to a thread that is already loaded in Codex. `codex queue`
    * resolves the thread's own model and sandbox settings, so nothing here has
@@ -1147,7 +1386,16 @@ export function createCodex(config = {}, log = console, deps = {}) {
               .trim()
               .slice(0, 240);
             if (err.killed) {
-              reject(httpError(502, 'codex did not answer in time'));
+              // Killing the CLI after the timeout does not prove the queue
+              // submission was rejected: it may have landed and the process
+              // simply kept a pipe open. Never retry on our own — a duplicate
+              // queued prompt is worse than an uncertain error.
+              reject(
+                httpError(
+                  502,
+                  'Codex did not answer in time — the message may already be queued; check the chat before sending it again',
+                ),
+              );
               return;
             }
             reject(httpError(502, `codex did not accept the message: ${detail || 'unknown error'}`));
@@ -1273,8 +1521,8 @@ export function createCodex(config = {}, log = console, deps = {}) {
     if (early && early.code !== 0) {
       const detail = stderr.replace(/\s+/g, ' ').trim();
       if (LOCK_CONFLICT.test(detail)) {
-        await queueMessage(state, message);
-        return { delivery: 'direct', resumed: false };
+        const queued = await addQueued(state, message, { waitForStart: true });
+        return { ...queued, resumed: false };
       }
       throw httpError(
         502,
@@ -1293,9 +1541,13 @@ export function createCodex(config = {}, log = console, deps = {}) {
         if (started || code === 0) return;
         const detail = stderr.replace(/\s+/g, ' ').trim();
         if (!LOCK_CONFLICT.test(detail)) return;
-        queueMessage(state, message).catch((err) => {
-          log.error?.(`[bridge] codex queue fallback failed: ${err?.message ?? err}`);
-        });
+        addQueued(state, message, { waitForStart: true })
+          .then(() => {
+            state.mark = 'sent';
+          })
+          .catch((err) => {
+            log.error?.(`[bridge] codex queue fallback failed: ${err?.message ?? err}`);
+          });
       });
     }
     return { delivery: 'direct', resumed: true };
@@ -1324,9 +1576,24 @@ export function createCodex(config = {}, log = console, deps = {}) {
     if (!message) throw httpError(400, 'text is required');
     const state = ensure(String(uuid ?? '').toLowerCase());
     if (!state) throw httpError(404, 'no such Codex thread');
-    const result = state.busy
-      ? (await queueMessage(state, message), { delivery: 'direct' })
+    // A headless `codex exec resume` started here has no app-server watching
+    // the queue, so a follow-up parked behind it would sit until some other
+    // process loads the thread. Refuse the second prompt instead of losing it
+    // to a queue nothing is draining.
+    if (running.has(state.uuid)) {
+      throw httpError(409, 'Codex is still working on the previous message');
+    }
+    let result = state.busy
+      ? await addQueued(state, message)
       : await resumeMessage(state, message);
+    if (result && result.delivery === 'queued' && !Array.isArray(result.queue)) {
+      try {
+        const listed = await listQueue(state.uuid);
+        result = { ...result, queue: listed.items, queueSupported: listed.supported };
+      } catch {
+        /* queue controls are optional; the delivery outcome still stands */
+      }
+    }
     // The queued message lands in the rollout a moment later; this makes the
     // watcher announce the chat on its next look even if it is still busy.
     state.mark = 'sent';
@@ -1337,5 +1604,21 @@ export function createCodex(config = {}, log = console, deps = {}) {
     return Boolean(sessionsRoot && fs.existsSync(sessionsRoot));
   }
 
-  return { listSessions, getSession, drainChats, transcript, image, send, ping };
+  function close() {
+    queueClient.close?.();
+  }
+
+  return {
+    listSessions,
+    getSession,
+    drainChats,
+    transcript,
+    image,
+    listQueue,
+    updateQueued,
+    deleteQueued,
+    send,
+    ping,
+    close,
+  };
 }

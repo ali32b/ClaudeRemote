@@ -1,7 +1,9 @@
 package com.clauderemote.app.data
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -58,8 +60,29 @@ data class CompactInfo(
     val postTokens: Long?,
 )
 
+/** One Codex prompt waiting behind the running turn. */
+data class QueuedMessage(
+    val id: String,
+    val text: String,
+    val canEdit: Boolean = true,
+)
+
+data class QueueSnapshot(
+    val items: List<QueuedMessage>,
+    val supported: Boolean,
+    val error: String? = null,
+)
+
 /** A send's outcome: "direct" reached the model, "held" waits for review. */
-data class SendResult(val delivery: String, val inbound: InboundPolicy?)
+data class SendResult(
+    val delivery: String,
+    val inbound: InboundPolicy?,
+    val queue: List<QueuedMessage>? = null,
+    val queueSupported: Boolean? = null,
+)
+
+/** An image the bridge sent, with its untouched bytes and declared MIME type. */
+class SessionImage(val bytes: ByteArray, val mime: String)
 
 data class PlanItem(val content: String, val status: String)
 
@@ -333,15 +356,31 @@ class BridgeClient(baseUrl: String, private val token: String) {
      * the pattern chat apps use — so a visible screen does not poll at all.
      * Besides `sessions`, the bridge announces a transcript that grew as a
      * tiny `chat` event ({sessionId}); [onChat] gets that id so an open chat
-     * can fetch just its own transcript on demand. Returns only when the
-     * stream ends; the caller decides whether to retry or fall back.
+     * can fetch just its own transcript on demand. [chatFilter] asks the
+     * bridge to send only that chat's events: null keeps the legacy
+     * unfiltered stream, an empty string subscribes to no chat while the
+     * session list is showing, and a session id narrows the stream to it.
+     * Returns only when the stream ends; the caller decides whether to retry
+     * or fall back.
      */
+    private sealed interface StreamEvent {
+        class Sessions(val list: List<Session>) : StreamEvent
+        class Chat(val sessionId: String) : StreamEvent
+        class Queue(val sessionId: String, val items: List<QueuedMessage>) : StreamEvent
+    }
+
     suspend fun streamSessions(
+        chatFilter: String? = null,
         onChat: suspend (String) -> Unit = {},
+        onQueue: suspend (String, List<QueuedMessage>) -> Unit = { _, _ -> },
         onSessions: suspend (List<Session>) -> Unit,
     ) =
         withContext(Dispatchers.IO) {
-            val path = "/api/events"
+            val path = when {
+                chatFilter == null -> "/api/events"
+                chatFilter.isEmpty() -> "/api/events?chat="
+                else -> "/api/events?chat=" + URLEncoder.encode(chatFilter, Charsets.UTF_8.name())
+            }
             val aad = "GET $path"
             val request = Request.Builder()
                 .url("$root$path")
@@ -350,50 +389,92 @@ class BridgeClient(baseUrl: String, private val token: String) {
                 .get()
                 .build()
             val call = Net.stream.newCall(request)
-            // The read below blocks its thread; cancelling the coroutine must
-            // also cancel the call, or a stopped stream keeps its socket.
-            val handle = coroutineContext.job.invokeOnCompletion { call.cancel() }
-            try {
-                call.execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException("events HTTP ${resp.code}")
-                    }
-                    val source = resp.body?.source()
-                        ?: throw IllegalStateException("events: empty body")
-                    var event = ""
-                    val data = StringBuilder()
-                    while (true) {
-                        val line = source.readUtf8Line() ?: break
-                        when {
-                            line.isBlank() -> {
-                                if (data.isNotEmpty()) {
-                                    when (event) {
-                                        "sessions" -> onSessions(
-                                            parseSessions(decryptIfNeeded(data.toString(), aad)),
-                                        )
-                                        "chat" -> {
-                                            val o = runCatching {
-                                                JSONObject(decryptIfNeeded(data.toString(), aad))
-                                            }.getOrNull()
-                                            val id = o?.optString("sessionId").orEmpty()
-                                            if (id.isNotBlank()) onChat(id)
+            // The read loop blocks its thread. Reading on a child coroutine
+            // and cancelling the call in this scope's cleanup closes the socket
+            // as soon as the subscription is cancelled; waiting for the loop to
+            // return would leave a cancelled stream open and still consuming
+            // events (every leaked stream keeps the phone's radio busy).
+            coroutineScope {
+                val events = Channel<StreamEvent>(Channel.BUFFERED)
+                val reader = launch {
+                    try {
+                        call.execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                throw IllegalStateException("events HTTP ${resp.code}")
+                            }
+                            val source = resp.body?.source()
+                                ?: throw IllegalStateException("events: empty body")
+                            var event = ""
+                            val data = StringBuilder()
+                            while (true) {
+                                val line = source.readUtf8Line() ?: break
+                                when {
+                                    line.isBlank() -> {
+                                        if (data.isNotEmpty()) {
+                                            when (event) {
+                                                "sessions" -> events.send(
+                                                    StreamEvent.Sessions(
+                                                        parseSessions(
+                                                            decryptIfNeeded(data.toString(), aad),
+                                                        ),
+                                                    ),
+                                                )
+                                                "chat" -> {
+                                                    val o = runCatching {
+                                                        JSONObject(decryptIfNeeded(data.toString(), aad))
+                                                    }.getOrNull()
+                                                    val id = o?.optString("sessionId").orEmpty()
+                                                    if (id.isNotBlank()) {
+                                                        events.send(StreamEvent.Chat(id))
+                                                    }
+                                                }
+                                                "queue" -> {
+                                                    val o = runCatching {
+                                                        JSONObject(decryptIfNeeded(data.toString(), aad))
+                                                    }.getOrNull()
+                                                    val id = o?.optString("sessionId").orEmpty()
+                                                    if (id.isNotBlank()) {
+                                                        events.send(
+                                                            StreamEvent.Queue(
+                                                                id,
+                                                                parseQueuedMessages(
+                                                                    o?.optJSONArray("items"),
+                                                                ),
+                                                            ),
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
+                                        event = ""
+                                        data.setLength(0)
+                                    }
+                                    line.startsWith(":") -> Unit // heartbeat comment
+                                    line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                                    line.startsWith("data:") -> {
+                                        if (data.isNotEmpty()) data.append('\n')
+                                        data.append(line.removePrefix("data:").trimStart())
                                     }
                                 }
-                                event = ""
-                                data.setLength(0)
-                            }
-                            line.startsWith(":") -> Unit // heartbeat comment
-                            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
-                            line.startsWith("data:") -> {
-                                if (data.isNotEmpty()) data.append('\n')
-                                data.append(line.removePrefix("data:").trimStart())
                             }
                         }
+                        events.close()
+                    } catch (err: Throwable) {
+                        events.close(err)
                     }
                 }
-            } finally {
-                handle.dispose()
+                try {
+                    for (item in events) {
+                        when (item) {
+                            is StreamEvent.Sessions -> onSessions(item.list)
+                            is StreamEvent.Chat -> onChat(item.sessionId)
+                            is StreamEvent.Queue -> onQueue(item.sessionId, item.items)
+                        }
+                    }
+                } finally {
+                    call.cancel()
+                    reader.cancel()
+                }
             }
         }
 
@@ -451,6 +532,24 @@ class BridgeClient(baseUrl: String, private val token: String) {
         }
         if (items.isEmpty()) return null
         return Plan(items, o.optString("scope").ifBlank { null })
+    }
+
+    private fun parseQueuedMessages(arr: JSONArray?): List<QueuedMessage> {
+        if (arr == null) return emptyList()
+        return buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                if (id.isBlank()) continue
+                add(
+                    QueuedMessage(
+                        id = id,
+                        text = o.optString("text"),
+                        canEdit = o.optBoolean("canEdit", true),
+                    )
+                )
+            }
+        }
     }
 
     private fun parseAsk(o: JSONObject?): Ask? {
@@ -604,7 +703,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
      * bridge reads it from the transcript (or OpenCode's message) on demand,
      * so a chat full of screenshots stays small until something is tapped.
      */
-    suspend fun image(sessionId: String, ref: String): ByteArray {
+    suspend fun image(sessionId: String, ref: String): SessionImage {
         val query = java.net.URLEncoder.encode(ref, "UTF-8")
         val text = call("GET", "/api/sessions/$sessionId/image?ref=$query")
         val o = JSONObject(text)
@@ -612,7 +711,10 @@ class BridgeClient(baseUrl: String, private val token: String) {
         check(o.optBoolean("ok") && data.isNotBlank()) {
             o.optString("error").ifBlank { "The bridge sent no image data" }
         }
-        return android.util.Base64.decode(data, android.util.Base64.DEFAULT)
+        return SessionImage(
+            bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT),
+            mime = o.optString("mime").trim().lowercase(),
+        )
     }
 
     suspend fun send(sessionId: String, message: String): SendResult {
@@ -625,7 +727,53 @@ class BridgeClient(baseUrl: String, private val token: String) {
         return SendResult(
             delivery = o?.optString("delivery").orEmpty().ifBlank { "direct" },
             inbound = parseInbound(o?.optJSONObject("inbound")),
+            queue = if (o?.has("queue") == true) {
+                parseQueuedMessages(o.optJSONArray("queue"))
+            } else {
+                null
+            },
+            queueSupported = if (o?.has("queueSupported") == true) {
+                o.optBoolean("queueSupported")
+            } else {
+                null
+            },
         )
+    }
+
+    private fun parseQueueSnapshot(text: String): QueueSnapshot {
+        val o = runCatching { JSONObject(text) }.getOrNull()
+            ?: return QueueSnapshot(
+                items = emptyList(),
+                supported = false,
+                error = "The bridge sent an invalid queue response",
+            )
+        return QueueSnapshot(
+            items = parseQueuedMessages(o.optJSONArray("items")),
+            supported = o.optBoolean("supported", true),
+            error = optText(o, "error"),
+        )
+    }
+
+    suspend fun queue(sessionId: String): QueueSnapshot {
+        val text = call("GET", "/api/sessions/$sessionId/queue")
+        return parseQueueSnapshot(text)
+    }
+
+    suspend fun updateQueued(
+        sessionId: String,
+        queuedId: String,
+        text: String,
+    ): QueueSnapshot {
+        val id = URLEncoder.encode(queuedId, Charsets.UTF_8.name())
+        val body = JSONObject().put("text", text).toString()
+        val response = call("PATCH", "/api/sessions/$sessionId/queue/$id", body)
+        return parseQueueSnapshot(response)
+    }
+
+    suspend fun deleteQueued(sessionId: String, queuedId: String): QueueSnapshot {
+        val id = URLEncoder.encode(queuedId, Charsets.UTF_8.name())
+        val response = call("DELETE", "/api/sessions/$sessionId/queue/$id")
+        return parseQueueSnapshot(response)
     }
 
     /**

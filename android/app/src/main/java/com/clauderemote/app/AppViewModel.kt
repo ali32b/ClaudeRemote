@@ -22,6 +22,7 @@ import com.clauderemote.app.data.Plan
 import com.clauderemote.app.data.ProbeResult
 import com.clauderemote.app.data.Project
 import com.clauderemote.app.data.PushInfo
+import com.clauderemote.app.data.QueuedMessage
 import com.clauderemote.app.data.Session
 import com.clauderemote.app.data.TranscriptEntry
 import kotlinx.coroutines.CancellationException
@@ -41,6 +42,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -59,10 +62,11 @@ data class ConnectState(
 enum class ConnectMode { Qr, Token }
 
 /** A send result shown above the composer. `held` means Claude Code parked the
- * prompt for cross-session review; it is drawn in amber so it does not read as
- * a success.
+ * prompt for cross-session review; `queued` means Codex accepted the prompt
+ * behind a running turn. Both are drawn in amber so neither reads as a
+ * completed delivery.
  */
-data class SendNotice(val text: String, val held: Boolean)
+data class SendNotice(val text: String, val held: Boolean, val queued: Boolean = false)
 
 /**
  * One image in an open chat. The transcript carries only a ref, so nothing is
@@ -71,7 +75,11 @@ data class SendNotice(val text: String, val held: Boolean)
  */
 sealed interface ChatImageState {
     data object Loading : ChatImageState
-    data class Ready(val bitmap: Bitmap) : ChatImageState
+    data class Ready(
+        val bitmap: Bitmap,
+        val shareFile: File? = null,
+        val mime: String = "image/png",
+    ) : ChatImageState
     data class Failed(val message: String) : ChatImageState
 }
 
@@ -79,6 +87,8 @@ sealed interface ChatImageState {
 // recent few are kept — a chat full of screenshots must not grow without end.
 private const val MAX_CACHED_IMAGES = 6
 private const val IMAGE_MAX_SIDE = 1280
+private const val IMAGE_SHARE_DIR = "shared_images"
+private const val MAX_SHARED_IMAGES = 12
 
 // Recently closed chats stay in memory so switching back paints the messages
 // at once and only the bytes that arrived since are fetched. The caps keep a
@@ -97,6 +107,8 @@ private data class CachedChat(
     val beforeOffset: Long,
     val plan: Plan?,
     val inbound: InboundPolicy?,
+    val queued: List<QueuedMessage>,
+    val queueSupported: Boolean,
 )
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -206,6 +218,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _plan = MutableStateFlow<Plan?>(null)
     val plan: StateFlow<Plan?> = _plan.asStateFlow()
+
+    private val _queued = MutableStateFlow<List<QueuedMessage>>(emptyList())
+    val queued: StateFlow<List<QueuedMessage>> = _queued.asStateFlow()
+
+    private val _queueSupported = MutableStateFlow(false)
+    val queueSupported: StateFlow<Boolean> = _queueSupported.asStateFlow()
+
+    private val _queueBusyId = MutableStateFlow<String?>(null)
+    val queueBusyId: StateFlow<String?> = _queueBusyId.asStateFlow()
 
     private val _notify = MutableStateFlow(prefs.getBoolean("notify", true))
     val notify: StateFlow<Boolean> = _notify.asStateFlow()
@@ -630,6 +651,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _chatLoaded.value = false
         _refreshing.value = false
         _plan.value = null
+        _queued.value = emptyList()
+        _queueSupported.value = false
+        _queueBusyId.value = null
         _sessionsError.value = null
         // Cached transcripts belong to the computer that was connected.
         chatCache.clear()
@@ -921,13 +945,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         if (now - lastStreamAttemptAt < STREAM_RETRY_MS) return
         val c = client ?: return
+        val chatFilter = openSessionId.orEmpty()
         lastStreamAttemptAt = now
         streamJob = viewModelScope.launch {
-            runCatching {
+            try {
                 c.streamSessions(
+                    chatFilter = chatFilter,
                     onChat = { id ->
-                        chatKicks.computeIfAbsent(id) { Channel(Channel.CONFLATED) }
-                            .trySend(Unit)
+                        if (client === c && id == chatFilter && id == openSessionId) {
+                            chatKicks.computeIfAbsent(id) { Channel(Channel.CONFLATED) }
+                                .trySend(Unit)
+                            if (_queued.value.isNotEmpty() && _queueBusyId.value == null) {
+                                loadQueue(id)
+                            }
+                        }
+                    },
+                    onQueue = { id, items ->
+                        if (
+                            client === c &&
+                            id == chatFilter &&
+                            id == openSessionId &&
+                            _queueBusyId.value == null
+                        ) {
+                            _queued.value = items
+                            _queueSupported.value = true
+                        }
                     },
                 ) { sessions ->
                     // An event from a stream whose machine was switched away
@@ -937,8 +979,25 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     _sessionsError.value = null
                     _connected.value = true
                 }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (_: Throwable) {
+                // The stream ended; the polling safety net notices and retries.
             }
         }
+    }
+
+    /**
+     * Reopens the event stream with the chat currently on screen as its
+     * filter. Switching chats (or returning to the list) changes which chat
+     * events the bridge should send, so the old subscription is replaced
+     * immediately rather than waiting for it to die of a timeout.
+     */
+    private fun restartSessionStream() {
+        streamJob?.cancel()
+        streamJob = null
+        lastStreamAttemptAt = 0
+        if (uiVisible) maybeStartSessionStream()
     }
 
     /** One session-list look; false means it failed and the caller should check the stream. */
@@ -1228,6 +1287,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             chatJob?.cancel()
             lanProbeJob?.cancel()
             streamJob?.cancel()
+            streamJob = null
             if (!_connected.value) connectionJob?.cancel()
             return
         }
@@ -1256,6 +1316,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             beforeOffset = beforeOffset,
             plan = _plan.value,
             inbound = _inbound.value,
+            queued = _queued.value,
+            queueSupported = _queueSupported.value,
         )
         while (chatCache.size > MAX_CACHED_CHATS) {
             val oldest = chatCache.keys.firstOrNull() ?: break
@@ -1272,6 +1334,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         chatGen += 1
         openSessionId = sessionId
         AppVisibility.openSessionId = sessionId
+        val isCodex = sessionId.startsWith("codex:")
         val cached = chatCache.remove(sessionId)
         if (cached != null) {
             // Paint the recent transcript immediately; the poll below still
@@ -1288,6 +1351,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _chatLoaded.value = true
             _plan.value = cached.plan
             _inbound.value = cached.inbound
+            _queued.value = cached.queued
+            _queueSupported.value = cached.queueSupported
         } else {
             _entries.value = emptyList()
             openEntryKeys.clear()
@@ -1295,6 +1360,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             _chatLoaded.value = false
             _plan.value = null
             _inbound.value = null
+            _queued.value = emptyList()
+            _queueSupported.value = isCodex
             // -1 asks the bridge for the newest entries, so a long transcript
             // opens at the live end instead of replaying from the first message.
             offset = -1
@@ -1303,9 +1370,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _images.value = emptyMap()
         loadingOlder = false
         _refreshing.value = false
+        _queueBusyId.value = null
         _sendError.value = null
         _sendNotice.value = null
         startChatPolling(sessionId)
+        restartSessionStream()
+        if (isCodex) loadQueue(sessionId)
     }
 
     /**
@@ -1370,6 +1440,24 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 delay(quietMs)
             }
+        }
+    }
+
+    /**
+     * Fetches the queued submissions the Codex app-server holds for this
+     * thread. Queue controls are optional: an older Codex build answers
+     * `supported=false`, which hides the edit/delete affordances instead of
+     * turning an auxiliary feature into a connection error.
+     */
+    private fun loadQueue(sessionId: String) {
+        if (!sessionId.startsWith("codex:")) return
+        val c = client ?: return
+        val gen = chatGen
+        viewModelScope.launch {
+            val snapshot = runCatching { c.queue(sessionId) }.getOrNull() ?: return@launch
+            if (gen != chatGen || openSessionId != sessionId) return@launch
+            _queued.value = snapshot.items
+            _queueSupported.value = snapshot.supported
         }
     }
 
@@ -1468,6 +1556,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 if (client != null) {
+                    if (_queueBusyId.value == null) loadQueue(sessionId)
                     val pull = pullTranscript(sessionId)
                     // The chat was left while this request was in flight;
                     // its outcome belongs to a chat nothing is showing now.
@@ -1553,8 +1642,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         openSessionId?.let { chatKicks.remove(it) }
         openSessionId = null
         AppVisibility.openSessionId = null
+        _queueBusyId.value = null
         _images.value = emptyMap()
         _refreshing.value = false
+        restartSessionStream()
     }
 
     /**
@@ -1571,16 +1662,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _images.value = _images.value + (ref to ChatImageState.Loading)
         viewModelScope.launch {
             val state = runCatching {
-                val bytes = c.image(sessionId, ref)
-                withContext(Dispatchers.IO) { decodeImage(bytes) }
-            }.fold(
-                onSuccess = { bitmap ->
-                    if (bitmap != null) {
-                        ChatImageState.Ready(bitmap)
-                    } else {
+                val payload = c.image(sessionId, ref)
+                withContext(Dispatchers.IO) {
+                    val bitmap = decodeImage(payload.bytes)
+                    if (bitmap == null) {
                         ChatImageState.Failed("This image could not be read.")
+                    } else {
+                        val cached = cacheShareImage(getApplication(), payload.bytes, payload.mime)
+                        ChatImageState.Ready(
+                            bitmap = bitmap,
+                            shareFile = cached?.first,
+                            mime = cached?.second ?: "image/png",
+                        )
                     }
-                },
+                }
+            }.fold(
+                onSuccess = { it },
                 onFailure = { err ->
                     ChatImageState.Failed(err.message ?: "Could not load the image.")
                 },
@@ -1620,23 +1717,30 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     // notice belongs to the chat that sent it, not this one.
                     if (gen != chatGen) return@onSuccess
                     result.inbound?.let { _inbound.value = it }
-                    // Claude Code may keep a peer message for review instead of
-                    // delivering it; say which happened, so a prompt never
-                    // silently disappears.
-                    val held = result.delivery != "direct"
-                    _sendNotice.value = if (held) {
-                        SendNotice(
+                    result.queue?.let { _queued.value = it }
+                    result.queueSupported?.let { _queueSupported.value = it }
+                    // Claude Code may keep a peer message for review and Codex
+                    // may queue it behind the running turn; say which happened,
+                    // so a prompt never silently disappears or looks steered.
+                    val queued = result.delivery == "queued"
+                    val held = result.delivery != "direct" && !queued
+                    _sendNotice.value = when {
+                        queued -> SendNotice(
+                            "Queued — Codex will run it after the current turn finishes.",
+                            held = false,
+                            queued = true,
+                        )
+                        held -> SendNotice(
                             "Sent, but Claude Code is holding this message for " +
                                 "cross-session review. Turn on auto-delivery below, or " +
                                 "press Deliver in Claude Desktop.",
                             held = true,
                         )
-                    } else {
-                        SendNotice("Delivered to the session.", held = false)
+                        else -> SendNotice("Delivered to the session.", held = false)
                     }
                     noticeJob?.cancel()
                     noticeJob = viewModelScope.launch {
-                        delay(if (held) 20_000 else 8_000)
+                        delay(if (held) 20_000 else if (queued) 12_000 else 8_000)
                         if (gen == chatGen) _sendNotice.value = null
                     }
                     // A sent prompt starts a turn. Poll fast now instead of
@@ -1647,6 +1751,81 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 .onFailure { if (gen == chatGen) _sendError.value = it.message ?: "Send failed" }
+        }
+        return true
+    }
+
+    /**
+     * Edits one queued Codex submission in place. The bubble updates at once
+     * and returns to its old text if the app-server refuses the change (the
+     * prompt may have started running in the meantime).
+     */
+    fun editQueued(queuedId: String, text: String): Boolean {
+        val message = text.trim()
+        val sessionId = openSessionId ?: return false
+        val c = client ?: run {
+            _sendError.value = "Not connected to the bridge"
+            return false
+        }
+        if (!sessionId.startsWith("codex:") || queuedId.isBlank() || message.isEmpty()) return false
+        val before = _queued.value
+        if (before.none { it.id == queuedId }) return false
+        _sendError.value = null
+        _queueBusyId.value = queuedId
+        _queued.value = before.map {
+            if (it.id == queuedId) it.copy(text = message) else it
+        }
+        val gen = chatGen
+        viewModelScope.launch {
+            runCatching { c.updateQueued(sessionId, queuedId, message) }
+                .onSuccess { snapshot ->
+                    if (gen != chatGen || openSessionId != sessionId) return@onSuccess
+                    _queued.value = snapshot.items
+                    _queueSupported.value = snapshot.supported
+                }
+                .onFailure { err ->
+                    if (gen != chatGen || openSessionId != sessionId) return@onFailure
+                    _queued.value = before
+                    _sendError.value = err.message ?: "Could not edit the queued message"
+                    loadQueue(sessionId)
+                }
+            if (gen == chatGen && openSessionId == sessionId && _queueBusyId.value == queuedId) {
+                _queueBusyId.value = null
+            }
+        }
+        return true
+    }
+
+    /** Deletes one queued Codex submission before the turn reaches it. */
+    fun deleteQueued(queuedId: String): Boolean {
+        val sessionId = openSessionId ?: return false
+        val c = client ?: run {
+            _sendError.value = "Not connected to the bridge"
+            return false
+        }
+        if (!sessionId.startsWith("codex:") || queuedId.isBlank()) return false
+        val before = _queued.value
+        if (before.none { it.id == queuedId }) return false
+        _sendError.value = null
+        _queueBusyId.value = queuedId
+        _queued.value = before.filterNot { it.id == queuedId }
+        val gen = chatGen
+        viewModelScope.launch {
+            runCatching { c.deleteQueued(sessionId, queuedId) }
+                .onSuccess { snapshot ->
+                    if (gen != chatGen || openSessionId != sessionId) return@onSuccess
+                    _queued.value = snapshot.items
+                    _queueSupported.value = snapshot.supported
+                }
+                .onFailure { err ->
+                    if (gen != chatGen || openSessionId != sessionId) return@onFailure
+                    _queued.value = before
+                    _sendError.value = err.message ?: "Could not delete the queued message"
+                    loadQueue(sessionId)
+                }
+            if (gen == chatGen && openSessionId == sessionId && _queueBusyId.value == queuedId) {
+                _queueBusyId.value = null
+            }
         }
         return true
     }
@@ -1782,4 +1961,50 @@ private fun decodeImage(bytes: ByteArray): Bitmap? {
         bytes.size,
         BitmapFactory.Options().apply { inSampleSize = sample },
     )
+}
+
+/**
+ * Keeps the untouched image in the app cache so the share sheet can hand
+ * another app the original file instead of the downscaled preview bitmap.
+ * Returns the cached file and the normalised MIME type, or null for formats
+ * this app does not know how to label (the caller then shares a PNG fallback).
+ */
+private fun cacheShareImage(app: Application, bytes: ByteArray, mime: String): Pair<File, String>? {
+    val (ext, normalized) = when (mime.trim().lowercase()) {
+        "image/png" -> "png" to "image/png"
+        "image/jpeg", "image/jpg" -> "jpg" to "image/jpeg"
+        "image/webp" -> "webp" to "image/webp"
+        "image/gif" -> "gif" to "image/gif"
+        "image/bmp", "image/x-ms-bmp" -> "bmp" to "image/bmp"
+        else -> return null
+    }
+    return runCatching {
+        val dir = File(app.cacheDir, IMAGE_SHARE_DIR).apply { mkdirs() }
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val name = "img-" + digest.take(12).joinToString("") { "%02x".format(it) } + ".$ext"
+        val file = File(dir, name)
+        if (file.isFile && file.length() == bytes.size.toLong()) {
+            file.setLastModified(System.currentTimeMillis())
+        } else {
+            val tmp = File(dir, "$name.tmp")
+            tmp.writeBytes(bytes)
+            if (!tmp.renameTo(file)) {
+                tmp.copyTo(file, overwrite = true)
+                tmp.delete()
+            }
+        }
+        pruneShareDir(dir)
+        file to normalized
+    }.getOrNull()
+}
+
+private fun pruneShareDir(dir: File) {
+    val now = System.currentTimeMillis()
+    val files = dir.listFiles()?.filter { it.isFile } ?: return
+    files.filter { it.name.endsWith(".tmp") && now - it.lastModified() > 60_000L }
+        .forEach { it.delete() }
+    files.filter { !it.name.endsWith(".tmp") }
+        .sortedByDescending { it.lastModified() }
+        .drop(MAX_SHARED_IMAGES)
+        .forEach { it.delete() }
 }

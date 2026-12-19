@@ -211,13 +211,20 @@ soon as you scroll away, offers a **Latest** pill to jump back in one tap, and
 resumes following once you tap it or scroll back to the bottom. A home-screen
 widget and a Quick Settings tile list the live sessions at a glance. A photo
 picked from the phone is attached to a prompt, and a model-sent image opens
-full-size on tap. OpenCode sessions (the Rune desktop app, or `opencode serve`)
-appear in the same list, marked as OpenCode, and take prompts the same way.
+full-size on tap while a long-press shares it. OpenCode sessions (the Rune
+desktop app, or `opencode serve`) appear in the same list, marked as OpenCode,
+and take prompts the same way.
 Codex Desktop threads have their own section too: the bridge reads their local
 rollout files and talks to the engine bundled with the Codex desktop app, so
-there is no separate CLI to install. A busy turn queues just like typing in the
-desktop; an idle thread resumes headlessly, falling back to the queue when the
-app holds the thread's writer lock.
+there is no separate CLI to install. A busy turn queues the prompt behind the
+running turn in Codex's own queue — the phone says "Queued" rather than
+"Delivered", because the CLI has no supported steer call. An idle thread
+resumes headlessly, falling back to the queue when the app holds the thread's
+writer lock. A second prompt sent while that headless turn is still running is
+refused instead of being parked in a queue nothing is draining. Waiting prompts
+appear above the composer with their count; each one can be edited or deleted
+through Codex's official app-server queue protocol (older builds without those
+controls keep queue-only delivery).
 
 A **New session** sheet starts any of the three from the phone: pick the agent,
 reuse a recent folder or browse the computer's folders, set an optional title,

@@ -2,10 +2,12 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { startServer } from '../src/server.mjs';
 import { createCodex } from '../src/codex.mjs';
+import { createCodexQueueClient, CodexQueueError } from '../src/codex-app-server.mjs';
 
 /**
  * Codex Desktop keeps every thread as an append-only rollout JSONL. These
@@ -34,6 +36,11 @@ let execMode = 'ok';
 const execCalls = [];
 let spawnMode = 'ok';
 const spawnCalls = [];
+let queueMode = 'ok';
+const queueCalls = [];
+const queueItems = [];
+let queueSeq = 0;
+let queueDrainAfterLists = 0;
 
 function quietLog() {
   return { log() {}, error() {} };
@@ -84,8 +91,8 @@ function assistantMessage(ordinal, text) {
   });
 }
 
-function task(ordinal, type) {
-  return record('event_msg', ordinal, { type, turn_id: `turn-${ordinal}` });
+function task(ordinal, type, turnId = `turn-${ordinal}`) {
+  return record('event_msg', ordinal, { type, turn_id: turnId });
 }
 
 function call(ordinal, name, callId, args) {
@@ -277,6 +284,87 @@ function fakeSpawn(command, args, options) {
   return child;
 }
 
+function resetQueue() {
+  queueMode = 'ok';
+  queueCalls.length = 0;
+  queueItems.length = 0;
+  queueSeq = 0;
+  queueDrainAfterLists = 0;
+}
+
+function queueModeError() {
+  if (queueMode === 'unavailable') {
+    return new CodexQueueError('unavailable', 'Codex app-server is not installed');
+  }
+  if (queueMode === 'unsupported') {
+    return new CodexQueueError('unsupported', 'Method not found', { rpcCode: -32601 });
+  }
+  if (queueMode === 'uncertain') {
+    return new CodexQueueError('uncertain', 'Codex app-server did not answer thread/queue/add in time');
+  }
+  if (queueMode === 'failure') {
+    return new CodexQueueError('failed', 'no rollout found');
+  }
+  return null;
+}
+
+const fakeQueueClient = {
+  async list(threadId, { cursor = null, limit = 100 } = {}) {
+    queueCalls.push({ op: 'list', threadId, cursor, limit });
+    const err = queueModeError();
+    if (err) throw err;
+    if (queueDrainAfterLists > 0) {
+      queueDrainAfterLists -= 1;
+      if (queueDrainAfterLists === 0) queueItems.length = 0;
+    }
+    return {
+      data: queueItems.map((item) => ({
+        ...item,
+        input: Array.isArray(item.input) ? item.input.map((part) => ({ ...part })) : [],
+      })),
+      nextCursor: null,
+    };
+  },
+  async add(threadId, text) {
+    queueCalls.push({ op: 'add', threadId, text });
+    const err = queueModeError();
+    if (err) throw err;
+    const item = {
+      id: `queued-${++queueSeq}`,
+      clientUserMessageId: `client-${queueSeq}`,
+      input: [{ type: 'text', text, text_elements: [] }],
+    };
+    queueItems.push(item);
+    return { queuedSubmission: item };
+  },
+  async update(threadId, queuedId, input) {
+    queueCalls.push({ op: 'update', threadId, queuedId, input });
+    const err = queueModeError();
+    if (err) throw err;
+    const item = queueItems.find((row) => row.id === queuedId);
+    if (!item) throw new CodexQueueError('failed', 'queued message not found');
+    item.input = input;
+    return { queuedSubmission: item };
+  },
+  async delete(threadId, queuedId) {
+    queueCalls.push({ op: 'delete', threadId, queuedId });
+    const err = queueModeError();
+    if (err) throw err;
+    const at = queueItems.findIndex((row) => row.id === queuedId);
+    if (at < 0) return { deleted: false };
+    queueItems.splice(at, 1);
+    return { deleted: true };
+  },
+  close() {},
+};
+
+function unavailableQueueClient() {
+  const fail = async () => {
+    throw new CodexQueueError('unavailable', 'app-server not available');
+  };
+  return { list: fail, add: fail, update: fail, delete: fail, close() {} };
+}
+
 async function getJson(target, init = {}) {
   const res = await fetch(`${baseUrl}${target}`, {
     ...init,
@@ -307,7 +395,15 @@ before(async () => {
       pairRemote: false,
     },
     quietLog(),
-    { codex: { execFile: fakeExec, spawn: fakeSpawn, codexBin: 'codex' } },
+    {
+      codex: {
+        execFile: fakeExec,
+        spawn: fakeSpawn,
+        codexBin: 'codex',
+        queueClient: fakeQueueClient,
+        queueStartWaitMs: 150,
+      },
+    },
   );
   baseUrl = `http://127.0.0.1:${app.server.address().port}`;
 });
@@ -345,13 +441,7 @@ test('the rollout maps to the app transcript shape', async () => {
   );
   assert.equal(res.status, 200);
   assert.equal(body.size, 10);
-  assert.deepEqual(body.plan, {
-    items: [
-      { content: 'Inspect', status: 'completed' },
-      { content: 'Build', status: 'in_progress' },
-    ],
-    scope: null,
-  });
+  assert.equal(body.plan, null, 'a plan from an earlier, finished turn is stale');
   assert.equal(body.inbound, null);
 
   const text = JSON.stringify(body.entries);
@@ -454,8 +544,7 @@ test('entry paging walks the thread forwards and backwards', async () => {
 });
 
 test('a prompt goes through codex queue with the thread id', async () => {
-  execMode = 'ok';
-  execCalls.length = 0;
+  resetQueue();
   const { res, body } = await getJson(
     `/api/sessions/${encodeURIComponent(SESSION)}/message`,
     {
@@ -465,17 +554,84 @@ test('a prompt goes through codex queue with the thread id', async () => {
     },
   );
   assert.equal(res.status, 200);
-  assert.deepEqual(body, { ok: true, delivery: 'direct', inbound: null });
-  assert.equal(execCalls.length, 1);
-  const sent = execCalls[0];
-  assert.equal(sent.command, 'codex');
-  assert.deepEqual(sent.args, ['queue', '--thread', UUID, '--message', 'hello from phone']);
-  assert.equal(sent.options.windowsHide, true);
-  assert.equal(sent.options.timeout, 15_000);
-  assert.equal(path.resolve(sent.options.env.CODEX_HOME), path.resolve(codexDir));
+  assert.equal(body.ok, true);
+  assert.equal(body.delivery, 'queued');
+  assert.equal(body.inbound, null);
+  assert.equal(body.queueSupported, true);
+  assert.deepEqual(body.queue, [
+    { id: 'queued-1', text: 'hello from phone', canEdit: true },
+  ]);
+  const added = queueCalls.find((call) => call.op === 'add');
+  assert.ok(added, 'the official app-server queue add is used');
+  assert.equal(added.threadId, UUID);
+  assert.equal(added.text, 'hello from phone');
+  assert.equal(execCalls.length, 0);
+});
+
+test('queued messages can be listed, edited and deleted', async () => {
+  resetQueue();
+  queueItems.push({
+    id: 'queued-keep',
+    input: [
+      { type: 'text', text: 'original', text_elements: [] },
+      { type: 'localImage', path: 'C:\\tmp\\shot.png' },
+    ],
+  });
+
+  const listed = await getJson(`/api/sessions/${encodeURIComponent(SESSION)}/queue`);
+  assert.equal(listed.res.status, 200);
+  assert.equal(listed.body.ok, true);
+  assert.equal(listed.body.supported, true);
+  assert.deepEqual(listed.body.items, [
+    { id: 'queued-keep', text: 'original\n[image: shot.png]', canEdit: true },
+  ]);
+
+  const edited = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/queue/${encodeURIComponent('queued-keep')}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '  updated  ' }),
+    },
+  );
+  assert.equal(edited.res.status, 200);
+  assert.equal(edited.body.ok, true);
+  assert.deepEqual(edited.body.items, [
+    { id: 'queued-keep', text: 'updated\n[image: shot.png]', canEdit: true },
+  ]);
+  const updateCall = queueCalls.find((call) => call.op === 'update');
+  assert.deepEqual(updateCall.input, [
+    { type: 'text', text: 'updated', text_elements: [] },
+    { type: 'localImage', path: 'C:\\tmp\\shot.png' },
+  ]);
+
+  const removed = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/queue/${encodeURIComponent('queued-keep')}`,
+    { method: 'DELETE' },
+  );
+  assert.equal(removed.res.status, 200);
+  assert.equal(removed.body.ok, true);
+  assert.deepEqual(removed.body.items, []);
+  assert.ok(
+    queueCalls.some((call) => call.op === 'delete' && call.queuedId === 'queued-keep'),
+  );
+
+  const gone = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/queue/${encodeURIComponent('queued-keep')}`,
+    {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'nope' }),
+    },
+  );
+  assert.equal(gone.res.status, 404);
+  assert.match(gone.body.error, /no longer waiting/);
+  resetQueue();
 });
 
 test('a missing or broken codex CLI becomes a useful HTTP error', async () => {
+  resetQueue();
+  queueMode = 'unavailable';
   execMode = 'enoent';
   let response = await getJson(`/api/sessions/${encodeURIComponent(SESSION)}/message`, {
     method: 'POST',
@@ -485,7 +641,8 @@ test('a missing or broken codex CLI becomes a useful HTTP error', async () => {
   assert.equal(response.res.status, 503);
   assert.match(response.body.error, /Codex app was not found/);
 
-  execMode = 'timeout';
+  queueMode = 'uncertain';
+  execMode = 'ok';
   response = await getJson(`/api/sessions/${encodeURIComponent(SESSION)}/message`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -493,8 +650,9 @@ test('a missing or broken codex CLI becomes a useful HTTP error', async () => {
   });
   assert.equal(response.res.status, 502);
   assert.match(response.body.error, /did not answer in time/);
+  assert.match(response.body.error, /may already be queued/);
 
-  execMode = 'failure';
+  queueMode = 'failure';
   response = await getJson(`/api/sessions/${encodeURIComponent(SESSION)}/message`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -503,6 +661,7 @@ test('a missing or broken codex CLI becomes a useful HTTP error', async () => {
   assert.equal(response.res.status, 502);
   assert.match(response.body.error, /no rollout found/);
 
+  resetQueue();
   execMode = 'ok';
   response = await getJson(`/api/sessions/${encodeURIComponent(SESSION)}/message`, {
     method: 'POST',
@@ -510,6 +669,60 @@ test('a missing or broken codex CLI becomes a useful HTTP error', async () => {
     body: JSON.stringify({ text: '   ' }),
   });
   assert.equal(response.res.status, 400);
+});
+
+test('an older Codex without queue controls falls back to the CLI queue', async () => {
+  resetQueue();
+  queueMode = 'unsupported';
+  execMode = 'ok';
+  execCalls.length = 0;
+  const { res, body } = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/message`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'legacy fallback' }),
+    },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(body, {
+    ok: true,
+    delivery: 'queued',
+    inbound: null,
+    queue: [],
+    queueSupported: false,
+  });
+  assert.equal(execCalls.length, 1);
+  assert.deepEqual(execCalls[0].args, [
+    'queue',
+    '--thread',
+    UUID,
+    '--message',
+    'legacy fallback',
+  ]);
+  resetQueue();
+});
+
+test('a queued submission that starts immediately is reported as delivered', async () => {
+  resetQueue();
+  queueDrainAfterLists = 1;
+  const { res, body } = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/message`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'starts now' }),
+    },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(body, {
+    ok: true,
+    delivery: 'direct',
+    inbound: null,
+    queue: [],
+    queueSupported: true,
+  });
+  resetQueue();
 });
 
 test('a finished turn turns the thread idle again', async () => {
@@ -552,10 +765,10 @@ test('an idle thread resumes through codex exec with the prompt on stdin', async
 });
 
 test('a locked resume falls back to codex queue', async () => {
+  resetQueue();
   spawnMode = 'lock';
   spawnCalls.length = 0;
   execCalls.length = 0;
-  execMode = 'ok';
   const { res, body } = await getJson(
     `/api/sessions/${encodeURIComponent(SESSION)}/message`,
     {
@@ -565,23 +778,51 @@ test('a locked resume falls back to codex queue', async () => {
     },
   );
   assert.equal(res.status, 200);
-  assert.deepEqual(body, { ok: true, delivery: 'direct', inbound: null });
+  assert.equal(body.ok, true);
+  assert.equal(body.delivery, 'queued');
+  assert.equal(body.inbound, null);
+  assert.equal(body.queueSupported, true);
+  assert.deepEqual(body.queue.map((item) => item.text), ['queued fallback']);
   assert.equal(spawnCalls.length, 1);
-  assert.equal(execCalls.length, 1);
-  assert.deepEqual(execCalls[0].args, [
-    'queue',
-    '--thread',
-    UUID,
-    '--message',
-    'queued fallback',
-  ]);
+  assert.equal(execCalls.length, 0);
+  const added = queueCalls.find((call) => call.op === 'add');
+  assert.equal(added.threadId, UUID);
+  assert.equal(added.text, 'queued fallback');
+});
+
+test('an idle lock fallback is reported as delivered when Codex starts it right away', async () => {
+  resetQueue();
+  spawnMode = 'lock';
+  spawnCalls.length = 0;
+  execCalls.length = 0;
+  queueDrainAfterLists = 2;
+  const { res, body } = await getJson(
+    `/api/sessions/${encodeURIComponent(SESSION)}/message`,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'idle starts now' }),
+    },
+  );
+  assert.equal(res.status, 200);
+  assert.deepEqual(body, {
+    ok: true,
+    delivery: 'direct',
+    inbound: null,
+    queue: [],
+    queueSupported: true,
+  });
+  assert.equal(spawnCalls.length, 1);
+  assert.equal(execCalls.length, 0);
+  assert.ok(queueCalls.some((call) => call.op === 'add' && call.text === 'idle starts now'));
+  resetQueue();
 });
 
 test('a lock conflict reported after startup still falls back to codex queue', async () => {
+  resetQueue();
   spawnMode = 'lock-late';
   spawnCalls.length = 0;
   execCalls.length = 0;
-  execMode = 'ok';
   const started = Date.now();
   const { res, body } = await getJson(
     `/api/sessions/${encodeURIComponent(SESSION)}/message`,
@@ -592,23 +833,24 @@ test('a lock conflict reported after startup still falls back to codex queue', a
     },
   );
   assert.equal(res.status, 200);
-  assert.deepEqual(body, { ok: true, delivery: 'direct', inbound: null });
+  assert.equal(body.ok, true);
+  assert.equal(body.delivery, 'queued');
+  assert.equal(body.inbound, null);
+  assert.equal(body.queueSupported, true);
+  assert.deepEqual(body.queue.map((item) => item.text), ['late lock fallback']);
   assert.ok(Date.now() - started >= 2400, 'the bridge waited for the writer-lock error');
   assert.equal(spawnCalls.length, 1);
-  assert.equal(execCalls.length, 1);
-  assert.deepEqual(execCalls[0].args, [
-    'queue',
-    '--thread',
-    UUID,
-    '--message',
-    'late lock fallback',
-  ]);
+  assert.equal(execCalls.length, 0);
+  const added = queueCalls.find((call) => call.op === 'add');
+  assert.equal(added.threadId, UUID);
+  assert.equal(added.text, 'late lock fallback');
   spawnMode = 'ok';
 });
 
 test('a started resume reports success early and blocks a second prompt', async () => {
   spawnMode = 'started';
   spawnCalls.length = 0;
+  execCalls.length = 0;
   const started = Date.now();
   const { res, body } = await getJson(
     `/api/sessions/${encodeURIComponent(SESSION)}/message`,
@@ -623,6 +865,10 @@ test('a started resume reports success early and blocks a second prompt', async 
   assert.ok(Date.now() - started < 2000, 'stdout marks the turn as started');
   assert.equal(spawnCalls.length, 1);
 
+  // Once the headless turn writes to the rollout the thread reads as busy,
+  // but queueing behind it would strand the prompt: no app-server is watching
+  // that queue. The second prompt must still be refused.
+  fs.appendFileSync(forkFile, task(22, 'task_started'));
   const second = await getJson(
     `/api/sessions/${encodeURIComponent(SESSION)}/message`,
     {
@@ -634,6 +880,8 @@ test('a started resume reports success early and blocks a second prompt', async 
   assert.equal(second.res.status, 409);
   assert.match(second.body.error, /still working/);
   assert.equal(spawnCalls.length, 1);
+  assert.equal(execCalls.length, 0, 'nothing was queued behind the headless turn');
+  fs.appendFileSync(forkFile, task(23, 'task_complete'));
 
   spawnCalls[0].child.emit('exit', 0, null);
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -711,15 +959,16 @@ test('a rejected plan call never becomes the task list', async () => {
     assert.equal(firstText.includes('Old work'), false, 'the rejected call is hidden');
     assert.equal(firstText.includes('unsupported call'), false, 'its result is hidden');
 
-    // A plan the engine accepts still drives the task list.
+    // A plan the engine accepts still drives the task list while its turn runs.
     fs.appendFileSync(
       file,
-      call(4, 'update_plan', 'plan-ok', {
+      task(4, 'task_started') +
+      call(5, 'update_plan', 'plan-ok', {
         plan: [
           { step: 'Inspect', status: 'completed' },
           { step: 'Build', status: 'in_progress' },
         ],
-      }) + result(5, 'plan-ok', 'Plan updated'),
+      }) + result(6, 'plan-ok', 'Plan updated'),
     );
     const second = await codex.transcript(UUID, { offset: 0, limit: 50 });
     assert.deepEqual(second.plan, {
@@ -731,13 +980,190 @@ test('a rejected plan call never becomes the task list', async () => {
     });
 
     // Another rejected call must not overwrite the accepted checklist.
-    fs.appendFileSync(file, rejected(6, 'plan-bad-2', 'Phantom work'));
+    fs.appendFileSync(file, rejected(7, 'plan-bad-2', 'Phantom work'));
     const third = await codex.transcript(UUID, { offset: 0, limit: 50 });
     assert.deepEqual(third.plan, second.plan);
     assert.equal(JSON.stringify(third.entries).includes('Phantom work'), false);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the task list belongs to the running turn only', async () => {
+  const root = tempDir('cr-codex-plan-turn-');
+  try {
+    const day = path.join(root, 'sessions', '2026', '12', '19');
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, `rollout-2026-12-19T00-00-00-${UUID}.jsonl`);
+    const plan = (ordinal, callId, steps) =>
+      call(ordinal, 'update_plan', callId, { plan: steps }) +
+      result(ordinal + 1, callId, 'Plan updated');
+    fs.writeFileSync(
+      file,
+      meta(0) +
+        userMessage(1, 'first turn') +
+        task(2, 'task_started', 'turn-a') +
+        plan(3, 'plan-a', [
+          { step: 'Inspect', status: 'completed' },
+          { step: 'Build', status: 'in_progress' },
+        ]),
+    );
+
+    const codex = createCodex({ codexDir: root }, quietLog());
+    const live = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.deepEqual(live.plan, {
+      items: [
+        { content: 'Inspect', status: 'completed' },
+        { content: 'Build', status: 'in_progress' },
+      ],
+      scope: null,
+    });
+
+    // The turn ends: whatever is left in the checklist is no longer live.
+    fs.appendFileSync(file, task(5, 'task_complete', 'turn-a'));
+    const ended = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.equal(ended.plan, null, 'a finished turn leaves no live task list');
+
+    // A later turn starts without calling update_plan: the old plan stays gone.
+    fs.appendFileSync(file, userMessage(6, 'second turn') + task(7, 'task_started', 'turn-b'));
+    const next = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.equal(next.plan, null, 'the previous turn’s plan does not carry over');
+
+    // The new turn’s own plan replaces it.
+    fs.appendFileSync(
+      file,
+      plan(8, 'plan-b', [
+        { step: 'Research', status: 'completed' },
+        { step: 'Write tests', status: 'in_progress' },
+      ]),
+    );
+    const fresh = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.deepEqual(fresh.plan, {
+      items: [
+        { content: 'Research', status: 'completed' },
+        { content: 'Write tests', status: 'in_progress' },
+      ],
+      scope: null,
+    });
+
+    // A third turn starts while the second turn’s unfinished plan is still
+    // the last one recorded; it must disappear immediately.
+    fs.appendFileSync(file, task(10, 'task_started', 'turn-c'));
+    const movedOn = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.equal(movedOn.plan, null, 'a new turn clears the previous plan');
+
+    // Its own plan shows normally.
+    fs.appendFileSync(file, plan(11, 'plan-c', [{ step: 'Ship', status: 'in_progress' }]));
+    const third = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    assert.deepEqual(third.plan, {
+      items: [{ content: 'Ship', status: 'in_progress' }],
+      scope: null,
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the official app-server client speaks the documented queue protocol', async () => {
+  const writes = [];
+  let spawned = null;
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {
+    child.killed = true;
+  };
+  child.stdin = {
+    on() {},
+    write(chunk) {
+      for (const line of String(chunk).split('\n')) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line);
+        writes.push(message);
+        let result = null;
+        if (message.method === 'initialize') {
+          result = {};
+        } else if (message.method === 'thread/queue/list') {
+          result = {
+            data: [{ id: 'q1', input: [{ type: 'text', text: 'waiting' }] }],
+            nextCursor: null,
+          };
+        } else if (message.method === 'thread/queue/add') {
+          result = {
+            queuedSubmission: { id: 'q2', input: message.params.input },
+          };
+        } else if (message.method === 'thread/queue/update') {
+          result = {
+            queuedSubmission: {
+              id: message.params.queuedSubmissionId,
+              input: message.params.input,
+            },
+          };
+        } else if (message.method === 'thread/queue/delete') {
+          result = { deleted: true };
+        }
+        if (result) {
+          queueMicrotask(() => {
+            child.stdout.emit(
+              'data',
+              Buffer.from(`${JSON.stringify({ id: message.id, result })}\n`),
+            );
+          });
+        }
+      }
+    },
+  };
+
+  const client = createCodexQueueClient({
+    codexBinary: {
+      resolve: () => 'codex-test',
+      next: () => null,
+      remember() {},
+    },
+    root: 'C:\\temp\\codex-home',
+    spawn: (command, args, options) => {
+      spawned = { command, args, options };
+      return child;
+    },
+    log: quietLog(),
+  });
+  try {
+    const listed = await client.list(UUID);
+    assert.deepEqual(listed.data, [
+      { id: 'q1', input: [{ type: 'text', text: 'waiting' }] },
+    ]);
+    const added = await client.add(UUID, 'queued');
+    assert.equal(added.queuedSubmission.id, 'q2');
+    const updated = await client.update(UUID, 'q1', [
+      { type: 'text', text: 'edited', text_elements: [] },
+    ]);
+    assert.equal(updated.queuedSubmission.input[0].text, 'edited');
+    assert.deepEqual(await client.delete(UUID, 'q1'), { deleted: true });
+
+    assert.equal(spawned.command, 'codex-test');
+    assert.deepEqual(spawned.args, ['app-server', '--listen', 'stdio://']);
+    assert.equal(spawned.options.windowsHide, true);
+    assert.equal(
+      path.resolve(spawned.options.env.CODEX_HOME),
+      path.resolve('C:\\temp\\codex-home'),
+    );
+    const init = writes.find((message) => message.method === 'initialize');
+    assert.equal(init.params.capabilities.experimentalApi, true);
+    assert.ok(writes.some((message) => message.method === 'initialized'));
+    const add = writes.find((message) => message.method === 'thread/queue/add');
+    assert.equal(add.params.threadId, UUID);
+    assert.equal(add.params.input[0].text, 'queued');
+    assert.match(add.params.clientUserMessageId, /^[0-9a-f-]{36}$/);
+    const update = writes.find((message) => message.method === 'thread/queue/update');
+    assert.equal(update.params.queuedSubmissionId, 'q1');
+    assert.equal(update.params.input[0].text, 'edited');
+    const remove = writes.find((message) => message.method === 'thread/queue/delete');
+    assert.equal(remove.params.threadId, UUID);
+    assert.equal(remove.params.queuedSubmissionId, 'q1');
+  } finally {
+    client.close();
+  }
+  assert.equal(child.killed, true);
 });
 
 test('a prompt after a Codex auto-update retries with the newly installed package', async () => {
@@ -785,11 +1211,12 @@ test('a prompt after a Codex auto-update retries with the newly installed packag
           }
           callback(null, '', '');
         },
+        queueClient: unavailableQueueClient(),
       },
     );
 
     const first = await codex.send(UUID, 'first');
-    assert.equal(first.delivery, 'direct');
+    assert.equal(first.delivery, 'queued');
     assert.deepEqual(tried, [oldPath]);
 
     // Codex auto-updates while the bridge is running: the registry now lists
@@ -797,7 +1224,7 @@ test('a prompt after a Codex auto-update retries with the newly installed packag
     oldBroken = true;
     activePackage = newPackage;
     const second = await codex.send(UUID, 'second');
-    assert.equal(second.delivery, 'direct');
+    assert.equal(second.delivery, 'queued');
     assert.deepEqual(tried, [oldPath, oldPath, newPath]);
 
     // The working binary is remembered, so the next prompt goes straight to it.
@@ -805,5 +1232,186 @@ test('a prompt after a Codex auto-update retries with the newly installed packag
     assert.deepEqual(tried, [oldPath, oldPath, newPath, newPath]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the session list keeps its order while a working thread appends tool steps', async () => {
+  const root = tempDir('cr-codex-order-');
+  const older = '22222222-2222-3333-4444-555555555555';
+  const newer = '33333333-3333-4333-8444-555555555555';
+  try {
+    const day = path.join(root, 'sessions', '2026', '12', '18');
+    fs.mkdirSync(day, { recursive: true });
+    const olderFile = path.join(day, `rollout-2026-12-18T10-00-00-${older}.jsonl`);
+    const newerFile = path.join(day, `rollout-2026-12-18T11-00-00-${newer}.jsonl`);
+    // Ordinals set the record time (BASE + ordinal seconds): the newer thread
+    // was prompted later, and both are busy.
+    fs.writeFileSync(olderFile, meta(0) + userMessage(1, 'old task') + task(2, 'task_started'));
+    fs.writeFileSync(newerFile, meta(0) + userMessage(5, 'fresh task') + task(6, 'task_started'));
+
+    const codex = createCodex({ codexDir: root }, quietLog());
+    const first = await codex.listSessions();
+    assert.deepEqual(
+      first.map((s) => s.sessionId),
+      [`codex:${newer}`, `codex:${older}`],
+      'ordered by the latest prompt',
+    );
+
+    // Tool steps land in the older thread with a newer timestamp. That is
+    // work, not a new conversation: the order must not swap and churn the
+    // whole session snapshot to the phone.
+    fs.appendFileSync(olderFile, call(50, 'exec_command', 'call-order', { cmd: 'dir' }));
+    const second = await codex.listSessions();
+    assert.deepEqual(
+      second.map((s) => s.sessionId),
+      [`codex:${newer}`, `codex:${older}`],
+      'a tool step does not reorder the list',
+    );
+
+    // A prompt in the older thread is what moves it to the top.
+    fs.appendFileSync(olderFile, userMessage(60, 'next prompt'));
+    const third = await codex.listSessions();
+    assert.deepEqual(
+      third.map((s) => s.sessionId),
+      [`codex:${older}`, `codex:${newer}`],
+      'a new prompt reorders the list',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function openEvents(query) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(`${baseUrl}/api/events${query}`);
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: `${target.pathname}${target.search}`,
+        headers: { authorization: `Bearer ${TOKEN}` },
+      },
+      (res) => {
+        const events = [];
+        let buf = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          let at;
+          while ((at = buf.indexOf('\n\n')) >= 0) {
+            const raw = buf.slice(0, at);
+            buf = buf.slice(at + 2);
+            const ev = /^event: (.*)$/m.exec(raw)?.[1];
+            const dm = /^data: (.*)$/m.exec(raw)?.[1];
+            if (ev && dm) events.push({ event: ev, data: JSON.parse(dm) });
+          }
+        });
+        resolve({ req, events });
+      },
+    );
+    req.on('error', () => {});
+    req.end();
+  });
+}
+
+async function waitFor(check, ms, label) {
+  const deadline = Date.now() + ms;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.fail(`timed out waiting for ${label}`);
+}
+
+test('chat events go only to the stream watching that chat', async () => {
+  const legacy = await openEvents('');
+  const watching = await openEvents(`?chat=${encodeURIComponent(SESSION)}`);
+  const listOnly = await openEvents('?chat=');
+  try {
+    // A fresh subscription is confirmed with one chat event for its chat, so
+    // nothing that grew during the app's first transcript pull can be missed.
+    await waitFor(
+      () => watching.events.some((e) => e.event === 'chat'),
+      2000,
+      'the subscription confirmation',
+    );
+
+    fs.appendFileSync(forkFile, assistantMessage(22, 'one more line'));
+    await waitFor(
+      () => watching.events.filter((e) => e.event === 'chat').length >= 2,
+      4000,
+      'the watched chat update',
+    );
+    await waitFor(
+      () => legacy.events.some((e) => e.event === 'chat' && e.data.sessionId === SESSION),
+      4000,
+      'the legacy chat update',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(
+      listOnly.events.some((e) => e.event === 'chat'),
+      false,
+      'a list-only stream receives no chat events',
+    );
+    assert.ok(
+      watching.events
+        .filter((e) => e.event === 'chat')
+        .every((e) => e.data.sessionId === SESSION),
+    );
+  } finally {
+    for (const stream of [legacy, watching, listOnly]) stream.req.destroy();
+  }
+});
+
+test('queue changes reach only the stream watching that chat', async () => {
+  resetQueue();
+  const watching = await openEvents(`?chat=${encodeURIComponent(SESSION)}`);
+  const other = await openEvents(`?chat=${encodeURIComponent('codex:other')}`);
+  const listOnly = await openEvents('?chat=');
+  try {
+    await waitFor(
+      () => watching.events.some((event) => event.event === 'chat'),
+      2000,
+      'the subscription confirmation',
+    );
+
+    queueItems.push({
+      id: 'queued-watch',
+      input: [{ type: 'text', text: 'before' }],
+    });
+    const edited = await getJson(
+      `/api/sessions/${encodeURIComponent(SESSION)}/queue/${encodeURIComponent('queued-watch')}`,
+      {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: 'after' }),
+      },
+    );
+    assert.equal(edited.res.status, 200);
+    await waitFor(
+      () =>
+        watching.events.some(
+          (event) =>
+            event.event === 'queue' &&
+            event.data.sessionId === SESSION &&
+            event.data.items?.some((item) => item.text === 'after'),
+        ),
+      2000,
+      'the queue update event',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(
+      other.events.some((event) => event.event === 'queue'),
+      false,
+      'another chat receives no queue events',
+    );
+    assert.equal(
+      listOnly.events.some((event) => event.event === 'queue'),
+      false,
+      'a list-only stream receives no queue events',
+    );
+  } finally {
+    for (const stream of [watching, other, listOnly]) stream.req.destroy();
+    resetQueue();
   }
 });
