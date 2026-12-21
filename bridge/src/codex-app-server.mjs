@@ -4,9 +4,10 @@ import { isSpawnUnavailable } from './codex-bin.mjs';
 /**
  * Minimal client for Codex's official app-server JSONL protocol.
  *
- * The bridge only uses the `thread/queue/*` methods: listing, adding,
- * editing and deleting queued submissions. It never starts or resumes a
- * thread here, so it cannot compete with Codex Desktop's writer lock.
+ * The bridge uses `thread/queue/*` for queue controls and, for turns it owns,
+ * the official turn lifecycle methods (`thread/resume`, `turn/start`,
+ * `turn/steer`, `turn/interrupt`, `thread/unsubscribe`). It never attaches to
+ * threads already loaded by Codex Desktop.
  */
 export class CodexQueueError extends Error {
   constructor(kind, message, options = {}) {
@@ -25,6 +26,7 @@ export function createCodexQueueClient({
   log = console,
   requestTimeoutMs = 10_000,
   initTimeoutMs = 20_000,
+  interruptTimeoutMs = 30_000,
   clientInfo = {
     name: 'claude-remote-bridge',
     title: 'Claude Remote Bridge',
@@ -41,15 +43,32 @@ export function createCodexQueueClient({
   let ready = false;
   let starting = null;
   let closed = false;
-  let unsupported = false;
   let nextId = 1;
   let buffer = '';
   let stderrTail = '';
   let generation = 0;
   const pending = new Map();
+  let listeners = {};
+
+  function notifyNotification(message) {
+    try {
+      listeners.onNotification?.(message);
+    } catch {
+      /* a listener failure must not kill the protocol reader */
+    }
+  }
+
+  function notifyDisconnect() {
+    try {
+      listeners.onDisconnect?.();
+    } catch {
+      /* a listener failure must not mask the disconnect */
+    }
+  }
 
   function reset(reason, kind = 'failed') {
     const oldChild = child;
+    const hadConnection = Boolean(oldChild || ready);
     child = null;
     ready = false;
     starting = null;
@@ -67,6 +86,7 @@ export function createCodexQueueClient({
         /* already gone */
       }
     }
+    if (hadConnection) notifyDisconnect();
   }
 
   function writeLine(payload) {
@@ -104,6 +124,7 @@ export function createCodexQueueClient({
     }
 
     if (message.id == null) {
+      if (typeof message.method === 'string') notifyNotification(message);
       if (message.method === 'thread/queue/changed') {
         const threadId = message.params?.threadId;
         if (typeof threadId === 'string' && onQueueChanged) {
@@ -125,7 +146,6 @@ export function createCodexQueueClient({
       const code = Number(message.error.code);
       const detail = String(message.error.message ?? 'Codex app-server error');
       if (code === -32601) {
-        unsupported = true;
         entry.reject(new CodexQueueError('unsupported', detail, { rpcCode: code }));
       } else {
         entry.reject(new CodexQueueError('failed', detail, { rpcCode: code }));
@@ -204,6 +224,7 @@ export function createCodexQueueClient({
           pending.delete(id);
           entry.reject(wrapped);
         }
+        if (child === null) notifyDisconnect();
         finish(wrapped);
       };
 
@@ -302,9 +323,6 @@ export function createCodexQueueClient({
 
   async function ensureStarted() {
     if (closed) throw new CodexQueueError('unavailable', 'Codex queue client is closed');
-    if (unsupported) {
-      throw new CodexQueueError('unsupported', 'this Codex version does not support queue controls');
-    }
     if (child && ready) return;
     if (starting) return starting;
     starting = (async () => {
@@ -339,14 +357,7 @@ export function createCodexQueueClient({
 
   async function call(method, params, options = {}) {
     await ensureStarted();
-    try {
-      return await request(method, params, options);
-    } catch (err) {
-      if (err?.queueKind === 'unsupported') {
-        reset('this Codex version does not support queue controls', 'unsupported');
-      }
-      throw err;
-    }
+    return request(method, params, options);
   }
 
   async function list(threadId, { cursor = null, limit = 100 } = {}) {
@@ -380,11 +391,74 @@ export function createCodexQueueClient({
     return call('thread/queue/delete', { threadId, queuedSubmissionId });
   }
 
+  async function resumeThread(threadId, { excludeTurns = true } = {}) {
+    return call('thread/resume', { threadId, excludeTurns }, { timeoutMs: 15_000 });
+  }
+
+  async function startTurn(threadId, text, { clientUserMessageId = randomUUID() } = {}) {
+    return call(
+      'turn/start',
+      {
+        threadId,
+        turnTrigger: 'exec',
+        clientUserMessageId,
+        input: [{ type: 'text', text, text_elements: [] }],
+      },
+      { timeoutKind: 'uncertain' },
+    );
+  }
+
+  async function steerTurn(
+    threadId,
+    expectedTurnId,
+    text,
+    { clientUserMessageId = randomUUID() } = {},
+  ) {
+    return call(
+      'turn/steer',
+      {
+        threadId,
+        expectedTurnId,
+        clientUserMessageId,
+        input: [{ type: 'text', text, text_elements: [] }],
+      },
+      { timeoutKind: 'uncertain' },
+    );
+  }
+
+  async function interruptTurn(threadId, turnId) {
+    return call(
+      'turn/interrupt',
+      { threadId, turnId },
+      { timeoutMs: interruptTimeoutMs, timeoutKind: 'uncertain' },
+    );
+  }
+
+  async function unsubscribeThread(threadId) {
+    return call('thread/unsubscribe', { threadId });
+  }
+
+  function setListeners(next = {}) {
+    listeners = next && typeof next === 'object' ? next : {};
+  }
+
   function close() {
     if (closed) return;
     closed = true;
     reset('Codex queue client closed', 'unavailable');
   }
 
-  return { list, add, update, delete: remove, close };
+  return {
+    list,
+    add,
+    update,
+    delete: remove,
+    resumeThread,
+    startTurn,
+    steerTurn,
+    interruptTurn,
+    unsubscribeThread,
+    setListeners,
+    close,
+  };
 }

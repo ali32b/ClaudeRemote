@@ -1415,3 +1415,875 @@ test('queue changes reach only the stream watching that chat', async () => {
     resetQueue();
   }
 });
+
+function fullQueueClient() {
+  const calls = [];
+  const queue = [];
+  const listeners = {};
+  let queueSeq = 0;
+  let turnSeq = 0;
+  return {
+    calls,
+    queue,
+    listeners,
+    async list(threadId) {
+      calls.push({ op: 'list', threadId });
+      return {
+        data: queue.map((item) => ({
+          ...item,
+          input: Array.isArray(item.input) ? item.input.map((part) => ({ ...part })) : [],
+        })),
+        nextCursor: null,
+      };
+    },
+    async add(threadId, text) {
+      calls.push({ op: 'add', threadId, text });
+      const item = {
+        id: `queued-${++queueSeq}`,
+        clientUserMessageId: `client-${queueSeq}`,
+        input: [{ type: 'text', text, text_elements: [] }],
+      };
+      queue.push(item);
+      return { queuedSubmission: item };
+    },
+    async update(threadId, queuedId, input) {
+      calls.push({ op: 'update', threadId, queuedId, input });
+      return { queuedSubmission: { id: queuedId, input } };
+    },
+    async delete(threadId, queuedId) {
+      calls.push({ op: 'delete', threadId, queuedId });
+      return { deleted: true };
+    },
+    async resumeThread(threadId, options) {
+      calls.push({ op: 'resumeThread', threadId, options });
+      return {};
+    },
+    async startTurn(threadId, text) {
+      calls.push({ op: 'startTurn', threadId, text });
+      return { turn: { id: `turn-owned-${++turnSeq}` } };
+    },
+    async steerTurn(threadId, expectedTurnId, text) {
+      calls.push({ op: 'steerTurn', threadId, expectedTurnId, text });
+      return {};
+    },
+    async interruptTurn(threadId, turnId) {
+      calls.push({ op: 'interruptTurn', threadId, turnId });
+      return {};
+    },
+    async unsubscribeThread(threadId) {
+      calls.push({ op: 'unsubscribeThread', threadId });
+      return {};
+    },
+    setListeners(next) {
+      Object.assign(listeners, next);
+    },
+    close() {},
+  };
+}
+
+function idleThread() {
+  return meta(0) + userMessage(1, 'hello') + task(2, 'task_complete', 'turn-old');
+}
+
+function busyThread() {
+  return meta(0) + userMessage(1, 'hello') + task(2, 'task_started', 'turn-current');
+}
+
+function codexFixture(thread, client, extra = {}) {
+  const root = tempDir('cr-codex-turn-');
+  const day = path.join(root, 'sessions', '2026', '12', '20');
+  fs.mkdirSync(day, { recursive: true });
+  const file = path.join(day, `rollout-2026-12-20T00-00-00-${UUID}.jsonl`);
+  fs.writeFileSync(file, thread);
+  const codex = createCodex(
+    { codexDir: root },
+    quietLog(),
+    {
+      queueClient: client,
+      codexBin: 'codex-test',
+      queueStartWaitMs: 0,
+      execFile: (command, args, options, callback) => callback(null, '', ''),
+      spawn: () => {
+        throw new Error('unexpected legacy spawn');
+      },
+      ...extra,
+    },
+  );
+  return {
+    root,
+    file,
+    codex,
+    cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+test('fork records sort by time, dedupe copies and keep same-ordinal entries distinct', async () => {
+  const root = tempDir('cr-codex-fork-');
+  try {
+    const day = path.join(root, 'sessions', '2026', '12', '20');
+    fs.mkdirSync(day, { recursive: true });
+    const baseFile = path.join(day, `rollout-2026-12-20T00-00-00-${UUID}.jsonl`);
+    const forkFile = path.join(day, `rollout-2026-12-20T00-00-00-${UUID}_${FORK_ID}.jsonl`);
+    const t0 = Date.now() - 20_000;
+    const at = (type, ordinal, ms, payload) =>
+      `${JSON.stringify({ timestamp: new Date(ms).toISOString(), ordinal, type, payload })}\n`;
+    const metaAt = (ms) =>
+      at('session_meta', 0, ms, {
+        session_id: UUID,
+        cwd: 'C:\\Work\\Fork',
+        timestamp: new Date(ms).toISOString(),
+        originator: 'Codex Desktop',
+        source: 'vscode',
+      });
+    const messageAt = (ordinal, ms, role, text, id = `m-${ordinal}-${ms}`) =>
+      at(
+        'response_item',
+        ordinal,
+        ms,
+        role === 'user'
+          ? {
+              type: 'message',
+              id,
+              role: 'user',
+              content: [{ type: 'input_text', text }],
+              internal_chat_message_metadata_passthrough: {
+                content_item_metadata: [{ provenance: { type: 'user' } }],
+              },
+            }
+          : {
+              type: 'message',
+              id,
+              role: 'assistant',
+              content: [{ type: 'output_text', text }],
+              phase: 'commentary',
+            },
+      );
+    const taskAt = (ordinal, ms, type, turnId) =>
+      at('event_msg', ordinal, ms, { type, turn_id: turnId });
+
+    const shared = messageAt(10, t0 + 3_000, 'assistant', 'shared history', 'shared-10');
+    fs.writeFileSync(
+      baseFile,
+      metaAt(t0) +
+        messageAt(1, t0 + 1_000, 'user', 'parent start') +
+        taskAt(2, t0 + 2_000, 'task_started', 'turn-parent') +
+        shared +
+        messageAt(30, t0 + 6_000, 'assistant', 'older timestamp high ordinal') +
+        taskAt(60, t0 + 7_000, 'turn_aborted', 'turn-parent'),
+    );
+    fs.writeFileSync(
+      forkFile,
+      metaAt(t0 + 8_000) +
+        shared +
+        messageAt(10, t0 + 3_000, 'assistant', 'same moment other answer', 'fork-10') +
+        messageAt(9, t0 + 8_500, 'assistant', 'newer timestamp low ordinal') +
+        taskAt(21, t0 + 9_000, 'task_started', 'turn-fork') +
+        messageAt(22, t0 + 9_500, 'user', 'fork latest prompt'),
+    );
+
+    const codex = createCodex(
+      { codexDir: root },
+      quietLog(),
+      { queueClient: fullQueueClient(), codexBin: 'codex-test' },
+    );
+    const sessions = await codex.listSessions();
+    const session = sessions.find((s) => s.sessionId === `codex:${UUID}`);
+    assert.equal(
+      session.status,
+      'busy',
+      'the newer fork turn start wins over an older abort with a higher ordinal',
+    );
+
+    const { entries } = await codex.transcript(UUID, { offset: 0, limit: 100 });
+    const texts = entries.map((entry) => entry.text);
+    assert.deepEqual(texts, [
+      'parent start',
+      'shared history',
+      'same moment other answer',
+      'older timestamp high ordinal',
+      'newer timestamp low ordinal',
+      'fork latest prompt',
+    ]);
+    assert.equal(texts.filter((text) => text === 'shared history').length, 1);
+    const ids = entries.map((entry) => entry.uuid);
+    assert.equal(new Set(ids).size, ids.length, 'same-ordinal records get unique uuids');
+    assert.ok(ids.includes('c10'));
+    assert.ok(ids.includes('c10-2'));
+    assert.ok(
+      texts.indexOf('older timestamp high ordinal') <
+        texts.indexOf('newer timestamp low ordinal'),
+      'transcript follows timestamps rather than ordinals',
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a rollout compaction pair becomes one completed compact entry', async () => {
+  const root = tempDir('cr-codex-compact-rollout-');
+  try {
+    const day = path.join(root, 'sessions', '2026', '12', '20');
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, `rollout-2026-12-20T00-00-00-${UUID}.jsonl`);
+    const startedAt = BASE + 3_500;
+    const completedAt = BASE + 4_000;
+    fs.writeFileSync(
+      file,
+      meta(0) +
+        userMessage(1, 'hello') +
+        task(2, 'task_started', 'turn-c') +
+        record('compacted', 3, {}) +
+        record('event_msg', 4, {
+          type: 'item_completed',
+          turn_id: 'turn-c',
+          started_at_ms: startedAt,
+          completed_at_ms: completedAt,
+          item: { type: 'ContextCompaction', id: 'cmp-1' },
+        }),
+    );
+    const codex = createCodex(
+      { codexDir: root },
+      quietLog(),
+      { queueClient: fullQueueClient(), codexBin: 'codex-test' },
+    );
+    const { entries } = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    const compacts = entries.filter((entry) =>
+      entry.blocks?.some((block) => block.type === 'compact'),
+    );
+    assert.equal(compacts.length, 1, 'the rollout record and item event describe one compaction');
+    const [compact] = compacts;
+    assert.equal(compact.uuid, 'compact:cmp-1');
+    assert.equal(compact.text, 'Conversation compacted');
+    const block = compact.blocks.find((candidate) => candidate.type === 'compact');
+    assert.equal(block.text, 'Conversation compacted');
+    assert.deepEqual(block.compact, {
+      trigger: 'auto',
+      preTokens: null,
+      postTokens: null,
+      compacting: false,
+      startedAtMs: startedAt,
+      completedAtMs: completedAt,
+      itemId: 'cmp-1',
+    });
+    const session = (await codex.listSessions()).find(
+      (candidate) => candidate.sessionId === `codex:${UUID}`,
+    );
+    assert.equal(session.compacting, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('live compaction updates the divider and session status in place', async () => {
+  const client = fullQueueClient();
+  const fixture = codexFixture(busyThread(), client);
+  try {
+    const { codex, file } = fixture;
+    const notify = (method, params) => {
+      assert.equal(typeof client.listeners.onNotification, 'function');
+      client.listeners.onNotification({ method, params });
+    };
+    const sessionOf = async () =>
+      (await codex.listSessions()).find((candidate) => candidate.sessionId === `codex:${UUID}`);
+    await codex.listSessions();
+    assert.equal((await sessionOf()).compacting, false);
+    codex.drainChats();
+
+    const startedAt = Date.now();
+    notify('item/started', {
+      threadId: UUID,
+      turnId: 'turn-current',
+      item: { type: 'ContextCompaction', id: 'cmp-live' },
+      startedAtMs: startedAt,
+    });
+    assert.deepEqual(codex.drainChats(), [`codex:${UUID}`]);
+    let session = await sessionOf();
+    assert.equal(session.status, 'busy');
+    assert.equal(session.compacting, true, 'a running compaction is reported before it completes');
+
+    let page = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    let live = page.entries.find((entry) =>
+      entry.blocks?.some((block) => block.type === 'compact'),
+    );
+    assert.ok(live);
+    let liveBlock = live.blocks.find((block) => block.type === 'compact');
+    assert.equal(live.text, 'Compacting conversation…');
+    assert.equal(liveBlock.compact.compacting, true);
+    assert.equal(liveBlock.compact.itemId, 'cmp-live');
+    assert.equal(liveBlock.compact.startedAtMs, startedAt);
+    assert.equal(liveBlock.compact.completedAtMs, null);
+    const sizeWhileCompacting = page.size;
+
+    // A reader sitting at the end gets the same compact row back with the same
+    // cursor, so the phone can replace its bubble in place when it finishes.
+    let tail = await codex.transcript(UUID, { offset: sizeWhileCompacting, limit: 50 });
+    assert.equal(tail.entries.length, 1);
+    assert.equal(tail.entries[0].uuid, live.uuid);
+    assert.equal(tail.nextOffset, sizeWhileCompacting);
+    assert.equal(tail.more, false);
+
+    const completedAt = startedAt + 500;
+    notify('item/completed', {
+      threadId: UUID,
+      turnId: 'turn-current',
+      item: { type: 'ContextCompaction', id: 'cmp-live' },
+      startedAtMs: startedAt,
+      completedAtMs: completedAt,
+    });
+    session = await sessionOf();
+    assert.equal(session.compacting, false);
+    assert.equal(session.status, 'busy', 'the turn itself is still running');
+
+    tail = await codex.transcript(UUID, { offset: sizeWhileCompacting, limit: 50 });
+    assert.equal(tail.entries.length, 1);
+    assert.equal(tail.entries[0].uuid, live.uuid);
+    assert.equal(tail.entries[0].text, 'Conversation compacted');
+    liveBlock = tail.entries[0].blocks.find((block) => block.type === 'compact');
+    assert.equal(liveBlock.compact.compacting, false);
+    assert.equal(liveBlock.compact.completedAtMs, completedAt);
+    assert.equal(tail.nextOffset, sizeWhileCompacting);
+    assert.equal(tail.size, sizeWhileCompacting, 'the compact row never inflates pagination');
+
+    // The rollout catches up with the same item: it must replace the live row,
+    // not add a duplicate.
+    fs.appendFileSync(
+      file,
+      record('event_msg', 3, {
+        type: 'item_started',
+        turn_id: 'turn-current',
+        started_at_ms: startedAt,
+        item: { type: 'ContextCompaction', id: 'cmp-live' },
+      }) +
+        record('event_msg', 4, {
+          type: 'item_completed',
+          turn_id: 'turn-current',
+          started_at_ms: startedAt,
+          completed_at_ms: completedAt,
+          item: { type: 'ContextCompaction', id: 'cmp-live' },
+        }),
+    );
+    page = await codex.transcript(UUID, { offset: 0, limit: 50 });
+    const compacts = page.entries.filter((entry) =>
+      entry.blocks?.some((block) => block.type === 'compact'),
+    );
+    assert.equal(compacts.length, 1, 'rollout and live compaction are the same divider');
+    assert.equal(compacts[0].text, 'Conversation compacted');
+    assert.equal(compacts[0].blocks[0].compact.compacting, false);
+    assert.equal(compacts[0].blocks[0].compact.itemId, 'cmp-live');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('a follow-up to a bridge-owned turn steers the running turn', async () => {
+  const client = fullQueueClient();
+  const fixture = codexFixture(idleThread(), client);
+  try {
+    const first = await fixture.codex.send(UUID, 'first');
+    assert.deepEqual(first, { delivery: 'direct', resumed: true });
+    assert.deepEqual(
+      client.calls.map((call) => call.op),
+      ['resumeThread', 'startTurn'],
+    );
+    assert.deepEqual(client.calls[0], {
+      op: 'resumeThread',
+      threadId: UUID,
+      options: { excludeTurns: true },
+    });
+    assert.equal(client.calls[1].text, 'first');
+
+    const second = await fixture.codex.send(UUID, 'steer me');
+    assert.deepEqual(second, { delivery: 'steered' });
+    assert.deepEqual(
+      client.calls.find((call) => call.op === 'steerTurn'),
+      {
+        op: 'steerTurn',
+        threadId: UUID,
+        expectedTurnId: 'turn-owned-1',
+        text: 'steer me',
+      },
+    );
+    assert.equal(
+      client.calls.some((call) => call.op === 'add'),
+      false,
+      'a confirmed steer is not also queued',
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('a failed steer falls back to the queue while an uncertain steer is not retried', async () => {
+  const client = fullQueueClient();
+  const fixture = codexFixture(idleThread(), client);
+  try {
+    await fixture.codex.send(UUID, 'first');
+    client.steerTurn = async (threadId, expectedTurnId, text) => {
+      client.calls.push({ op: 'steerTurn', threadId, expectedTurnId, text });
+      throw new CodexQueueError('failed', 'steer rejected');
+    };
+    const queued = await fixture.codex.send(UUID, 'fallback');
+    assert.equal(queued.delivery, 'queued');
+    assert.deepEqual(
+      queued.queue.map((item) => item.text),
+      ['fallback'],
+    );
+    assert.equal(client.calls.filter((call) => call.op === 'add').length, 1);
+    assert.equal(client.calls.filter((call) => call.op === 'steerTurn').length, 1);
+
+    client.steerTurn = async (threadId, expectedTurnId, text) => {
+      client.calls.push({ op: 'steerTurn', threadId, expectedTurnId, text });
+      throw new CodexQueueError('uncertain', 'steer timed out');
+    };
+    const addsBefore = client.calls.filter((call) => call.op === 'add').length;
+    await assert.rejects(
+      () => fixture.codex.send(UUID, 'maybe steered'),
+      (err) => err.statusCode === 502 && /did not confirm the steer/.test(err.message),
+    );
+    assert.equal(
+      client.calls.filter((call) => call.op === 'add').length,
+      addsBefore,
+      'an uncertain steer must not be queued again',
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('an idle start falls back to the queue on a lock and to legacy resume when turns are unsupported', async () => {
+  {
+    const client = fullQueueClient();
+    client.resumeThread = async (threadId, options) => {
+      client.calls.push({ op: 'resumeThread', threadId, options });
+      throw new CodexQueueError('failed', 'thread is locked by another writer');
+    };
+    const fixture = codexFixture(idleThread(), client);
+    try {
+      const result = await fixture.codex.send(UUID, 'locked start');
+      assert.equal(result.delivery, 'queued');
+      assert.equal(result.queueSupported, true);
+      assert.deepEqual(
+        result.queue.map((item) => item.text),
+        ['locked start'],
+      );
+      assert.equal(client.calls.some((call) => call.op === 'startTurn'), false);
+      assert.equal(client.calls.filter((call) => call.op === 'add').length, 1);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+
+  {
+    const client = fullQueueClient();
+    client.resumeThread = async (threadId, options) => {
+      client.calls.push({ op: 'resumeThread', threadId, options });
+      throw new CodexQueueError('unsupported', 'Method not found', { rpcCode: -32601 });
+    };
+    const spawnCalls = [];
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { on() {}, end() {} };
+    child.unref = () => {};
+    const spawn = (command, args, options) => {
+      spawnCalls.push({ command, args, options });
+      queueMicrotask(() => {
+        child.stdout.emit(
+          'data',
+          Buffer.from(`${JSON.stringify({ type: 'thread.started', thread_id: UUID })}\n`),
+        );
+        child.emit('exit', 0, null);
+      });
+      return child;
+    };
+    const fixture = codexFixture(idleThread(), client, { spawn });
+    try {
+      const result = await fixture.codex.send(UUID, 'legacy start');
+      assert.deepEqual(result, { delivery: 'direct', resumed: true });
+      assert.equal(client.calls.some((call) => call.op === 'startTurn'), false);
+      assert.equal(spawnCalls.length, 1);
+      assert.deepEqual(spawnCalls[0].args.slice(0, 4), [
+        'exec',
+        'resume',
+        UUID,
+        '--skip-git-repo-check',
+      ]);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+
+  {
+    const client = fullQueueClient();
+    client.startTurn = async (threadId, text) => {
+      client.calls.push({ op: 'startTurn', threadId, text });
+      throw new CodexQueueError('unsupported', 'Method not found', { rpcCode: -32601 });
+    };
+    let spawned = 0;
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { on() {}, end() {} };
+    child.unref = () => {};
+    const spawn = () => {
+      spawned += 1;
+      queueMicrotask(() => {
+        child.stdout.emit(
+          'data',
+          Buffer.from(`${JSON.stringify({ type: 'thread.started', thread_id: UUID })}\n`),
+        );
+        child.emit('exit', 0, null);
+      });
+      return child;
+    };
+    const fixture = codexFixture(idleThread(), client, { spawn });
+    try {
+      const result = await fixture.codex.send(UUID, 'legacy after turn start');
+      assert.deepEqual(result, { delivery: 'direct', resumed: true });
+      assert.equal(spawned, 1);
+      assert.ok(
+        client.calls.some(
+          (call) => call.op === 'unsubscribeThread' && call.threadId === UUID,
+        ),
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test('turn completion keeps ownership for queued follow-ups and adopts the next turn', async () => {
+  const client = fullQueueClient();
+  const fixture = codexFixture(idleThread(), client);
+  try {
+    const { codex } = fixture;
+    const sessionOf = async () =>
+      (await codex.listSessions()).find((candidate) => candidate.sessionId === `codex:${UUID}`);
+    const first = await codex.send(UUID, 'first');
+    assert.deepEqual(first, { delivery: 'direct', resumed: true });
+    client.steerTurn = async (threadId, expectedTurnId, text) => {
+      client.calls.push({ op: 'steerTurn', threadId, expectedTurnId, text });
+      throw new CodexQueueError('unsupported', 'Method not found', { rpcCode: -32601 });
+    };
+    const queued = await codex.send(UUID, 'queued while running');
+    assert.equal(queued.delivery, 'queued');
+    assert.equal(client.calls.filter((call) => call.op === 'add').length, 1);
+
+    const notify = (method, params) => client.listeners.onNotification({ method, params });
+    const listsBefore = client.calls.filter((call) => call.op === 'list').length;
+    notify('turn/completed', { threadId: UUID, turn: { id: 'turn-owned-1' } });
+    await waitFor(
+      () => client.calls.filter((call) => call.op === 'list').length > listsBefore,
+      2000,
+      'the settle queue check',
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(
+      client.calls.some((call) => call.op === 'unsubscribeThread'),
+      false,
+      'ownership stays loaded while the queue has waiting items',
+    );
+    assert.equal((await sessionOf()).status, 'idle');
+
+    notify('turn/started', { threadId: UUID, turn: { id: 'turn-owned-2' } });
+    client.queue.length = 0;
+    client.steerTurn = async (threadId, expectedTurnId, text) => {
+      client.calls.push({ op: 'steerTurn', threadId, expectedTurnId, text });
+      return {};
+    };
+    const steered = await codex.send(UUID, 'steer the adopted turn');
+    assert.equal(steered.delivery, 'steered');
+    assert.equal(client.calls.at(-1).expectedTurnId, 'turn-owned-2');
+    assert.equal((await sessionOf()).status, 'busy');
+
+    notify('turn/completed', { threadId: UUID, turn: { id: 'turn-owned-2' } });
+    await waitFor(
+      () => client.calls.some((call) => call.op === 'unsubscribeThread'),
+      2000,
+      'the empty queue to settle and unsubscribe',
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('stopping a bridge-owned turn interrupts it and clears a live compaction', async () => {
+  const client = fullQueueClient();
+  const fixture = codexFixture(idleThread(), client);
+  try {
+    const { codex } = fixture;
+    const sessionOf = async () =>
+      (await codex.listSessions()).find((candidate) => candidate.sessionId === `codex:${UUID}`);
+    await codex.send(UUID, 'work');
+    client.listeners.onNotification({
+      method: 'item/started',
+      params: {
+        threadId: UUID,
+        turnId: 'turn-owned-1',
+        item: { type: 'ContextCompaction', id: 'cmp-stop' },
+        startedAtMs: Date.now(),
+      },
+    });
+    assert.equal((await sessionOf()).compacting, true);
+
+    const result = await codex.stop(UUID);
+    assert.deepEqual(result, { ok: true, interrupted: true });
+    assert.deepEqual(
+      client.calls.find((call) => call.op === 'interruptTurn'),
+      { op: 'interruptTurn', threadId: UUID, turnId: 'turn-owned-1' },
+    );
+    assert.equal((await sessionOf()).compacting, false);
+    await waitFor(
+      () => client.calls.some((call) => call.op === 'unsubscribeThread'),
+      2000,
+      'unsubscribe after stop',
+    );
+    assert.equal((await sessionOf()).status, 'idle');
+    assert.deepEqual(await codex.stop(UUID), { ok: true, interrupted: false });
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('stop reports unsupported, uncertain and failed interrupts clearly', async () => {
+  for (const [kind, status, pattern] of [
+    ['unsupported', 501, /cannot stop bridge-owned turns/],
+    ['uncertain', 502, /did not confirm the stop/],
+    ['failed', 502, /could not stop the turn/],
+  ]) {
+    const client = fullQueueClient();
+    const fixture = codexFixture(idleThread(), client);
+    try {
+      await fixture.codex.send(UUID, 'work');
+      client.interruptTurn = async (threadId, turnId) => {
+        client.calls.push({ op: 'interruptTurn', threadId, turnId });
+        if (kind === 'unsupported') {
+          throw new CodexQueueError('unsupported', 'Method not found', { rpcCode: -32601 });
+        }
+        if (kind === 'uncertain') throw new CodexQueueError('uncertain', 'timed out');
+        throw new CodexQueueError('failed', 'turn not found');
+      };
+      await assert.rejects(
+        () => fixture.codex.stop(UUID),
+        (err) => err.statusCode === status && pattern.test(err.message),
+      );
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test('stopping a Desktop-hosted Codex turn is refused instead of touching the desktop process', async () => {
+  const client = fullQueueClient();
+  let spawned = 0;
+  let executed = 0;
+  const fixture = codexFixture(busyThread(), client, {
+    spawn: () => {
+      spawned += 1;
+      throw new Error('should not spawn');
+    },
+    execFile: () => {
+      executed += 1;
+      throw new Error('should not exec');
+    },
+  });
+  try {
+    await assert.rejects(
+      () => fixture.codex.stop(UUID),
+      (err) => err.statusCode === 409 && /owned by Codex Desktop/.test(err.message),
+    );
+    assert.equal(spawned, 0);
+    assert.equal(executed, 0);
+    assert.equal(client.calls.some((call) => call.op === 'interruptTurn'), false);
+    const session = (await fixture.codex.listSessions()).find(
+      (candidate) => candidate.sessionId === `codex:${UUID}`,
+    );
+    assert.equal(session.status, 'busy');
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test('the stop route and steered delivery flow through the HTTP API', async () => {
+  const root = tempDir('cr-codex-http-');
+  const stateDir = path.join(root, 'state');
+  const codexDir = path.join(root, 'codex');
+  const day = path.join(codexDir, 'sessions', '2026', '12', '20');
+  fs.mkdirSync(day, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(path.join(day, `rollout-2026-12-20T00-00-00-${UUID}.jsonl`), idleThread());
+  const client = fullQueueClient();
+  const server = await startServer(
+    {
+      host: '127.0.0.1',
+      port: 0,
+      name: 'Codex HTTP',
+      stateDir,
+      token: TOKEN,
+      claudeDir: path.join(root, 'claude'),
+      codexDir,
+      opencodeServiceFile: path.join(root, 'no-opencode-service.json'),
+      requireSigned: false,
+      pairRemote: false,
+    },
+    quietLog(),
+    {
+      codex: {
+        queueClient: client,
+        codexBin: 'codex-test',
+        queueStartWaitMs: 0,
+        spawn: () => {
+          throw new Error('unexpected spawn');
+        },
+        execFile: (command, args, options, callback) => callback(null, '', ''),
+      },
+    },
+  );
+  const base = `http://127.0.0.1:${server.server.address().port}`;
+  const post = async (target, body) => {
+    const res = await fetch(`${base}${target}`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${TOKEN}`,
+        ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  try {
+    const sessionPath = `/api/sessions/${encodeURIComponent(SESSION)}`;
+    const started = await post(`${sessionPath}/message`, { text: 'start' });
+    assert.equal(started.status, 200);
+    assert.equal(started.body.delivery, 'direct');
+
+    const steered = await post(`${sessionPath}/message`, { text: 'steer from phone' });
+    assert.equal(steered.status, 200);
+    assert.equal(steered.body.delivery, 'steered');
+    assert.equal(client.calls.filter((call) => call.op === 'steerTurn').length, 1);
+
+    const stopped = await post(`${sessionPath}/stop`);
+    assert.equal(stopped.status, 200);
+    assert.equal(stopped.body.ok, true);
+    assert.equal(stopped.body.interrupted, true);
+    assert.equal(client.calls.filter((call) => call.op === 'interruptTurn').length, 1);
+
+    const missing = await post(
+      `/api/sessions/${encodeURIComponent('codex:00000000-0000-0000-0000-000000000000')}/stop`,
+    );
+    assert.equal(missing.status, 404);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the app-server client speaks the turn lifecycle and keeps -32601 per call', async () => {
+  const writes = [];
+  let rejectSteerOnce = true;
+  const notifications = [];
+  let disconnects = 0;
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {};
+  child.stdin = {
+    on() {},
+    write(chunk) {
+      for (const line of String(chunk).split('\n')) {
+        if (!line.trim()) continue;
+        const message = JSON.parse(line);
+        writes.push(message);
+        if (message.id == null) continue;
+        let reply;
+        if (message.method === 'initialize') {
+          reply = { id: message.id, result: {} };
+        } else if (message.method === 'thread/resume') {
+          reply = { id: message.id, result: { thread: { id: message.params.threadId } } };
+        } else if (message.method === 'turn/start') {
+          reply = { id: message.id, result: { turn: { id: 'turn-rpc-1' } } };
+        } else if (message.method === 'turn/steer' && rejectSteerOnce) {
+          rejectSteerOnce = false;
+          reply = { id: message.id, error: { code: -32601, message: 'Method not found' } };
+        } else if (message.method === 'turn/steer') {
+          reply = { id: message.id, result: {} };
+        } else if (message.method === 'turn/interrupt') {
+          reply = { id: message.id, result: {} };
+        } else if (message.method === 'thread/unsubscribe') {
+          reply = { id: message.id, result: {} };
+        } else if (message.method === 'thread/queue/list') {
+          reply = { id: message.id, result: { data: [], nextCursor: null } };
+        }
+        if (reply) {
+          queueMicrotask(() => child.stdout.emit('data', Buffer.from(`${JSON.stringify(reply)}\n`)));
+        }
+      }
+    },
+  };
+  const client = createCodexQueueClient({
+    codexBinary: { resolve: () => 'codex-test', next: () => null, remember() {} },
+    root: 'C:\\temp\\codex-home',
+    spawn: () => child,
+    log: quietLog(),
+  });
+  client.setListeners({
+    onNotification: (message) => notifications.push(message),
+    onDisconnect: () => {
+      disconnects += 1;
+    },
+  });
+  try {
+    const resumed = await client.resumeThread(UUID);
+    assert.equal(resumed.thread.id, UUID);
+    const started = await client.startTurn(UUID, 'hello');
+    assert.equal(started.turn.id, 'turn-rpc-1');
+
+    await assert.rejects(
+      () => client.steerTurn(UUID, 'turn-rpc-1', 'steer once'),
+      (err) => err.queueKind === 'unsupported' && err.rpcCode === -32601,
+    );
+    await client.steerTurn(UUID, 'turn-rpc-1', 'steer twice');
+    await client.interruptTurn(UUID, 'turn-rpc-1');
+    await client.unsubscribeThread(UUID);
+
+    const resume = writes.find((message) => message.method === 'thread/resume');
+    assert.deepEqual(resume.params, { threadId: UUID, excludeTurns: true });
+    const start = writes.find((message) => message.method === 'turn/start');
+    assert.equal(start.params.threadId, UUID);
+    assert.equal(start.params.turnTrigger, 'exec');
+    assert.deepEqual(start.params.input, [
+      { type: 'text', text: 'hello', text_elements: [] },
+    ]);
+    assert.match(start.params.clientUserMessageId, /^[0-9a-f-]{36}$/);
+    const steers = writes.filter((message) => message.method === 'turn/steer');
+    assert.equal(steers.length, 2, 'an unsupported steer does not poison later requests');
+    assert.equal(steers[1].params.threadId, UUID);
+    assert.equal(steers[1].params.expectedTurnId, 'turn-rpc-1');
+    assert.deepEqual(steers[1].params.input, [
+      { type: 'text', text: 'steer twice', text_elements: [] },
+    ]);
+    assert.match(steers[1].params.clientUserMessageId, /^[0-9a-f-]{36}$/);
+    const interrupt = writes.find((message) => message.method === 'turn/interrupt');
+    assert.deepEqual(interrupt.params, { threadId: UUID, turnId: 'turn-rpc-1' });
+    const unsubscribe = writes.find((message) => message.method === 'thread/unsubscribe');
+    assert.deepEqual(unsubscribe.params, { threadId: UUID });
+
+    child.stdout.emit(
+      'data',
+      Buffer.from(
+        `${JSON.stringify({
+          method: 'turn/started',
+          params: { threadId: UUID, turn: { id: 'turn-rpc-1' } },
+        })}\n`,
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(notifications.length, 1);
+    assert.equal(notifications[0].method, 'turn/started');
+
+    child.emit('exit', 1, null);
+    assert.equal(disconnects, 1);
+  } finally {
+    client.close();
+  }
+});

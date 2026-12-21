@@ -1151,7 +1151,9 @@ there again, or restart the bridge.</p></main></body></html>`);
         return;
       }
 
-      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message|image|form))?$/.exec(path);
+      const m = /^\/api\/sessions\/([^/]+)(?:\/(transcript|message|image|form|stop))?$/.exec(
+        path,
+      );
       if (!m) {
         sendJson(res, 404, { error: 'not found' });
         return;
@@ -1183,6 +1185,30 @@ there again, or restart the bridge.</p></main></body></html>`);
       }
       if (!session) {
         sendJson(res, 404, { error: 'no such live session' });
+        return;
+      }
+
+      if (req.method === 'POST' && action === 'stop') {
+        if (opencodeId) {
+          const result = await opencode.interrupt(opencodeId);
+          log.log(
+            `[bridge] opencode stop session=${sessionId} interrupted=${result.interrupted}`,
+          );
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        if (codexId) {
+          const result = await codex.stop(codexId);
+          log.log(
+            `[bridge] codex stop session=${sessionId} interrupted=${result.interrupted}`,
+          );
+          sendJson(res, 200, { ok: true, ...result });
+          return;
+        }
+        sendJson(res, 501, {
+          error:
+            'Stopping Claude Code sessions is not supported through the bridge interface',
+        });
         return;
       }
 
@@ -1407,7 +1433,9 @@ there again, or restart the bridge.</p></main></body></html>`);
           // Say which one happened: the phone must not call a queued prompt
           // delivered when it only waits behind the running turn.
           const result = await codex.send(codexId, text);
-          const delivery = result?.delivery === 'queued' ? 'queued' : 'direct';
+          const delivery = ['queued', 'steered'].includes(result?.delivery)
+            ? result.delivery
+            : 'direct';
           log.log(
             `[bridge] codex message sent session=${sessionId} chars=${text.length} delivery=${delivery}`,
           );

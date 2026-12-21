@@ -27,7 +27,8 @@ account, no cloud in the middle.
 > scan the QR the bridge prints (or enter the token) and the app finds the
 > bridge by itself, preferring your LAN and falling back to the tunnel — no URL
 > or connection mode to choose. The chat renders like the Code tab (live task
-> list, collapsible tool activity, file-edit diffs, compaction markers), and
+> list, collapsible tool activity, file-edit diffs, live compaction markers, a
+> **Stop** control for running turns), and
 > Codex Desktop threads join as their own section: the bridge tails their local
 > rollout files read-only and uses the engine bundled with the Codex Windows app
 > (no separate CLI install needed), queuing behind a running turn exactly like
@@ -215,16 +216,32 @@ full-size on tap while a long-press shares it. OpenCode sessions (the Rune
 desktop app, or `opencode serve`) appear in the same list, marked as OpenCode,
 and take prompts the same way.
 Codex Desktop threads have their own section too: the bridge reads their local
-rollout files and talks to the engine bundled with the Codex desktop app, so
-there is no separate CLI to install. A busy turn queues the prompt behind the
-running turn in Codex's own queue — the phone says "Queued" rather than
-"Delivered", because the CLI has no supported steer call. An idle thread
-resumes headlessly, falling back to the queue when the app holds the thread's
-writer lock. A second prompt sent while that headless turn is still running is
+rollout files and talks to the engine bundled with the Codex desktop app over
+its official app-server protocol, so there is no separate CLI to install.
+When the bridge starts a thread's turn itself (an idle thread, resumed with
+`thread/resume` + `turn/start` using `turnTrigger: exec`), follow-up prompts
+are **steered** into that running turn with `turn/steer` — the phone says
+"Steered into the running turn." — and the **Stop** pill in the chat header
+interrupts it with `turn/interrupt`. A steer that is refused falls back to
+Codex's own queue, while an uncertain steer is reported instead of retried
+blindly; a thread the desktop app has locked still queues behind its writer.
+A busy turn owned by the Codex Desktop app itself stays in the queue, because
+steering or stopping a turn owned by another process is not an official
+interface — Stop explains why it refused instead of touching the desktop. A
+second prompt sent while a headless `codex exec` turn is still running is
 refused instead of being parked in a queue nothing is draining. Waiting prompts
 appear above the composer with their count; each one can be edited or deleted
 through Codex's official app-server queue protocol (older builds without those
 controls keep queue-only delivery).
+
+Context compaction is shown live rather than only after it finishes: while
+Codex is compacting a bridge-owned thread, the session list chip reads
+"compacting", the chat header reads "compacting…", and an amber "Compacting
+conversation…" divider sits at the live end of the transcript. When the
+summary completes it turns into "Conversation compacted" with its token counts.
+OpenCode sessions can also be stopped from the chat header through the
+service's documented session interrupt endpoint. Stopping Claude Code sessions
+is not offered by the bridge's official interface and returns a clear refusal.
 
 A **New session** sheet starts any of the three from the phone: pick the agent,
 reuse a recent folder or browse the computer's folders, set an optional title,
@@ -452,9 +469,17 @@ Built by [Ali](https://github.com/ali32b) — [smartali.ir](https://smartali.ir)
 می‌شود ([`docs/remote-access.md`](docs/remote-access.md)). چت مثل خود تب
 Code نمایش داده می‌شود (لیست کارهای زنده، گروه‌های تاشوی ابزارها)؛ سشن‌های
 Codex Desktop هم در بخش جدا کنار Claude می‌آیند؛ بریج فایل‌های rollout محلی
-را فقط می‌خواند و از موتور داخل خود اپ Codex استفاده می‌کند؛ نیازی به نصب
-CLI جدا نیست. پیام پشت یک turn در حال اجرا دقیقاً مثل تایپ در خود دسکتاپ صف
-می‌شود و سشن idle هم به‌صورت headless ادامه پیدا می‌کند. سشن‌های OpenCode هم
+را فقط می‌خواند و از طریق پروتکل رسمی app-server با موتور داخل خود اپ Codex
+حرف می‌زند؛ نیازی به نصب CLI جدا نیست. اگر بریج خودش turn را شروع کرده باشد
+(سشن idle را با resume و startTurn جلو می‌برد)، پیام‌های بعدی با steer داخل
+همان turn می‌روند و دکمهٔ **Stop** در هدر چت آن را با interrupt متوقف می‌کند؛
+اگر steer رد شود پیام در صف Codex می‌ماند. turnهایی که خود اپ دسکتاپ اجرا
+کرده از بیرون قابل steer یا stop نیستند و در صف می‌مانند. هنگام compact شدن،
+چیپ سشن «compacting»، هدر چت «compacting…» و یک جداکنندهٔ کهربایی
+«Compacting conversation…» در انتهای زندهٔ چت نمایش داده می‌شود که بعد از
+پایان به «Conversation compacted» با شمار توکن‌ها تبدیل می‌شود. سشن OpenCode
+هم با دکمهٔ Stop از طریق endpoint رسمی interrupt متوقف می‌شود؛ توقف سشن
+Claude از طریق رابط رسمی بریج پشتیبانی نمی‌شود و خطای واضح برمی‌گرداند. سشن‌های OpenCode هم
 با ظاهر خودشان نمایش داده می‌شوند — Thought، خط‌های `tool [param=…]`، شمارش
 خطوط خروجی و کارت فایل ساخته‌شده. با دکمهٔ New session هم می‌شود از گوشی سشن
 تازه ساخت — ایجنت (Claude، Codex یا OpenCode)، پوشه از اخیرها یا مرورگر

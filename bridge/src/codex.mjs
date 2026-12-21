@@ -66,6 +66,24 @@ function httpError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
 }
 
+function itemTypeKey(value) {
+  return String(value ?? '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+}
+
+function positiveMs(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function parsedMs(value) {
+  const n = Date.parse(value ?? '');
+  return Number.isFinite(n) ? n : null;
+}
+
+function isContextCompaction(item) {
+  return itemTypeKey(item?.type) === 'contextcompaction';
+}
+
 function mimeOf(raw) {
   const mime = String(raw ?? '').toLowerCase();
   return mime === 'image/jpg' ? 'image/jpeg' : mime;
@@ -399,6 +417,15 @@ export function createCodex(config = {}, log = console, deps = {}) {
       spawn: deps.spawnAppServer ?? spawn,
       log,
     });
+  const ownedTurns = new Map();
+  const liveCompacts = new Map();
+  let liveKeySeq = 0;
+  if (typeof queueClient.setListeners === 'function') {
+    queueClient.setListeners({
+      onNotification: handleAppNotification,
+      onDisconnect: handleAppDisconnect,
+    });
+  }
 
   const states = new Map();
   const pendingChats = new Set();
@@ -548,12 +575,40 @@ export function createCodex(config = {}, log = console, deps = {}) {
     }
 
     if (record.type === 'compacted') {
-      file.items.push({ ord, ts, kind: 'compact' });
+      file.items.push({
+        ord,
+        ts,
+        kind: 'compact',
+        event: 'rollout',
+        itemId: null,
+        startedAtMs: null,
+        completedAtMs: parsedMs(ts),
+      });
       return true;
     }
 
     if (record.type === 'event_msg') {
       const kind = payload.type;
+      if (
+        (kind === 'item_started' || kind === 'item_completed') &&
+        isContextCompaction(payload.item)
+      ) {
+        const item = payload.item;
+        file.items.push({
+          ord,
+          ts,
+          kind: 'compact',
+          event: kind === 'item_started' ? 'started' : 'completed',
+          itemId: typeof item?.id === 'string' && item.id ? item.id : null,
+          startedAtMs: positiveMs(
+            payload.started_at_ms ?? payload.startedAtMs ?? item?.startedAtMs,
+          ),
+          completedAtMs: positiveMs(
+            payload.completed_at_ms ?? payload.completedAtMs ?? item?.completedAtMs,
+          ),
+        });
+        return true;
+      }
       if (kind === 'task_started' || kind === 'task_complete' || kind === 'turn_aborted') {
         const turnId =
           typeof payload.turn_id === 'string'
@@ -782,17 +837,50 @@ export function createCodex(config = {}, log = console, deps = {}) {
 
   function rebuild(state) {
     const items = [];
-    for (const file of state.files.values()) items.push(...file.items);
-    items.sort((a, b) => a.ord - b.ord);
-    // Two files of one thread (a fork) can carry the same record; the later
-    // file wins.
-    const unique = new Map();
-    for (const item of items) unique.set(item.ord, item);
-    const ordered = [...unique.values()].sort((a, b) => a.ord - b.ord);
+    for (const file of state.files.values()) {
+      let seq = 0;
+      for (const item of file.items) {
+        items.push({ ...item, _source: file.path, _seq: seq++ });
+      }
+    }
+    // A fork file copies history under the same ordinals while newer records
+    // can carry lower ordinals than the parent's last turn. Timestamp order is
+    // the thread's real chronology; ordinal, file and file position only break
+    // ties. Never merge distinct records just because their ordinals collide.
+    items.sort((a, b) => {
+      const at = parsedMs(a.ts);
+      const bt = parsedMs(b.ts);
+      const left = at == null ? Number.POSITIVE_INFINITY : at;
+      const right = bt == null ? Number.POSITIVE_INFINITY : bt;
+      if (left !== right) return left < right ? -1 : 1;
+      if (a.ord !== b.ord) return a.ord - b.ord;
+      const source = String(a._source).localeCompare(String(b._source));
+      if (source !== 0) return source;
+      return a._seq - b._seq;
+    });
+    const signatures = new Map();
+    const ordered = [];
+    for (const item of items) {
+      const { _source, _seq, ...plain } = item;
+      const base = `${item.ts ?? ''}|${item.ord}|${item.kind}`;
+      const signature = JSON.stringify(plain);
+      const bucket = signatures.get(base);
+      if (bucket) {
+        if (bucket.has(signature)) continue;
+        bucket.add(signature);
+      } else {
+        signatures.set(base, new Set([signature]));
+      }
+      ordered.push(item);
+    }
 
     const entries = [];
     const calls = new Map();
     const hidden = new Set();
+    const compactOpen = new Map();
+    let pendingOuter = null;
+    const rolloutCompactIds = new Set();
+    const liveCompactMap = liveCompacts.get(state.uuid) ?? null;
     // The Codex desktop runtime rejects tools it does not offer with
     // "unsupported call: <name>" (update_plan is one of them today). A call
     // that never ran never showed the user a checklist, so its arguments must
@@ -814,6 +902,54 @@ export function createCodex(config = {}, log = console, deps = {}) {
     let lastUserTs = null;
     let cwd = null;
     let startedAt = null;
+
+    function compactBlock({
+      compacting,
+      startedAtMs = null,
+      completedAtMs = null,
+      itemId = null,
+    }) {
+      return {
+        type: 'compact',
+        name: null,
+        text: compacting ? 'Compacting conversation…' : 'Conversation compacted',
+        compact: {
+          trigger: 'auto',
+          preTokens: null,
+          postTokens: null,
+          compacting,
+          startedAtMs,
+          completedAtMs,
+          itemId,
+        },
+      };
+    }
+
+    function addCompactEntry(item, options, fixedUuid = null) {
+      const block = compactBlock(options);
+      const entry = {
+        uuid: fixedUuid ?? `c${item.ord}`,
+        role: 'system',
+        text: block.text,
+        blocks: [block],
+        ts: item.ts,
+        isMeta: false,
+      };
+      entries.push(entry);
+      return { entry, block };
+    }
+
+    function matchingLiveOuter(tsMs) {
+      if (!liveCompactMap) return false;
+      for (const compact of liveCompactMap.values()) {
+        const anchor = compact.completedAtMs ?? compact.startedAtMs;
+        if (!tsMs || !anchor || Math.abs(anchor - tsMs) <= 60_000) {
+          if (compact.completedAtMs == null) compact.completedAtMs = tsMs ?? Date.now();
+          return true;
+        }
+      }
+      return false;
+    }
 
     for (const file of state.files.values()) {
       if (file.meta) {
@@ -966,22 +1102,125 @@ export function createCodex(config = {}, log = console, deps = {}) {
         continue;
       }
       if (item.kind === 'compact') {
-        entries.push({
-          uuid: `c${item.ord}`,
-          role: 'system',
-          text: 'Conversation compacted',
-          blocks: [
+        const itemId = item.itemId ?? null;
+        if (itemId) rolloutCompactIds.add(itemId);
+        const startedAt = item.startedAtMs ?? null;
+        const completedAt = item.completedAtMs ?? parsedMs(item.ts) ?? startedAt;
+        const fixedUuid = itemId ? `compact:${itemId}` : null;
+        if (item.event === 'started') {
+          const pair = addCompactEntry(
+            item,
             {
-              type: 'compact',
-              name: null,
-              text: 'Conversation compacted',
-              compact: { trigger: 'auto', preTokens: null, postTokens: null },
+              compacting: true,
+              startedAtMs: startedAt,
+              completedAtMs: null,
+              itemId,
             },
-          ],
-          ts: item.ts,
+            fixedUuid,
+          );
+          if (itemId) compactOpen.set(itemId, pair);
+          continue;
+        }
+        if (item.event === 'completed') {
+          let pair = itemId ? compactOpen.get(itemId) : null;
+          if (
+            !pair &&
+            pendingOuter &&
+            (!pendingOuter.tsMs || !completedAt || Math.abs(completedAt - pendingOuter.tsMs) <= 10_000)
+          ) {
+            pair = pendingOuter.pair;
+            pendingOuter = null;
+          }
+          if (pair) {
+            const previous = pair.block.compact;
+            pair.block.compact = {
+              ...previous,
+              compacting: false,
+              startedAtMs: startedAt ?? previous.startedAtMs ?? null,
+              completedAtMs: completedAt ?? previous.completedAtMs ?? null,
+              itemId: itemId ?? previous.itemId ?? null,
+            };
+            pair.block.text = 'Conversation compacted';
+            pair.entry.text = 'Conversation compacted';
+            if (!previous.itemId && itemId) pair.entry.uuid = `compact:${itemId}`;
+          } else {
+            addCompactEntry(
+              item,
+              {
+                compacting: false,
+                startedAtMs: startedAt,
+                completedAtMs: completedAt,
+                itemId,
+              },
+              fixedUuid,
+            );
+          }
+          if (itemId) compactOpen.delete(itemId);
+          continue;
+        }
+
+        const outerMs = parsedMs(item.ts);
+        if (matchingLiveOuter(outerMs)) continue;
+        if (compactOpen.size) {
+          const keys = [...compactOpen.keys()];
+          const id = keys[keys.length - 1];
+          const pair = compactOpen.get(id);
+          compactOpen.delete(id);
+          pair.block.compact = {
+            ...pair.block.compact,
+            compacting: false,
+            completedAtMs: completedAt ?? pair.block.compact.completedAtMs ?? null,
+          };
+          pair.block.text = 'Conversation compacted';
+          pair.entry.text = 'Conversation compacted';
+          pendingOuter = { pair, tsMs: outerMs };
+        } else {
+          const pair = addCompactEntry(item, {
+            compacting: false,
+            startedAtMs: null,
+            completedAtMs: completedAt,
+            itemId: null,
+          });
+          pendingOuter = { pair, tsMs: outerMs };
+        }
+        continue;
+      }
+    }
+
+    if (liveCompactMap) {
+      const matched = [];
+      for (const [key, compact] of liveCompactMap) {
+        if (compact.itemId && rolloutCompactIds.has(compact.itemId)) {
+          matched.push(key);
+          continue;
+        }
+        const completedAtMs = compact.completedAtMs ?? null;
+        const compacting = completedAtMs == null;
+        const block = compactBlock({
+          compacting,
+          startedAtMs: compact.startedAtMs ?? null,
+          completedAtMs,
+          itemId: compact.itemId ?? null,
+        });
+        entries.push({
+          uuid: compact.itemId ? `compact:${compact.itemId}` : `live-compact:${key}`,
+          role: 'system',
+          text: block.text,
+          blocks: [block],
+          ts: new Date(completedAtMs ?? compact.startedAtMs ?? Date.now()).toISOString(),
           isMeta: false,
         });
       }
+      for (const key of matched) liveCompactMap.delete(key);
+      if (liveCompactMap.size === 0) liveCompacts.delete(state.uuid);
+    }
+
+    const entryUuids = new Map();
+    for (const entry of entries) {
+      if (typeof entry.uuid !== 'string' || !/^c\d+$/.test(entry.uuid)) continue;
+      const used = (entryUuids.get(entry.uuid) ?? 0) + 1;
+      entryUuids.set(entry.uuid, used);
+      if (used > 1) entry.uuid = `${entry.uuid}-${used}`;
     }
 
     const title = loadTitles().get(state.uuid);
@@ -997,6 +1236,17 @@ export function createCodex(config = {}, log = console, deps = {}) {
     state.lastTs = lastTs;
     state.lastUserTs = lastUserTs;
     state.lastTask = lastTask?.task ?? null;
+    const liveRunning = Boolean(
+      liveCompacts.get(state.uuid) &&
+        [...liveCompacts.get(state.uuid).values()].some((compact) => compact.completedAtMs == null),
+    );
+    state.compacting = Boolean(
+      liveRunning ||
+        (state.lastTask === 'started' &&
+          entries.some((entry) =>
+            entry.blocks?.some((block) => block.type === 'compact' && block.compact?.compacting),
+          )),
+    );
     state.name =
       title || firstLine(firstUser, 120) || (entries.length ? 'Codex session' : 'Codex session');
     state.built = true;
@@ -1020,6 +1270,211 @@ export function createCodex(config = {}, log = console, deps = {}) {
     }
     state.busy =
       state.lastTask === 'started' && newest > 0 && Date.now() - newest < BUSY_STALE_MS;
+  }
+
+  function normalizeThreadId(value) {
+    return typeof value === 'string' ? value.toLowerCase() : '';
+  }
+
+  function ownedIsActive(entry) {
+    return Boolean(entry && (entry.starting || entry.turnId));
+  }
+
+  function threadIsBusy(state) {
+    return Boolean(
+      state && (state.busy || state.compacting || ownedIsActive(ownedTurns.get(state.uuid))),
+    );
+  }
+
+  function refreshThread(threadId, { rebuildState = false } = {}) {
+    const state = states.get(threadId);
+    if (state) {
+      if (rebuildState) rebuild(state);
+      refreshState(state);
+    }
+    pendingChats.add(`codex:${threadId}`);
+  }
+
+  async function unsubscribeOwned(threadId) {
+    if (typeof queueClient.unsubscribeThread !== 'function') return false;
+    try {
+      await queueClient.unsubscribeThread(threadId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function settleOwnedThread(threadId) {
+    const entry = ownedTurns.get(threadId);
+    if (!entry || !entry.completed || entry.pending > 0) return;
+    entry.settleToken = (entry.settleToken ?? 0) + 1;
+    const token = entry.settleToken;
+    void (async () => {
+      let items;
+      try {
+        items = await rawQueue(threadId);
+      } catch (err) {
+        if (err?.queueKind === 'unsupported') {
+          items = [];
+        } else {
+          const timer = setTimeout(() => {
+            const current = ownedTurns.get(threadId);
+            if (current === entry && current.completed) settleOwnedThread(threadId);
+          }, 2000);
+          timer.unref?.();
+          return;
+        }
+      }
+      const current = ownedTurns.get(threadId);
+      if (
+        current !== entry ||
+        entry.settleToken !== token ||
+        !entry.completed ||
+        entry.starting ||
+        entry.turnId ||
+        entry.pending > 0
+      ) {
+        return;
+      }
+      if (items.length) {
+        entry.waitingQueue = true;
+        return;
+      }
+      ownedTurns.delete(threadId);
+      await unsubscribeOwned(threadId);
+    })();
+  }
+
+  function handleAppNotification(message) {
+    const method = typeof message?.method === 'string' ? message.method : '';
+    const params =
+      message?.params && typeof message.params === 'object' ? message.params : {};
+    const threadId = normalizeThreadId(params.threadId ?? params.thread_id);
+    if (!threadId) return;
+
+    if (method === 'turn/started') {
+      const turn = params.turn && typeof params.turn === 'object' ? params.turn : null;
+      const turnId =
+        (typeof turn?.id === 'string' && turn.id) ||
+        (typeof params.turnId === 'string' && params.turnId) ||
+        null;
+      const entry = ownedTurns.get(threadId);
+      if (entry) {
+        if (turnId) entry.turnId = turnId;
+        entry.starting = false;
+        entry.completed = false;
+        entry.waitingQueue = false;
+        entry.settleToken = (entry.settleToken ?? 0) + 1;
+      }
+      refreshThread(threadId);
+      return;
+    }
+
+    if (method === 'turn/completed') {
+      const turn = params.turn && typeof params.turn === 'object' ? params.turn : null;
+      const turnId =
+        (typeof turn?.id === 'string' && turn.id) ||
+        (typeof params.turnId === 'string' && params.turnId) ||
+        null;
+      let ours = false;
+      const entry = ownedTurns.get(threadId);
+      if (entry && (!turnId || !entry.turnId || entry.turnId === turnId)) {
+        ours = true;
+        entry.turnId = null;
+        entry.starting = false;
+        entry.completed = true;
+        entry.waitingQueue = true;
+        entry.settleToken = (entry.settleToken ?? 0) + 1;
+      }
+      const map = liveCompacts.get(threadId);
+      if (map) {
+        for (const [key, compact] of map) {
+          if (compact.completedAtMs != null) continue;
+          if (turnId && compact.turnId && compact.turnId !== turnId) continue;
+          map.delete(key);
+        }
+        if (map.size === 0) liveCompacts.delete(threadId);
+      }
+      if (states.has(threadId)) refreshThread(threadId, { rebuildState: true });
+      else pendingChats.add(`codex:${threadId}`);
+      if (ours) settleOwnedThread(threadId);
+      return;
+    }
+
+    if (method === 'item/started' || method === 'item/completed') {
+      const item = params.item;
+      if (!isContextCompaction(item)) return;
+      const turnId =
+        (typeof params.turnId === 'string' && params.turnId) ||
+        (typeof item?.turnId === 'string' && item.turnId) ||
+        null;
+      const itemId = typeof item?.id === 'string' && item.id ? item.id : null;
+      const startedAtMs = positiveMs(
+        params.startedAtMs ?? params.started_at_ms ?? item?.startedAtMs ?? item?.started_at_ms,
+      );
+      const completedAtMs = positiveMs(
+        params.completedAtMs ?? params.completed_at_ms ?? item?.completedAtMs ?? item?.completed_at_ms,
+      );
+      let map = liveCompacts.get(threadId);
+      if (!map) {
+        map = new Map();
+        liveCompacts.set(threadId, map);
+      }
+      let key = itemId;
+      if (!key && method === 'item/completed') {
+        const matches = [...map.entries()].filter(
+          ([, compact]) =>
+            compact.itemId == null &&
+            compact.completedAtMs == null &&
+            (!turnId || !compact.turnId || compact.turnId === turnId),
+        );
+        if (matches.length) key = matches[matches.length - 1][0];
+      }
+      if (!key) {
+        key = itemId ?? `item:${turnId ?? 'turn'}:${startedAtMs ?? Date.now()}:${liveKeySeq++}`;
+      }
+      let compact = map.get(key);
+      if (!compact) {
+        compact = {
+          itemId,
+          turnId: turnId ?? null,
+          startedAtMs,
+          completedAtMs: null,
+        };
+        map.set(key, compact);
+      }
+      if (turnId) compact.turnId = turnId;
+      if (startedAtMs && !compact.startedAtMs) compact.startedAtMs = startedAtMs;
+      if (method === 'item/completed') {
+        compact.completedAtMs = completedAtMs ?? Date.now();
+      }
+      refreshThread(threadId, { rebuildState: true });
+      return;
+    }
+
+    if (method === 'thread/closed') {
+      ownedTurns.delete(threadId);
+      liveCompacts.delete(threadId);
+      if (states.has(threadId)) refreshThread(threadId, { rebuildState: true });
+      else pendingChats.add(`codex:${threadId}`);
+      return;
+    }
+
+    if (method === 'thread/queue/changed') {
+      const entry = ownedTurns.get(threadId);
+      if (entry?.completed) settleOwnedThread(threadId);
+    }
+  }
+
+  function handleAppDisconnect() {
+    ownedTurns.clear();
+    liveCompacts.clear();
+    for (const state of states.values()) {
+      if (state.built) rebuild(state);
+      refreshState(state);
+      pendingChats.add(`codex:${state.uuid}`);
+    }
   }
 
   /** Brings one thread's files up to date, then its transcript. */
@@ -1054,13 +1509,14 @@ export function createCodex(config = {}, log = console, deps = {}) {
       pid: null,
       name: state.name,
       cwd: state.cwd,
-      status: state.busy ? 'busy' : 'idle',
+      status: threadIsBusy(state) ? 'busy' : 'idle',
       kind: 'codex',
       entrypoint: 'codex',
       startedAt: state.startedAt,
       hostSessionId: null,
       hasInbox: false,
       inbound: null,
+      compacting: Boolean(state.compacting),
     };
   }
 
@@ -1078,8 +1534,9 @@ export function createCodex(config = {}, log = console, deps = {}) {
       // The watcher reads this list every second; a thread whose rollout
       // grew is what the phone's chat event is for. The first look only
       // seeds the mark.
+      const busy = threadIsBusy(state);
       const mark = state.entries.length
-        ? `${state.entries.length}:${state.lastTs ?? ''}:${state.busy ? 1 : 0}`
+        ? `${state.entries.length}:${state.lastTs ?? ''}:${busy ? 1 : 0}:${state.compacting ? 1 : 0}`
         : '';
       if (state.mark !== undefined && state.mark !== mark) pendingChats.add(`codex:${state.uuid}`);
       state.mark = mark;
@@ -1149,6 +1606,15 @@ export function createCodex(config = {}, log = console, deps = {}) {
     const from = Math.max(0, Math.min(Math.trunc(offset) || 0, total));
     const page = entries.slice(from, from + cap);
     const nextOffset = from + page.length;
+    if (nextOffset >= total) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i];
+        if (entry.blocks?.some((block) => block.type === 'compact')) {
+          if (!page.includes(entry)) page.push(entry);
+          break;
+        }
+      }
+    }
     return {
       entries: page,
       nextOffset,
@@ -1571,6 +2037,76 @@ export function createCodex(config = {}, log = console, deps = {}) {
     throw httpError(503, CODEX_MISSING_MESSAGE);
   }
 
+  async function startOwnedTurn(state, message) {
+    if (
+      typeof queueClient.resumeThread !== 'function' ||
+      typeof queueClient.startTurn !== 'function'
+    ) {
+      return null;
+    }
+    try {
+      await queueClient.resumeThread(state.uuid, { excludeTurns: true });
+    } catch (err) {
+      const kind = err?.queueKind;
+      if (kind === 'unsupported' || kind === 'unavailable') return null;
+      const detail = String(err?.message ?? err ?? '');
+      if (LOCK_CONFLICT.test(detail)) {
+        const queued = await addQueued(state, message, { waitForStart: true });
+        return { ...queued, resumed: false };
+      }
+      throw queueHttpError(err, 'resume the thread');
+    }
+    const owned = {
+      turnId: null,
+      starting: true,
+      completed: false,
+      waitingQueue: false,
+      pending: 0,
+      settleToken: 0,
+    };
+    ownedTurns.set(state.uuid, owned);
+    try {
+      const response = await queueClient.startTurn(state.uuid, message);
+      const turnId = response?.turn?.id ?? response?.turnId ?? response?.id ?? null;
+      if (ownedTurns.get(state.uuid) === owned && owned.starting) {
+        if (typeof turnId === 'string' && turnId) owned.turnId = turnId;
+        owned.starting = false;
+      }
+      refreshThread(state.uuid);
+      return { delivery: 'direct', resumed: true };
+    } catch (err) {
+      const kind = err?.queueKind;
+      if (ownedTurns.get(state.uuid) === owned) ownedTurns.delete(state.uuid);
+      await unsubscribeOwned(state.uuid);
+      if (kind === 'unsupported' || kind === 'unavailable') return null;
+      if (kind === 'uncertain') {
+        throw httpError(
+          502,
+          'Codex did not confirm the turn start — the turn may already be running; check the chat before sending it again',
+        );
+      }
+      throw queueHttpError(err, 'start the turn');
+    }
+  }
+
+  async function steerOwned(state, message) {
+    const owned = ownedTurns.get(state.uuid);
+    if (!owned || !owned.turnId || typeof queueClient.steerTurn !== 'function') return null;
+    try {
+      await queueClient.steerTurn(state.uuid, owned.turnId, message);
+      refreshThread(state.uuid);
+      return { delivery: 'steered' };
+    } catch (err) {
+      if (err?.queueKind === 'uncertain') {
+        throw httpError(
+          502,
+          'Codex did not confirm the steer — the message may already be in the running turn; check the chat before sending it again',
+        );
+      }
+      return null;
+    }
+  }
+
   async function send(uuid, text) {
     const message = String(text ?? '').trim();
     if (!message) throw httpError(400, 'text is required');
@@ -1583,9 +2119,26 @@ export function createCodex(config = {}, log = console, deps = {}) {
     if (running.has(state.uuid)) {
       throw httpError(409, 'Codex is still working on the previous message');
     }
-    let result = state.busy
-      ? await addQueued(state, message)
-      : await resumeMessage(state, message);
+    let result = await steerOwned(state, message);
+    if (!result) {
+      const owned = ownedTurns.get(state.uuid);
+      if (state.busy || owned) {
+        if (owned) owned.pending = (owned.pending ?? 0) + 1;
+        try {
+          result = await addQueued(state, message);
+        } finally {
+          if (owned) {
+            owned.pending = Math.max(0, (owned.pending ?? 1) - 1);
+            if (ownedTurns.get(state.uuid) === owned && owned.completed) {
+              settleOwnedThread(state.uuid);
+            }
+          }
+        }
+      } else {
+        const started = await startOwnedTurn(state, message);
+        result = started ?? (await resumeMessage(state, message));
+      }
+    }
     if (result && result.delivery === 'queued' && !Array.isArray(result.queue)) {
       try {
         const listed = await listQueue(state.uuid);
@@ -1598,6 +2151,66 @@ export function createCodex(config = {}, log = console, deps = {}) {
     // watcher announce the chat on its next look even if it is still busy.
     state.mark = 'sent';
     return result;
+  }
+
+  async function stop(uuid) {
+    const state = ensure(String(uuid ?? '').toLowerCase());
+    if (!state) throw httpError(404, 'no such Codex thread');
+    const owned = ownedTurns.get(state.uuid);
+    if (owned?.turnId) {
+      if (typeof queueClient.interruptTurn !== 'function') {
+        throw httpError(
+          501,
+          'This Codex version cannot stop bridge-owned turns through the app server',
+        );
+      }
+      try {
+        await queueClient.interruptTurn(state.uuid, owned.turnId);
+      } catch (err) {
+        if (err?.queueKind === 'unsupported') {
+          throw httpError(
+            501,
+            'This Codex version cannot stop bridge-owned turns through the app server',
+          );
+        }
+        if (err?.queueKind === 'uncertain') {
+          throw httpError(
+            502,
+            'Codex did not confirm the stop — the turn may still be running; check the chat before trying again',
+          );
+        }
+        throw queueHttpError(err, 'stop the turn');
+      }
+      if (ownedTurns.get(state.uuid) === owned) ownedTurns.delete(state.uuid);
+      const map = liveCompacts.get(state.uuid);
+      if (map) {
+        for (const [key, compact] of map) {
+          if (compact.completedAtMs == null) map.delete(key);
+        }
+        if (map.size === 0) liveCompacts.delete(state.uuid);
+      }
+      refreshThread(state.uuid, { rebuildState: true });
+      void unsubscribeOwned(state.uuid);
+      return { ok: true, interrupted: true };
+    }
+    if (owned?.starting) {
+      throw httpError(409, 'The Codex turn is still starting; try stopping again in a moment');
+    }
+    if (running.has(state.uuid)) {
+      throw httpError(
+        409,
+        'This Codex turn was started by codex exec resume; the bridge cannot stop it through the official app-server interface',
+      );
+    }
+    if (state.busy) {
+      throw httpError(
+        409,
+        owned
+          ? 'Codex is between turns; there is no running bridge-owned turn to stop'
+          : 'This Codex turn is owned by Codex Desktop; stop it from the desktop app',
+      );
+    }
+    return { ok: true, interrupted: false };
   }
 
   async function ping() {
@@ -1618,6 +2231,7 @@ export function createCodex(config = {}, log = console, deps = {}) {
     updateQueued,
     deleteQueued,
     send,
+    stop,
     ping,
     close,
   };

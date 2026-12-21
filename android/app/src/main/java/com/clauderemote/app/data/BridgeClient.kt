@@ -22,6 +22,7 @@ data class Session(
     val kind: String,
     val startedAt: Long,
     val inbound: InboundPolicy? = null,
+    val compacting: Boolean = false,
 )
 
 /** A folder a recent agent session (or OpenCode project) used on the computer. */
@@ -58,6 +59,10 @@ data class CompactInfo(
     val trigger: String?,
     val preTokens: Long?,
     val postTokens: Long?,
+    val compacting: Boolean = false,
+    val startedAtMs: Long? = null,
+    val completedAtMs: Long? = null,
+    val itemId: String? = null,
 )
 
 /** One Codex prompt waiting behind the running turn. */
@@ -73,7 +78,10 @@ data class QueueSnapshot(
     val error: String? = null,
 )
 
-/** A send's outcome: "direct" reached the model, "held" waits for review. */
+/**
+ * A send's outcome: "direct" reached the model, "held" waits for review,
+ * "steered" joined the running turn, and "queued" waits behind it.
+ */
 data class SendResult(
     val delivery: String,
     val inbound: InboundPolicy?,
@@ -290,6 +298,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
         kind = o.optString("kind"),
         startedAt = o.optLong("startedAt"),
         inbound = parseInbound(o.optJSONObject("inbound")),
+        compacting = o.optBoolean("compacting", false),
     )
 
     /** Recent agent workspaces on the computer, newest first. */
@@ -516,6 +525,10 @@ class BridgeClient(baseUrl: String, private val token: String) {
             trigger = optText(o, "trigger"),
             preTokens = optLongOrNull(o, "preTokens"),
             postTokens = optLongOrNull(o, "postTokens"),
+            compacting = o.optBoolean("compacting", false),
+            startedAtMs = optLongOrNull(o, "startedAtMs"),
+            completedAtMs = optLongOrNull(o, "completedAtMs"),
+            itemId = optText(o, "itemId"),
         )
     }
 
@@ -738,6 +751,15 @@ class BridgeClient(baseUrl: String, private val token: String) {
                 null
             },
         )
+    }
+
+    /**
+     * Asks the bridge to stop the session's running turn through its official
+     * control path. Errors (an unsupported host, an uncertain interrupt) come
+     * back as the bridge's own message so the chat can show why it refused.
+     */
+    suspend fun stopSession(sessionId: String) {
+        call("POST", "/api/sessions/$sessionId/stop", "{}")
     }
 
     private fun parseQueueSnapshot(text: String): QueueSnapshot {

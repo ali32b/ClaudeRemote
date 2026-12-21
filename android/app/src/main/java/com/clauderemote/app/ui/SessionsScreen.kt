@@ -509,6 +509,7 @@ private fun SectionHeader(title: String, list: List<Session>) {
 @Composable
 private fun SessionCard(session: Session, noted: Boolean, onClick: () -> Unit) {
     val busy = session.status == "busy"
+    val compacting = session.compacting
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = InkSurface),
@@ -517,7 +518,7 @@ private fun SessionCard(session: Session, noted: Boolean, onClick: () -> Unit) {
             .clickable(onClick = onClick),
     ) {
         Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(busy)
+            StatusDot(busy || compacting)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -546,15 +547,23 @@ private fun SessionCard(session: Session, noted: Boolean, onClick: () -> Unit) {
                 Spacer(Modifier.width(8.dp))
             }
             Spacer(Modifier.width(12.dp))
-            StatusChip(if (busy) "working" else "idle", if (busy) Amber else Mint)
+            StatusChip(
+                when {
+                    compacting -> "compacting"
+                    busy -> "working"
+                    else -> "idle"
+                },
+                if (busy || compacting) Amber else Mint,
+            )
         }
     }
 }
 
 /**
- * The dot is a color, not an animation: amber means the session is working and
- * the chip beside it says so in words. Anything that redraws on a timer here
- * costs battery for decoration, so this screen runs no animation at all.
+ * The dot is a color, not an animation: amber means the session is working or
+ * compacting and the chip beside it says so in words. Anything that redraws on
+ * a timer here costs battery for decoration, so this screen runs no animation
+ * at all.
  */
 @Composable
 private fun StatusDot(busy: Boolean) {

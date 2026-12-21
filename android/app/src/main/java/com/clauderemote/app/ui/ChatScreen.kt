@@ -178,6 +178,7 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
     val connected by vm.connected.collectAsStateWithLifecycle()
     val chatLoaded by vm.chatLoaded.collectAsStateWithLifecycle()
     val refreshing by vm.refreshing.collectAsStateWithLifecycle()
+    val stopping by vm.stopping.collectAsStateWithLifecycle()
     val connectionError by vm.sessionsError.collectAsStateWithLifecycle()
     var input by rememberSaveable { mutableStateOf("") }
     var confirmEnable by remember { mutableStateOf(false) }
@@ -332,8 +333,10 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                 session = session,
                 connected = connected,
                 refreshing = refreshing,
+                stopping = stopping,
                 onBack = onBack,
                 onRefresh = vm::refreshChat,
+                onStop = vm::stop,
             )
 
             // A down bridge must be impossible to miss. The banner stays on the
@@ -704,10 +707,12 @@ private fun DeliveryBanner(policy: InboundPolicy, onEnable: () -> Unit) {
 
 /**
  * The Code tab's compaction marker: a quiet divider reading "Conversation
- * compacted" with the token counts before and after.
+ * compacted" with the token counts before and after, or an amber "Compacting
+ * conversation…" while the summary is still being written.
  */
 @Composable
 private fun CompactDivider(row: TimelineRow.Compact) {
+    val compacting = row.info?.compacting == true
     val detail = row.info?.let { info ->
         val pre = info.preTokens?.let { compactTokens(it) }
         val post = info.postTokens?.let { compactTokens(it) }
@@ -735,9 +740,9 @@ private fun CompactDivider(row: TimelineRow.Compact) {
             verticalArrangement = Arrangement.spacedBy(1.dp),
         ) {
             Text(
-                "Conversation compacted",
+                if (compacting) "Compacting conversation…" else "Conversation compacted",
                 style = MaterialTheme.typography.labelSmall,
-                color = TextLo,
+                color = if (compacting) Amber else TextLo,
             )
             detail?.let {
                 Text(
@@ -761,8 +766,10 @@ private fun ChatTopBar(
     session: Session,
     connected: Boolean,
     refreshing: Boolean,
+    stopping: Boolean,
     onBack: () -> Unit,
     onRefresh: () -> Unit,
+    onStop: () -> Unit,
 ) {
     Row(
         modifier = Modifier
@@ -786,19 +793,46 @@ private fun ChatTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
             val busy = session.status == "busy"
+            val compacting = session.compacting
             Text(
                 when {
                     !connected -> "bridge offline"
+                    compacting -> "compacting…"
                     busy -> "working…"
                     else -> "idle"
                 },
                 style = MaterialTheme.typography.labelMedium,
                 color = when {
                     !connected -> Rose
-                    busy -> Amber
+                    compacting || busy -> Amber
                     else -> Mint
                 },
             )
+        }
+        if (connected && session.status == "busy") {
+            Box(
+                Modifier
+                    .padding(end = 4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Rose.copy(alpha = 0.14f))
+                    .clickable(enabled = !stopping, onClick = onStop)
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (stopping) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Rose,
+                    )
+                } else {
+                    Text(
+                        "Stop",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Rose,
+                    )
+                }
+            }
         }
         IconButton(onClick = onRefresh, enabled = !refreshing) {
             if (refreshing) {

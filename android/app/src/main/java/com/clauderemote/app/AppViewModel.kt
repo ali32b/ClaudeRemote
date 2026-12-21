@@ -64,7 +64,8 @@ enum class ConnectMode { Qr, Token }
 /** A send result shown above the composer. `held` means Claude Code parked the
  * prompt for cross-session review; `queued` means Codex accepted the prompt
  * behind a running turn. Both are drawn in amber so neither reads as a
- * completed delivery.
+ * completed delivery. A "steered" prompt joined the running turn and reads as
+ * delivered, the way it behaved before the queue fallback existed.
  */
 data class SendNotice(val text: String, val held: Boolean, val queued: Boolean = false)
 
@@ -259,6 +260,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sendNotice = MutableStateFlow<SendNotice?>(null)
     val sendNotice: StateFlow<SendNotice?> = _sendNotice.asStateFlow()
+
+    /** A stop request for the open chat is on the wire; its control waits. */
+    private val _stopping = MutableStateFlow(false)
+    val stopping: StateFlow<Boolean> = _stopping.asStateFlow()
 
     /**
      * The open session's cross-session delivery policy, learned from the
@@ -1373,6 +1378,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         _queueBusyId.value = null
         _sendError.value = null
         _sendNotice.value = null
+        _stopping.value = false
         startChatPolling(sessionId)
         restartSessionStream()
         if (isCodex) loadQueue(sessionId)
@@ -1720,11 +1726,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     result.queue?.let { _queued.value = it }
                     result.queueSupported?.let { _queueSupported.value = it }
                     // Claude Code may keep a peer message for review and Codex
-                    // may queue it behind the running turn; say which happened,
-                    // so a prompt never silently disappears or looks steered.
+                    // may steer it into the running turn or queue it behind
+                    // that turn; say which happened, so a prompt never
+                    // silently disappears or looks steered when it queued.
                     val queued = result.delivery == "queued"
-                    val held = result.delivery != "direct" && !queued
+                    val steered = result.delivery == "steered"
+                    val held = result.delivery != "direct" && !queued && !steered
                     _sendNotice.value = when {
+                        steered -> SendNotice(
+                            "Steered into the running turn.",
+                            held = false,
+                        )
                         queued -> SendNotice(
                             "Queued — Codex will run it after the current turn finishes.",
                             held = false,
@@ -1753,6 +1765,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .onFailure { if (gen == chatGen) _sendError.value = it.message ?: "Send failed" }
         }
         return true
+    }
+
+    /**
+     * Stops the open session's running turn through the bridge's official
+     * control path. The outcome is reported above the composer; on success
+     * the session list and transcript refresh right away so the status
+     * catches up without waiting out the poll cadence.
+     */
+    fun stop() {
+        val c = client ?: run {
+            _sendError.value = "Not connected to the bridge"
+            return
+        }
+        val sessionId = openSessionId ?: return
+        if (_stopping.value) return
+        _stopping.value = true
+        _sendError.value = null
+        _sendNotice.value = null
+        val gen = chatGen
+        viewModelScope.launch {
+            var stopped = false
+            try {
+                runCatching { c.stopSession(sessionId) }
+                    .onSuccess {
+                        stopped = true
+                        if (gen != chatGen) return@onSuccess
+                        _sendNotice.value = SendNotice("Stop requested.", held = false)
+                        noticeJob?.cancel()
+                        noticeJob = viewModelScope.launch {
+                            delay(8_000)
+                            if (gen == chatGen) _sendNotice.value = null
+                        }
+                    }
+                    .onFailure { err ->
+                        if (gen == chatGen) {
+                            _sendError.value = err.message ?: "Could not stop the session"
+                        }
+                    }
+            } finally {
+                if (gen == chatGen) _stopping.value = false
+            }
+            if (stopped && uiVisible && gen == chatGen) {
+                refreshSessions()
+                startSessionPolling()
+                startChatPolling(sessionId)
+            }
+        }
     }
 
     /**

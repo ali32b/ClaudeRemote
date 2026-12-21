@@ -1105,6 +1105,18 @@ export function createOpencode(config = {}, log = console) {
     return { delivery: 'direct' };
   }
 
+  async function interrupt(id) {
+    const result = await api(
+      'POST',
+      `/api/session/${encodeURIComponent(id)}/interrupt`,
+      {},
+    );
+    sessions.at = 0;
+    messages.delete(id);
+    pendingChats.add(id);
+    return { ok: true, interrupted: Boolean(result?.interrupted) };
+  }
+
   /** Answers a pending question form the way the OpenCode app does. */
   async function answer(id, formId, values) {
     const form = String(formId ?? '').trim();
@@ -1175,5 +1187,16 @@ export function createOpencode(config = {}, log = console) {
     }
   }
 
-  return { listSessions, drainChats, transcript, image, send, answer, projects, createSession, ping };
+  return {
+    listSessions,
+    drainChats,
+    transcript,
+    image,
+    send,
+    interrupt,
+    answer,
+    projects,
+    createSession,
+    ping,
+  };
 }

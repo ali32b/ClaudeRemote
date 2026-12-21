@@ -84,7 +84,15 @@ function longMessages() {
 
 /** A stand-in for OpenCode's service: only the routes the bridge calls. */
 function startMock() {
-  const state = { busy: false, prompts: [], badAuth: 0, longPages: 0, projects: [], created: [] };
+  const state = {
+    busy: false,
+    prompts: [],
+    interrupts: [],
+    badAuth: 0,
+    longPages: 0,
+    projects: [],
+    created: [],
+  };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (req.headers.authorization !== EXPECTED_AUTH) {
@@ -188,6 +196,21 @@ function startMock() {
         }
         state.prompts.push({ id: decodeURIComponent(prompt[1]), body });
         json(200, { data: { id: 'accepted' } });
+      });
+      return;
+    }
+    const interrupt = /^\/api\/session\/([^/]+)\/interrupt$/.exec(url.pathname);
+    if (interrupt && req.method === 'POST') {
+      const id = decodeURIComponent(interrupt[1]);
+      let raw = '';
+      req.setEncoding('utf8');
+      req.on('data', (c) => {
+        raw += c;
+      });
+      req.on('end', () => {
+        state.interrupts.push({ id, body: raw });
+        if (id === 'ses_short' || id === 'ses_long') json(200, { interrupted: true });
+        else json(404, { error: 'no such session' });
       });
       return;
     }
@@ -469,6 +492,17 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
 
     res = await request(app, 'POST', message(shortId), { text: '   ' });
     assert.equal(res.status, 400);
+  });
+
+  await t.test('a running turn can be stopped through the session stop route', async () => {
+    let res = await request(app, 'POST', `/api/sessions/${encodeURIComponent(shortId)}/stop`);
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.json, { ok: true, interrupted: true });
+    assert.deepEqual(mock.state.interrupts, [{ id: 'ses_short', body: '{}' }]);
+
+    res = await request(app, 'POST', `/api/sessions/${encodeURIComponent('opencode:ses_missing')}/stop`);
+    assert.equal(res.status, 404);
+    assert.match(res.json.error, /no such live session/);
   });
 
   await t.test('an unknown OpenCode session is a clean 404', async () => {
