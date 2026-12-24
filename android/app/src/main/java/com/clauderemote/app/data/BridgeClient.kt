@@ -23,6 +23,8 @@ data class Session(
     val startedAt: Long,
     val inbound: InboundPolicy? = null,
     val compacting: Boolean = false,
+    // The parent session when this is a subagent; null for a top-level chat.
+    val parentId: String? = null,
 )
 
 /** A folder a recent agent session (or OpenCode project) used on the computer. */
@@ -164,6 +166,9 @@ data class TranscriptBlock(
     val mime: String? = null,
     // A "thinking" block (OpenCode reasoning) carries how long it thought.
     val ms: Long? = null,
+    // The child session a subagent/task call runs in, when the tool reported
+    // one; tapping the row opens that chat.
+    val subagentId: String? = null,
 )
 
 data class TranscriptEntry(
@@ -270,6 +275,18 @@ class BridgeClient(baseUrl: String, private val token: String) {
 
     suspend fun sessions(): List<Session> = parseSessions(call("GET", "/api/sessions"))
 
+    /**
+     * One session by id. A subagent may be older than the newest list page
+     * or outside the root budget, so opening it from its parent's tool call
+     * asks the bridge for the record directly.
+     */
+    suspend fun session(sessionId: String): Session? {
+        val o = runCatching {
+            JSONObject(call("GET", "/api/sessions/$sessionId")).optJSONObject("session")
+        }.getOrNull() ?: return null
+        return parseSession(o)
+    }
+
     /** The bridge's own name, for the machine switcher and after pairing. */
     suspend fun info(): Meta? {
         val o = runCatching { JSONObject(call("GET", "/api/ping")) }.getOrNull() ?: return null
@@ -299,6 +316,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
         startedAt = o.optLong("startedAt"),
         inbound = parseInbound(o.optJSONObject("inbound")),
         compacting = o.optBoolean("compacting", false),
+        parentId = if (o.isNull("parentId")) null else o.optString("parentId").ifBlank { null },
     )
 
     /** Recent agent workspaces on the computer, newest first. */
@@ -675,6 +693,7 @@ class BridgeClient(baseUrl: String, private val token: String) {
                                     ref = b.optString("ref").ifBlank { null },
                                     mime = b.optString("mime").ifBlank { null },
                                     ms = if (b.has("ms")) b.optLong("ms") else null,
+                                    subagentId = if (b.isNull("subagentId")) null else b.optString("subagentId").ifBlank { null },
                                 )
                             )
                         }

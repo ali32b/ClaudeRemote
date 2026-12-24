@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -51,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
@@ -92,7 +94,35 @@ fun SessionsScreen(
     val activeId by vm.activeMachine.collectAsStateWithLifecycle()
     val pairNotice by vm.pairNotice.collectAsStateWithLifecycle()
     val pairBusy by vm.pairBusy.collectAsStateWithLifecycle()
-    val busyCount = sessions.count { it.status == "busy" }
+    // Subagents are listed with their parent, not as top-level sessions. A
+    // child whose parent is missing from the list (an older parent fell off
+    // the bridge's root budget) stays at the top so it is still reachable.
+    val byId = sessions.associateBy { it.sessionId }
+    val childrenByParent = sessions
+        .filter { s ->
+            val p = s.parentId
+            p != null && p != s.sessionId && p in byId
+        }
+        .groupBy { it.parentId!! }
+    val roots = sessions.filter { s ->
+        val p = s.parentId
+        p == null || p == s.sessionId || p !in byId
+    }
+    fun descendants(id: String): List<Pair<Session, Int>> {
+        val out = mutableListOf<Pair<Session, Int>>()
+        val seen = HashSet<String>()
+        fun walk(parent: String, depth: Int) {
+            if (depth > 8) return
+            for (child in childrenByParent[parent].orEmpty()) {
+                if (!seen.add(child.sessionId)) continue
+                out.add(child to depth)
+                walk(child.sessionId, depth + 1)
+            }
+        }
+        walk(id, 1)
+        return out
+    }
+    val busyCount = roots.count { it.status == "busy" }
     val active = machines.firstOrNull { it.id == activeId } ?: machines.firstOrNull()
 
     var showMachines by remember { mutableStateOf(false) }
@@ -135,7 +165,7 @@ fun SessionsScreen(
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "$busyCount working · ${sessions.size} live",
+                        "$busyCount working · ${roots.size} live",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextLo,
                         maxLines = 1,
@@ -220,10 +250,10 @@ fun SessionsScreen(
                     list.sortedByDescending { it.status == "busy" }
                 }
                 val claude = busyFirst(
-                    sessions.filter { it.kind != "opencode" && it.kind != "codex" }
+                    roots.filter { it.kind != "opencode" && it.kind != "codex" }
                 )
-                val codex = busyFirst(sessions.filter { it.kind == "codex" })
-                val opencode = busyFirst(sessions.filter { it.kind == "opencode" })
+                val codex = busyFirst(roots.filter { it.kind == "codex" })
+                val opencode = busyFirst(roots.filter { it.kind == "opencode" })
                 val sections = buildList {
                     if (claude.isNotEmpty()) add("Claude" to claude)
                     if (codex.isNotEmpty()) add("Codex" to codex)
@@ -237,10 +267,13 @@ fun SessionsScreen(
                         SessionCard(
                             session = session,
                             noted = session.sessionId in noted,
+                            subagents = descendants(session.sessionId),
+                            notedIds = noted,
+                            onOpenSubagent = onOpen,
                         ) { onOpen(session) }
                     }
                 }
-                if (connected && sessions.isEmpty() && err == null) {
+                if (connected && roots.isEmpty() && err == null) {
                     item { EmptyState() }
                 }
             }
@@ -507,55 +540,148 @@ private fun SectionHeader(title: String, list: List<Session>) {
 }
 
 @Composable
-private fun SessionCard(session: Session, noted: Boolean, onClick: () -> Unit) {
+private fun SessionCard(
+    session: Session,
+    noted: Boolean,
+    subagents: List<Pair<Session, Int>>,
+    notedIds: Set<String>,
+    onOpenSubagent: (Session) -> Unit,
+    onClick: () -> Unit,
+) {
     val busy = session.status == "busy"
     val compacting = session.compacting
     Card(
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = InkSurface),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(Modifier.padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
-            StatusDot(busy || compacting)
-            Spacer(Modifier.width(14.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    session.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = TextHi,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    shortPath(session.cwd),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = TextLo,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        Column {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onClick)
+                    .padding(18.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(busy || compacting)
+                Spacer(Modifier.width(14.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        session.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = TextHi,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        shortPath(session.cwd),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextLo,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (noted) {
+                    Icon(
+                        Icons.Filled.Notifications,
+                        contentDescription = "Update not read yet",
+                        tint = Accent,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(8.dp))
+                }
+                Spacer(Modifier.width(12.dp))
+                StatusChip(
+                    when {
+                        compacting -> "compacting"
+                        busy -> "working"
+                        else -> "idle"
+                    },
+                    if (busy || compacting) Amber else Mint,
                 )
             }
-            if (noted) {
-                Icon(
-                    Icons.Filled.Notifications,
-                    contentDescription = "Update not read yet",
-                    tint = Accent,
-                    modifier = Modifier.size(18.dp),
+            // A parent's subagents live inside its card, indented like a
+            // thread: they are not sessions of their own in the list, and a
+            // tap enters that subagent's chat over the parent.
+            if (subagents.isNotEmpty()) {
+                HorizontalDivider(
+                    color = Line.copy(alpha = 0.7f),
+                    modifier = Modifier.padding(horizontal = 16.dp),
                 )
-                Spacer(Modifier.width(8.dp))
+                Column(
+                    Modifier.padding(start = 16.dp, end = 10.dp, top = 4.dp, bottom = 8.dp),
+                ) {
+                    subagents.forEach { (child, depth) ->
+                        SubagentRow(
+                            session = child,
+                            depth = depth,
+                            noted = child.sessionId in notedIds,
+                            onClick = { onOpenSubagent(child) },
+                        )
+                    }
+                }
             }
-            Spacer(Modifier.width(12.dp))
-            StatusChip(
-                when {
-                    compacting -> "compacting"
-                    busy -> "working"
-                    else -> "idle"
-                },
-                if (busy || compacting) Amber else Mint,
-            )
         }
+    }
+}
+
+/** One indented subagent row inside its parent's card. */
+@Composable
+private fun SubagentRow(
+    session: Session,
+    depth: Int,
+    noted: Boolean,
+    onClick: () -> Unit,
+) {
+    val busy = session.status == "busy"
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(
+                start = ((depth - 1).coerceAtMost(4) * 12).dp,
+                top = 7.dp,
+                bottom = 7.dp,
+                end = 4.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .background(if (busy) Amber else Mint, CircleShape),
+        )
+        Spacer(Modifier.width(10.dp))
+        Text(
+            session.name,
+            style = MaterialTheme.typography.bodyMedium,
+            color = TextHi,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (noted) {
+            Icon(
+                Icons.Filled.Notifications,
+                contentDescription = "Update not read yet",
+                tint = Accent,
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            if (busy) "working" else "subagent",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (busy) Amber else TextLo,
+        )
+        Icon(
+            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = "Open subagent",
+            tint = TextLo.copy(alpha = 0.7f),
+            modifier = Modifier.size(18.dp),
+        )
     }
 }
 

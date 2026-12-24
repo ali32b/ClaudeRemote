@@ -1171,9 +1171,15 @@ there again, or restart the bridge.</p></main></body></html>`);
       let session;
       let ended = null;
       if (opencodeId) {
-        session = (await opencode.listSessions()).find((s) => s.sessionId === sessionId) ?? null;
+        session = await opencode.sessionById(opencodeId);
       } else if (codexId) {
-        session = codex.getSession(codexId);
+        // Opening a chat (or one of its images) parses the rollout in full.
+        // It may be a large thread the list only summarized, so read it
+        // chunked on this request path instead of in the watcher's tick.
+        session =
+          action === 'transcript' || action === 'image'
+            ? ((await codex.loadSession(codexId)) ?? codex.getSession(codexId))
+            : codex.getSession(codexId);
       } else {
         session = findSession(config.claudeDir, sessionId);
         if (!session) {

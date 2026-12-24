@@ -57,7 +57,6 @@ import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.PlayArrow
@@ -166,7 +165,12 @@ private fun LazyListState.isAtEnd(): Boolean {
 }
 
 @Composable
-fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
+fun ChatScreen(
+    vm: AppViewModel,
+    session: Session,
+    onBack: () -> Unit,
+    onOpenSubagent: (String) -> Unit = {},
+) {
     val entries by vm.entries.collectAsStateWithLifecycle()
     val images by vm.images.collectAsStateWithLifecycle()
     val plan by vm.plan.collectAsStateWithLifecycle()
@@ -433,13 +437,14 @@ fun ChatScreen(vm: AppViewModel, session: Session, onBack: () -> Unit) {
                                 // fold over the run. Claude keeps the Code tab's
                                 // collapsible group.
                                 if (session.kind == "opencode") {
-                                    OpenCodeActivity(row.steps)
+                                    OpenCodeActivity(row.steps, onOpenSubagent)
                                 } else {
                                     ActivityGroup(
                                         steps = row.steps,
                                         live = liveRun,
                                         expanded = openGroups[row.key] == true,
                                         onToggle = { openGroups[row.key] = openGroups[row.key] != true },
+                                        onOpenSubagent = onOpenSubagent,
                                     )
                                 }
                             }
@@ -1598,6 +1603,9 @@ private data class Step(
     val ts: String?,
     // A failed call, so its row reads red and a group can count it.
     val error: Boolean = false,
+    // The child session a subagent/task call runs in, when the tool reported
+    // one; the row opens that chat over the parent.
+    val subagentId: String? = null,
 )
 
 private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
@@ -1733,7 +1741,15 @@ private fun buildTimeline(entries: List<TranscriptEntry>): List<TimelineRow> {
                             )
                         }
                         else -> steps.add(
-                            Step(block.id, block.name, block.text, block.desc, null, entry.ts)
+                            Step(
+                                block.id,
+                                block.name,
+                                block.text,
+                                block.desc,
+                                null,
+                                entry.ts,
+                                subagentId = block.subagentId,
+                            )
                         )
                     }
                 }
@@ -1779,6 +1795,7 @@ private fun ActivityGroup(
     live: Boolean,
     expanded: Boolean,
     onToggle: () -> Unit,
+    onOpenSubagent: (String) -> Unit = {},
 ) {
     val latest = steps.lastOrNull { !it.name.isNullOrBlank() }
     val failed = steps.count { it.error }
@@ -1858,7 +1875,11 @@ private fun ActivityGroup(
                 verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
                 steps.forEachIndexed { index, step ->
-                    StepRow(step, live = live && index == steps.lastIndex)
+                    StepRow(
+                        step,
+                        live = live && index == steps.lastIndex,
+                        onOpen = step.subagentId?.let { id -> { onOpenSubagent(id) } },
+                    )
                 }
             }
         }
@@ -1873,13 +1894,13 @@ private fun ActivityGroup(
  * the model's script called, in the order it called them.
  */
 @Composable
-private fun OpenCodeActivity(steps: List<Step>) {
+private fun OpenCodeActivity(steps: List<Step>, onOpenSubagent: (String) -> Unit) {
     val rows = remember(steps) { openCodeRows(steps) }
     Column(
         Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        rows.forEach { row -> OpenCodeRow(row) }
+        rows.forEach { row -> OpenCodeRow(row, onOpenSubagent) }
     }
 }
 
@@ -1963,7 +1984,7 @@ private fun openCodeRows(steps: List<Step>): List<OpenCodeRunRow> {
 }
 
 @Composable
-private fun OpenCodeRow(row: OpenCodeRunRow) {
+private fun OpenCodeRow(row: OpenCodeRunRow, onOpenSubagent: (String) -> Unit) {
     when (row) {
         is OpenCodeRunRow.Reads -> {
             val count = row.paths.size.coerceAtLeast(1)
@@ -2014,6 +2035,7 @@ private fun OpenCodeRow(row: OpenCodeRunRow) {
             val step = row.step
             val result = step.result?.takeIf { it.isNotBlank() }
             val failed = step.error && result != null
+            val subagent = step.subagentId?.takeIf { it.isNotBlank() }
             OpenCodeLabelRow(
                 stateKey = row.key,
                 label = openCodeRowTitle(step),
@@ -2021,6 +2043,7 @@ private fun OpenCodeRow(row: OpenCodeRunRow) {
                 error = step.error,
                 expandable = result != null,
                 openByDefault = failed,
+                onOpen = subagent?.let { id -> { onOpenSubagent(id) } },
             ) {
                 if (failed) {
                     // A failed call keeps its error in view, without a second tap.
@@ -2070,6 +2093,9 @@ private fun OpenCodeLabelRow(
     error: Boolean = false,
     expandable: Boolean = false,
     openByDefault: Boolean = false,
+    // When set, the row is a link into another chat (a subagent) instead of
+    // an expander; tapping it navigates.
+    onOpen: (() -> Unit)? = null,
     body: @Composable () -> Unit,
 ) {
     var expanded by rememberSaveable(stateKey) { mutableStateOf(openByDefault) }
@@ -2078,12 +2104,14 @@ private fun OpenCodeLabelRow(
             Modifier
                 .fillMaxWidth()
                 .then(
-                    if (expandable) {
-                        Modifier
+                    when {
+                        onOpen != null -> Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onOpen)
+                        expandable -> Modifier
                             .clip(RoundedCornerShape(6.dp))
                             .clickable { expanded = !expanded }
-                    } else {
-                        Modifier
+                        else -> Modifier
                     }
                 )
                 .padding(vertical = 2.dp),
@@ -2092,7 +2120,11 @@ private fun OpenCodeLabelRow(
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium,
-                color = if (error) Rose else TextLo,
+                color = when {
+                    error -> Rose
+                    onOpen != null -> Accent
+                    else -> TextLo
+                },
             )
             if (!detail.isNullOrBlank()) {
                 Spacer(Modifier.width(6.dp))
@@ -2105,7 +2137,15 @@ private fun OpenCodeLabelRow(
                     modifier = Modifier.weight(1f, fill = false),
                 )
             }
-            if (expandable) {
+            if (onOpen != null) {
+                Spacer(Modifier.width(3.dp))
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "Open subagent",
+                    tint = Accent.copy(alpha = 0.8f),
+                    modifier = Modifier.size(16.dp),
+                )
+            } else if (expandable) {
                 Spacer(Modifier.width(3.dp))
                 Icon(
                     if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
@@ -2541,7 +2581,7 @@ private fun msText(ms: Long): String {
 }
 
 @Composable
-private fun StepRow(step: Step, live: Boolean) {
+private fun StepRow(step: Step, live: Boolean, onOpen: (() -> Unit)? = null) {
     var expanded by rememberSaveable { mutableStateOf(false) }
     var showAllResult by rememberSaveable { mutableStateOf(false) }
 
@@ -2549,7 +2589,7 @@ private fun StepRow(step: Step, live: Boolean) {
         Modifier
             .fillMaxWidth()
             .background(Ink.copy(alpha = 0.35f), RoundedCornerShape(9.dp))
-            .clickable { expanded = !expanded }
+            .clickable { if (onOpen != null) onOpen() else expanded = !expanded }
             .animateContentSize(),
     ) {
         Row(
@@ -2574,8 +2614,16 @@ private fun StepRow(step: Step, live: Boolean) {
                 modifier = Modifier.weight(1f),
             )
             Icon(
-                if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
-                contentDescription = if (expanded) "Collapse" else "Expand",
+                when {
+                    onOpen != null -> Icons.AutoMirrored.Filled.KeyboardArrowRight
+                    expanded -> Icons.Filled.KeyboardArrowUp
+                    else -> Icons.Filled.KeyboardArrowDown
+                },
+                contentDescription = when {
+                    onOpen != null -> "Open subagent"
+                    expanded -> "Collapse"
+                    else -> "Expand"
+                },
                 tint = TextLo.copy(alpha = 0.7f),
                 modifier = Modifier.size(14.dp),
             )

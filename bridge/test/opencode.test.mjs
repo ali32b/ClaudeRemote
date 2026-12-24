@@ -319,6 +319,7 @@ test('OpenCode sessions ride the bridge beside Claude ones', async (t) => {
     assert.equal(session.cwd, 'C:/work/demo');
     assert.equal(session.startedAt, BASE);
     assert.equal(session.inbound, null);
+    assert.equal(session.parentId, null);
     assert.equal(mock.state.badAuth, 0, 'the bridge used Basic opencode:<password>');
   });
 
@@ -572,6 +573,302 @@ test('a failed first look does not cache an empty list as fresh', async () => {
       'the next look retries instead of serving the cached empty list',
     );
     assert.equal(listCalls, 2);
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('OpenCode subagents nest under their parent and live runs drive polling', async () => {
+  const now = BASE + 60_000;
+  let activeOff = false;
+  let assistantText = 'working';
+  const messageRequests = [];
+  const items = [
+    {
+      id: 'ses_kid',
+      parentID: 'ses_act',
+      title: 'Subagent work',
+      location: { directory: 'C:/work/demo' },
+      time: { created: BASE + 8, updated: BASE + 95, busy: 0, idle: now },
+    },
+    {
+      id: 'ses_act',
+      title: 'Active root',
+      location: { directory: 'C:/work/demo' },
+      time: { created: BASE, updated: BASE + 100, busy: now, idle: 0 },
+    },
+    {
+      id: 'ses_stale',
+      title: 'Stale flag root',
+      location: { directory: 'C:/work/demo' },
+      time: { created: BASE + 1, updated: BASE + 90, busy: now, idle: 0 },
+    },
+    ...Array.from({ length: 11 }, (_, i) => ({
+      id: `ses_r${i}`,
+      title: `Root ${i}`,
+      location: { directory: 'C:/work/demo' },
+      time: { created: BASE + 2 + i, updated: BASE + 80 - i, busy: 0, idle: now },
+    })),
+  ];
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const json = (code, body) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/api/info') {
+      json(200, { version: 'test', pid: 1 });
+      return;
+    }
+    if (url.pathname === '/api/session/active') {
+      if (activeOff) {
+        json(404, { error: 'not found' });
+        return;
+      }
+      json(200, { data: { ses_act: { type: 'running' }, ses_r0: { type: 'idle' } } });
+      return;
+    }
+    if (url.pathname === '/api/session' && req.method === 'GET') {
+      json(200, { data: items, cursor: { next: null } });
+      return;
+    }
+    const message = /^\/api\/session\/([^/]+)\/message$/.exec(url.pathname);
+    if (message && req.method === 'GET') {
+      const id = decodeURIComponent(message[1]);
+      messageRequests.push({
+        id,
+        limit: url.searchParams.get('limit'),
+        order: url.searchParams.get('order'),
+      });
+      json(200, {
+        data: [
+          {
+            id: `a_${id}`,
+            type: 'assistant',
+            time: { created: BASE + 100 },
+            content: [{ type: 'text', text: assistantText }],
+          },
+        ],
+        cursor: { next: null },
+      });
+      return;
+    }
+    json(404, { error: 'not found' });
+  });
+  const url = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+  });
+  const stateDir = tempDir();
+  try {
+    const oc = createOpencode(
+      {
+        opencodeUrl: url,
+        opencodePassword: PASSWORD,
+        opencodeServiceFile: path.join(stateDir, 'no-service.json'),
+      },
+      quietLog(),
+    );
+    const list = await oc.listSessions();
+    const byId = new Map(list.map((session) => [session.sessionId, session]));
+    // 12 newest roots plus the subagent hanging off one of them; the oldest
+    // root falls off, and the subagent did not take a root slot.
+    assert.equal(list.length, 13);
+    assert.equal(byId.get('opencode:ses_act').parentId, null);
+    assert.equal(byId.get('opencode:ses_act').status, 'busy');
+    assert.equal(byId.get('opencode:ses_kid').parentId, 'opencode:ses_act');
+    assert.equal(byId.has('opencode:ses_r10'), false);
+    // time.busy is still stamped on this session, but the active map says it
+    // is not running: idle, and no message page is pulled for it.
+    assert.equal(byId.get('opencode:ses_stale').status, 'idle');
+    assert.deepEqual(messageRequests, [{ id: 'ses_act', limit: '1', order: 'desc' }]);
+    assert.deepEqual(oc.drainChats(), [], 'the first look only seeds the marks');
+
+    // A growing newest assistant message is what tells the watcher to refresh
+    // the open chat.
+    assistantText = 'working more';
+    await oc.ping();
+    assert.deepEqual(oc.drainChats(), ['opencode:ses_act']);
+    assert.equal(messageRequests.length, 2);
+
+    // A service without the active route falls back to the time stamps.
+    activeOff = true;
+    await oc.ping();
+    const stale = (await oc.listSessions()).find(
+      (session) => session.sessionId === 'opencode:ses_stale',
+    );
+    assert.equal(stale.status, 'busy');
+    assert.ok(messageRequests.some((request) => request.id === 'ses_stale'));
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise((r) => server.close(r));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('an OpenCode subagent opens from its parent tool call and keeps its root busy', async () => {
+  const now = BASE + 60_000;
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    const json = (code, body) => {
+      res.writeHead(code, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    if (url.pathname === '/api/info') {
+      json(200, { version: 'test', pid: 1 });
+      return;
+    }
+    if (url.pathname === '/api/session/active') {
+      json(200, { data: { ses_kid: { type: 'running' } } });
+      return;
+    }
+    if (url.pathname === '/api/session' && req.method === 'GET') {
+      json(200, {
+        data: [
+          {
+            id: 'ses_root',
+            title: 'Parent thread',
+            location: { directory: 'C:/work/demo' },
+            time: { created: BASE, updated: BASE + 40, busy: 0, idle: now },
+          },
+        ],
+        cursor: { next: null },
+      });
+      return;
+    }
+    if (url.pathname === '/api/session/ses_kid' && req.method === 'GET') {
+      json(200, {
+        data: {
+          id: 'ses_kid',
+          parentID: 'ses_root',
+          title: 'Child work',
+          location: { directory: 'C:/work/demo' },
+          time: { created: BASE + 10, updated: BASE + 50, busy: 0, idle: BASE + 50 },
+        },
+      });
+      return;
+    }
+    const message = /^\/api\/session\/([^/]+)\/message$/.exec(url.pathname);
+    if (message && req.method === 'GET') {
+      const id = decodeURIComponent(message[1]);
+      if (id === 'ses_root') {
+        json(200, {
+          data: [
+            { id: 'u1', type: 'user', text: 'delegate this', time: { created: BASE } },
+            {
+              id: 'a1',
+              type: 'assistant',
+              time: { created: BASE + 1 },
+              content: [
+                {
+                  type: 'tool',
+                  id: 'call_sub',
+                  name: 'subagent',
+                  state: {
+                    status: 'running',
+                    input: { description: 'Research layout', prompt: 'go' },
+                    metadata: { sessionID: 'ses_kid', status: 'running' },
+                    content: [{ type: 'text', text: 'working in ses_kid' }],
+                  },
+                },
+              ],
+            },
+          ],
+          cursor: { next: null },
+        });
+        return;
+      }
+      if (id === 'ses_kid') {
+        json(200, {
+          data: [{ id: 'k1', type: 'user', text: 'child prompt', time: { created: BASE + 10 } }],
+          cursor: { next: null },
+        });
+        return;
+      }
+    }
+    const form = /^\/api\/session\/([^/]+)\/form$/.exec(url.pathname);
+    if (form && req.method === 'GET') {
+      json(200, { data: [] });
+      return;
+    }
+    json(404, { error: 'not found' });
+  });
+  const url = await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${server.address().port}`));
+  });
+  const stateDir = tempDir();
+  const claudeDir = path.join(stateDir, 'claude');
+  fs.mkdirSync(path.join(claudeDir, 'sessions'), { recursive: true });
+  try {
+    const app = await startServer(
+      {
+        token: TOKEN,
+        claudeDir,
+        stateDir,
+        opencodeUrl: url,
+        opencodePassword: PASSWORD,
+        opencodeServiceFile: path.join(stateDir, 'no-service.json'),
+        port: 0,
+        host: '127.0.0.1',
+        requireSigned: false,
+      },
+      quietLog(),
+    );
+    try {
+      const listed = await request(app, 'GET', '/api/sessions');
+      assert.equal(listed.status, 200);
+      const root = listed.json.sessions.find((s) => s.sessionId === 'opencode:ses_root');
+      assert.ok(root);
+      // The child is what is running; its parent root carries the work.
+      assert.equal(root.status, 'busy');
+      assert.equal(
+        listed.json.sessions.some((s) => s.sessionId === 'opencode:ses_kid'),
+        false,
+      );
+
+      const parent = await request(
+        app,
+        'GET',
+        `/api/sessions/${encodeURIComponent('opencode:ses_root')}/transcript?offset=0&limit=50`,
+      );
+      assert.equal(parent.status, 200);
+      const call = parent.json.entries
+        .flatMap((entry) => entry.blocks ?? [])
+        .find((block) => block.type === 'tool_use' && block.name === 'subagent');
+      assert.ok(call, `no subagent call in ${JSON.stringify(parent.json).slice(0, 1000)}`);
+      assert.equal(call.subagentId, 'opencode:ses_kid');
+      assert.match(call.desc, /Research layout/);
+
+      // The child is not in the top-level list, but the phone can still open
+      // it from the call: the route looks it up on the service by id.
+      const child = await request(
+        app,
+        'GET',
+        `/api/sessions/${encodeURIComponent('opencode:ses_kid')}`,
+      );
+      assert.equal(child.status, 200);
+      assert.equal(child.json.session.parentId, 'opencode:ses_root');
+      assert.equal(child.json.session.name, 'Child work');
+      assert.equal(child.json.session.status, 'busy');
+
+      const transcript = await request(
+        app,
+        'GET',
+        `/api/sessions/${encodeURIComponent('opencode:ses_kid')}/transcript?offset=0&limit=50`,
+      );
+      assert.equal(transcript.status, 200);
+      assert.equal(transcript.json.entries[0].text, 'child prompt');
+
+      const missing = await request(
+        app,
+        'GET',
+        `/api/sessions/${encodeURIComponent('opencode:ses_missing')}/transcript`,
+      );
+      assert.equal(missing.status, 404);
+    } finally {
+      await app.close();
+    }
   } finally {
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));

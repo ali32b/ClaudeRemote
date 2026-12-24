@@ -1385,6 +1385,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
+     * Resolves a session the list does not carry — a subagent older than the
+     * newest list page. The callback runs on the main dispatcher so it can
+     * navigate straight into the chat.
+     */
+    fun sessionInfo(sessionId: String, onResult: (Session?) -> Unit) {
+        val c = client
+        if (c == null) {
+            onResult(null)
+            return
+        }
+        viewModelScope.launch {
+            val session = runCatching { c.session(sessionId) }.getOrNull()
+            onResult(session)
+        }
+    }
+
+    /**
      * The transcript poll loop for the open chat. Split from [openChat] so a
      * return from the background resumes polling without discarding the
      * reader's place; the offset continues where the last page ended.

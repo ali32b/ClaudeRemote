@@ -938,6 +938,54 @@ test('a growing rollout is announced as a chat change once', async () => {
   }
 });
 
+test('large rollouts list from head and tail, then parse in full on open', async () => {
+  const root = tempDir('cr-codex-large-');
+  try {
+    const day = path.join(root, 'sessions', '2026', '12', '16');
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, `rollout-2026-12-16T00-00-00-${UUID}.jsonl`);
+    fs.writeFileSync(
+      file,
+      meta(0) +
+        userMessage(1, 'hello big thread') +
+        task(2, 'task_started', 'turn-1') +
+        assistantMessage(3, 'working'),
+    );
+
+    // Force the summary path regardless of file size; on disk the threshold
+    // is 2 MB per rollout.
+    const codex = createCodex({ codexDir: root }, quietLog(), { summaryThresholdBytes: 0 });
+    const listed = await codex.listSessions();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, 'hello big thread');
+    assert.equal(listed[0].cwd, 'C:\\Work\\Demo');
+    assert.equal(listed[0].startedAt, BASE);
+    assert.equal(listed[0].status, 'busy');
+    assert.equal(listed[0].compacting, false);
+    assert.deepEqual(codex.drainChats(), [], 'the first look only seeds the mark');
+
+    // Opening the chat parses the rollout in full, chunked; the transcript
+    // matches what the synchronous small-file path produces.
+    const page = await codex.transcript(UUID, { offset: -1, limit: 50 });
+    assert.deepEqual(
+      page.entries.map((entry) => entry.role),
+      ['user', 'assistant'],
+    );
+    assert.equal(page.entries[0].text, 'hello big thread');
+    assert.deepEqual(codex.drainChats(), [], 'a list look after opening sees no change');
+
+    // The summary list stays live while the thread is parsed in full.
+    fs.appendFileSync(file, task(4, 'task_complete', 'turn-1') + assistantMessage(5, 'done'));
+    const next = await codex.listSessions();
+    assert.equal(next[0].status, 'idle');
+    assert.deepEqual(codex.drainChats(), [SESSION]);
+    const after = await codex.transcript(UUID, { offset: -1, limit: 50 });
+    assert.equal(after.entries.at(-1).text, 'done');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('a rejected plan call never becomes the task list', async () => {
   const root = tempDir('cr-codex-plan-');
   try {

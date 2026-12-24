@@ -24,6 +24,9 @@ import { execFile } from 'node:child_process';
 
 const MAX_TEXT = 6000;
 const REQUEST_TIMEOUT_MS = 4000;
+// Large OpenCode chats page slowly (a 200-message page can take seconds), so
+// reading a transcript gets more room than the tiny list/active polls.
+const MESSAGE_TIMEOUT_MS = 15_000;
 const LIST_TTL_MS = 1500;
 const MESSAGE_TTL_MS = 700;
 const REDISCOVER_MS = 15_000;
@@ -407,12 +410,20 @@ function entryOf(message, cwd) {
             ? input.description.slice(0, 200)
             : null);
         const edit = editBlockOf(name, input, cwd);
+        // A subagent/task call runs in a session of its own; the service
+        // records that session's id in the tool call's metadata. The phone
+        // opens the child chat from the call's row.
+        const subagentId =
+          typeof metadata.sessionID === 'string' && metadata.sessionID
+            ? `opencode:${metadata.sessionID}`
+            : null;
         blocks.push({
           type: 'tool_use',
           id: toolId,
           name,
           text: toolLabel(name, input, cwd),
           ...(desc ? { desc } : {}),
+          ...(subagentId ? { subagentId } : {}),
           ...(edit ? { edit } : {}),
         });
         if (result) {
@@ -738,7 +749,7 @@ export function createOpencode(config = {}, log = console) {
     return discovering;
   }
 
-  async function api(method, pathname, body) {
+  async function api(method, pathname, body, timeoutMs = REQUEST_TIMEOUT_MS) {
     const link = await discover();
     if (!link) {
       const err = new Error('OpenCode is not running (or has no service password)');
@@ -753,7 +764,7 @@ export function createOpencode(config = {}, log = console) {
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       // The service went away (the desktop quit or restarted on a new port):
@@ -781,13 +792,20 @@ export function createOpencode(config = {}, log = console) {
     return res.json();
   }
 
-  function toPublic(item) {
+  function toPublic(item, active) {
     const busyAt = num(item?.time?.busy);
     const idleAt = num(item?.time?.idle);
-    const busy = busyAt > 0 && busyAt > idleAt;
+    // /api/session/active knows which runs are really still going; time.busy
+    // can stay set after a turn ends without a matching idle stamp.
+    const busy = active === undefined ? busyAt > 0 && busyAt > idleAt : Boolean(active);
     const id = String(item?.id ?? '');
+    const parentId =
+      typeof item?.parentID === 'string' && item.parentID
+        ? `opencode:${item.parentID}`
+        : null;
     return {
       sessionId: `opencode:${id}`,
+      parentId,
       pid: null,
       name:
         typeof item?.title === 'string' && item.title.trim()
@@ -805,15 +823,42 @@ export function createOpencode(config = {}, log = console) {
   }
 
   /**
+   * Which OpenCode sessions have a run in flight. The active map is tiny
+   * (a few session ids); when this service build does not offer it, null
+   * tells refresh to fall back to the per-session time stamps.
+   */
+  async function activeRuns() {
+    try {
+      const body = await api('GET', '/api/session/active');
+      const data = body?.data;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+      const running = new Set();
+      for (const [id, info] of Object.entries(data)) {
+        if (!id) continue;
+        if (info && typeof info === 'object' && typeof info.type === 'string') {
+          if (info.type === 'running') running.add(id);
+        } else if (info) {
+          running.add(id);
+        }
+      }
+      return running;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
    * The shape of the message a run is still writing, from the newest page of
    * the session. The service does not move a session's time.updated while a
    * run streams its reasoning, text and tool calls, so this signature is what
    * tells the watcher that the chat grew and the phone has something to fetch.
+   * Only the newest message is fetched: one assistant message can already be
+   * hundreds of KB, and the previous page of 20 cost megabytes per tick.
    */
   async function busySignature(id) {
     const page = await api(
       'GET',
-      `/api/session/${encodeURIComponent(id)}/message?limit=20&order=desc`,
+      `/api/session/${encodeURIComponent(id)}/message?limit=1&order=desc`,
     );
     const data = Array.isArray(page?.data) ? page.data : [];
     for (const message of data) {
@@ -835,6 +880,47 @@ export function createOpencode(config = {}, log = console) {
     return '';
   }
 
+  /**
+   * Picks the sessions the phone lists: the newest roots (threads with no
+   * parent) plus every subagent of those roots that came back in the page.
+   * Subagents are not roots of their own, so they must not use up the root
+   * slots or be left behind when their parent is shown.
+   */
+  function selectSessions(items) {
+    const byId = new Map(items.map((item) => [String(item?.id ?? ''), item]));
+    const parentOf = (item) => {
+      const id = item?.parentID;
+      return typeof id === 'string' && id ? id : null;
+    };
+    const chosen = new Set();
+    let roots = 0;
+    for (const item of items) {
+      const id = String(item?.id ?? '');
+      const parent = parentOf(item);
+      // An orphan whose parent was not in this page is treated as a root so
+      // it cannot vanish from the list.
+      if (parent && byId.has(parent)) continue;
+      if (roots >= MAX_SESSIONS) break;
+      chosen.add(id);
+      roots += 1;
+    }
+    // Include descendants of chosen roots (subagents and their own children).
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const item of items) {
+        const id = String(item?.id ?? '');
+        if (chosen.has(id)) continue;
+        const parent = parentOf(item);
+        if (parent && chosen.has(parent)) {
+          chosen.add(id);
+          grew = true;
+        }
+      }
+    }
+    return items.filter((item) => chosen.has(String(item?.id ?? '')));
+  }
+
   async function refresh(maxAge = LIST_TTL_MS) {
     // An empty list is a real answer from the service and is cached like any
     // other; asking again every tick would be a tight poll of the service.
@@ -853,16 +939,76 @@ export function createOpencode(config = {}, log = console) {
     }
     const items = Array.isArray(page?.data) ? page.data : [];
     const recent = items.slice(0, 50);
-    // Ask each busy session for its newest message at once. Awaiting them one
-    // by one let a slow /message stall the whole watcher tick for seconds per
-    // session.
+    const running = await activeRuns();
+    // A root is busy while it or anything below it runs: subagents are
+    // sessions of their own and their work belongs to the parent the phone
+    // lists. A service without the active route falls back to time stamps.
+    const runningIds = new Set();
+    if (running === null) {
+      for (const item of items) {
+        const id = String(item?.id ?? '');
+        const busyAt = num(item?.time?.busy);
+        const idleAt = num(item?.time?.idle);
+        if (busyAt > 0 && busyAt > idleAt) runningIds.add(id);
+      }
+    } else {
+      for (const id of running) runningIds.add(id);
+    }
+    const parentOf = new Map();
+    for (const item of items) {
+      const id = String(item?.id ?? '');
+      const parent =
+        typeof item?.parentID === 'string' && item.parentID ? item.parentID : null;
+      if (parent) parentOf.set(id, parent);
+    }
+    // An active run can sit on a subagent older than the newest page; ask the
+    // service for its record (and its ancestors', if needed) so the parent
+    // root still shows the work.
+    const known = new Set(items.map((item) => String(item?.id ?? '')));
+    const findParent = async (id) => {
+      let cur = id;
+      let hops = 0;
+      while (cur && hops < 16) {
+        if (known.has(cur) || parentOf.has(cur)) break;
+        let record = null;
+        try {
+          const body = await api('GET', `/api/session/${encodeURIComponent(cur)}`);
+          record = body?.data && typeof body.data === 'object' ? body.data : null;
+        } catch {
+          record = null;
+        }
+        if (!record) break;
+        const parent =
+          typeof record.parentID === 'string' && record.parentID ? record.parentID : null;
+        if (!parent) break;
+        parentOf.set(cur, parent);
+        cur = parent;
+        hops += 1;
+      }
+    };
+    await Promise.all(
+      [...runningIds]
+        .filter((id) => !known.has(id) && !parentOf.has(id))
+        .map((id) => findParent(id)),
+    );
+    const busyIds = new Set(runningIds);
+    for (const id of [...runningIds]) {
+      let cur = parentOf.get(id);
+      let hops = 0;
+      while (cur && hops < 32 && !busyIds.has(cur)) {
+        busyIds.add(cur);
+        cur = parentOf.get(cur);
+        hops += 1;
+      }
+    }
+    // Ask each running session for its newest message at once. Awaiting them
+    // one by one let a slow /message stall the whole watcher tick for seconds
+    // per session. Only the run's own session is asked: its subagents report
+    // their growth under their own ids.
     const checks = recent.map(async (item) => {
       const id = String(item?.id ?? '');
       const updated = num(item?.time?.updated);
-      const busyAt = num(item?.time?.busy);
-      const idleAt = num(item?.time?.idle);
-      const busy = busyAt > 0 && busyAt > idleAt;
-      if (!busy) return { id, mark: String(updated) };
+      if (!runningIds.has(id)) return { id, mark: String(updated) };
       try {
         return { id, mark: `${updated}:${await busySignature(id)}` };
       } catch {
@@ -883,7 +1029,9 @@ export function createOpencode(config = {}, log = console) {
       for (const id of marks.keys()) if (!live.has(id)) marks.delete(id);
     }
     sessions.at = Date.now();
-    sessions.list = items.slice(0, MAX_SESSIONS).map(toPublic);
+    sessions.list = selectSessions(items).map((item) =>
+      toPublic(item, busyIds.has(String(item?.id ?? ''))),
+    );
     listed = true;
     return sessions.list;
   }
@@ -894,6 +1042,26 @@ export function createOpencode(config = {}, log = console) {
     } catch {
       // The last good list still describes what the phone is looking at.
       return sessions.list;
+    }
+  }
+
+  /**
+   * Public session for an id the phone already knows, even when the list does
+   * not carry it. A subagent opened from its parent's tool card can be older
+   * than the newest page or outside the root budget, and its chat must still
+   * load.
+   */
+  async function sessionById(id) {
+    const listed = sessions.list.find((s) => s.sessionId === `opencode:${id}`);
+    if (listed) return listed;
+    try {
+      const body = await api('GET', `/api/session/${encodeURIComponent(id)}`);
+      const item = body?.data && typeof body.data === 'object' ? body.data : null;
+      if (!item || String(item.id ?? '') !== id) return null;
+      const running = await activeRuns();
+      return toPublic(item, running === null ? undefined : running.has(id));
+    } catch {
+      return null;
     }
   }
 
@@ -913,7 +1081,12 @@ export function createOpencode(config = {}, log = console) {
       const query = cursor
         ? `limit=${PAGE_SIZE}&cursor=${encodeURIComponent(cursor)}`
         : `limit=${PAGE_SIZE}&order=asc`;
-      const page = await api('GET', `/api/session/${encodeURIComponent(id)}/message?${query}`);
+      const page = await api(
+        'GET',
+        `/api/session/${encodeURIComponent(id)}/message?${query}`,
+        undefined,
+        MESSAGE_TIMEOUT_MS,
+      );
       const data = Array.isArray(page?.data) ? page.data : [];
       collected.push(...data);
       cursor = data.length === PAGE_SIZE && page?.cursor?.next ? page.cursor.next : null;
@@ -926,6 +1099,8 @@ export function createOpencode(config = {}, log = console) {
         const tail = await api(
           'GET',
           `/api/session/${encodeURIComponent(id)}/message?limit=${PAGE_SIZE}&order=desc`,
+          undefined,
+          MESSAGE_TIMEOUT_MS,
         );
         const newer = Array.isArray(tail?.data) ? tail.data : [];
         const seen = new Set(collected.map((m) => m?.id));
@@ -1189,6 +1364,7 @@ export function createOpencode(config = {}, log = console) {
 
   return {
     listSessions,
+    sessionById,
     drainChats,
     transcript,
     image,

@@ -31,7 +31,15 @@ sealed interface Route {
     data object AddMachine : Route
     data object Sessions : Route
     data object Settings : Route
-    data class Chat(val session: Session) : Route
+    // A subagent chat is pushed over its parent: back returns to the parent
+    // chat instead of the list.
+    data class Chat(val session: Session, val parent: Session? = null) : Route
+}
+
+/** The parent session of [session] when it is in the current list. */
+private fun parentOf(session: Session, sessions: List<Session>): Session? {
+    val parentId = session.parentId ?: return null
+    return sessions.firstOrNull { it.sessionId == parentId }
 }
 
 @Composable
@@ -91,7 +99,7 @@ fun AppRoot(
                 !connectState.paired -> Route.Connect
                 else -> vm.openSessionId
                     ?.let { id -> sessions.firstOrNull { it.sessionId == id } }
-                    ?.let { Route.Chat(it) }
+                    ?.let { s -> Route.Chat(s, parentOf(s, sessions)) }
                     ?: Route.Sessions
             }
         )
@@ -129,15 +137,23 @@ fun AppRoot(
         // Open the chat before the route swaps so its cached transcript is
         // already in place for the first frame.
         if (vm.openSessionId != id) vm.openChat(id)
-        route = Route.Chat(session)
+        route = Route.Chat(session, parentOf(session, sessions))
         onSessionOpened()
     }
 
-    // System back inside a chat returns to the session list instead of closing
-    // the app; on the list itself back keeps its normal "leave the app" meaning.
+    // System back inside a chat returns to its parent chat when it is a
+    // subagent, otherwise to the session list; on the list itself back keeps
+    // its normal "leave the app" meaning.
     val closeChat: () -> Unit = {
-        vm.closeChat()
-        route = Route.Sessions
+        val current = route as? Route.Chat
+        val parent = current?.parent
+        if (parent != null) {
+            vm.openChat(parent.sessionId)
+            route = Route.Chat(parent, parentOf(parent, sessions))
+        } else {
+            vm.closeChat()
+            route = Route.Sessions
+        }
     }
     BackHandler(
         enabled = route is Route.Chat || route is Route.AddMachine || route is Route.Settings
@@ -224,6 +240,33 @@ fun AppRoot(
                 session = sessions.firstOrNull { it.sessionId == current.session.sessionId }
                     ?: current.session,
                 onBack = closeChat,
+                onOpenSubagent = { id ->
+                    val parent = current.session
+                    val known = sessions.firstOrNull { it.sessionId == id }
+                    if (known != null) {
+                        vm.openChat(id)
+                        route = Route.Chat(known, parent)
+                    } else {
+                        vm.sessionInfo(id) { info ->
+                            // The reader may have left this chat while the
+                            // record was on the wire.
+                            if ((route as? Route.Chat)?.session?.sessionId != parent.sessionId) {
+                                return@sessionInfo
+                            }
+                            val child = info ?: Session(
+                                sessionId = id,
+                                name = "Subagent",
+                                cwd = parent.cwd,
+                                status = "idle",
+                                kind = parent.kind,
+                                startedAt = 0,
+                                parentId = parent.sessionId,
+                            )
+                            vm.openChat(id)
+                            route = Route.Chat(child, parent)
+                        }
+                    }
+                },
             )
         }
     }
