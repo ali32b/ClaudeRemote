@@ -20,7 +20,10 @@ internal object Net {
 
     private val base = OkHttpClient.Builder()
         .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
+        // A cold OpenCode chat with huge tool output takes the bridge up to
+        // ~45 s to read from the service; give that request room instead of
+        // aborting at 20 s and making the user wait through retries.
+        .readTimeout(60, TimeUnit.SECONDS)
         .build()
 
     /** Live requests: session polling, transcripts and sends. */

@@ -24,9 +24,12 @@ import { execFile } from 'node:child_process';
 
 const MAX_TEXT = 6000;
 const REQUEST_TIMEOUT_MS = 4000;
-// Large OpenCode chats page slowly (a 200-message page can take seconds), so
-// reading a transcript gets more room than the tiny list/active polls.
-const MESSAGE_TIMEOUT_MS = 15_000;
+// Large OpenCode chats page slowly (a 200-message page can take seconds), and
+// a chat with huge tool output can run to tens of megabytes: one 46 MB child
+// transcript took 14-33 s for the service to serialize. Reading such a body
+// needs real headroom so a cold open succeeds on the first try instead of
+// aborting at 15 s and leaving the phone retrying for minutes.
+const MESSAGE_TIMEOUT_MS = 45_000;
 const LIST_TTL_MS = 1500;
 const MESSAGE_TTL_MS = 700;
 const REDISCOVER_MS = 15_000;
@@ -614,6 +617,7 @@ export function createOpencode(config = {}, log = console) {
   // must not be cached as a fresh empty answer.
   let listed = false;
   const messages = new Map(); // id -> { at, data }
+  const inflightMessages = new Map(); // id -> Promise (one service read per chat)
   const marks = new Map(); // session id -> time.updated
   const pendingChats = new Set();
 
@@ -789,7 +793,17 @@ export function createOpencode(config = {}, log = console) {
     }
     // Form replies and other commands answer 204 with no body.
     if (res.status === 204) return {};
-    return res.json();
+    // fetch() resolves as soon as the headers arrive and the body is read
+    // under the same abort signal. A timeout or a cut connection while reading
+    // a huge page must come back as a clean 503, not a raw DOMException that
+    // the server turns into a 500 and the phone cannot retry sensibly.
+    try {
+      return await res.json();
+    } catch {
+      const err = new Error('OpenCode response timed out or was cut short');
+      err.statusCode = 503;
+      throw err;
+    }
   }
 
   function toPublic(item, active) {
@@ -1074,6 +1088,19 @@ export function createOpencode(config = {}, log = console) {
   async function fetchMessages(id) {
     const cached = messages.get(id);
     if (cached && Date.now() - cached.at < MESSAGE_TTL_MS) return cached.data;
+    // A chat can be asked for twice at once (the opening pull and the first
+    // chat event, or two open screens). Sharing the read matters for huge
+    // chats, where the service spends tens of seconds serializing one page.
+    const running = inflightMessages.get(id);
+    if (running) return running;
+    const task = loadMessages(id).finally(() => {
+      if (inflightMessages.get(id) === task) inflightMessages.delete(id);
+    });
+    inflightMessages.set(id, task);
+    return task;
+  }
+
+  async function loadMessages(id) {
     const collected = [];
     let cursor = null;
     let pages = 0;
