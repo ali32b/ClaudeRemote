@@ -2,7 +2,7 @@
 import { loadConfig, printUsage } from '../src/config.mjs';
 import { acquireInstanceLock } from '../src/instance.mjs';
 import { startServer } from '../src/server.mjs';
-import { startQuickTunnel } from '../src/tunnel.mjs';
+import { startQuickTunnel, watchTunnelHealth } from '../src/tunnel.mjs';
 import { startEdgeForwarder } from '../src/edge-proxy.mjs';
 import { startAether } from '../src/aether.mjs';
 import { localHttpUrls, startNtfyPublisher, startRendezvousPublisher } from '../src/rendezvous.mjs';
@@ -73,12 +73,15 @@ let forwarder = null;
 let warp = null;
 let rendezvous = [];
 let tunnelEdgeAddress = null;
+let stopTunnelWatch = null;
 let stopping = false;
 
 const TUNNEL_RETRY_MS = 5_000;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function stopTunnel() {
+  stopTunnelWatch?.();
+  stopTunnelWatch = null;
   app.setTunnelUrl(null);
   for (const publisher of rendezvous) publisher.close();
   rendezvous = [];
@@ -113,11 +116,29 @@ async function startTunnel() {
 // new URL, and discovery is told about it. The LAN path keeps working
 // throughout, so the phone never loses the bridge for long.
 function watchTunnel() {
-  tunnel?.child.once('exit', (code) => {
+  const current = tunnel;
+  if (!current) return;
+  current.child.once('exit', (code) => {
     if (stopping) return;
+    stopTunnelWatch?.();
+    stopTunnelWatch = null;
     console.log(`[bridge] tunnel exited (code ${code}); restarting in ${TUNNEL_RETRY_MS / 1000}s`);
     app.setTunnelUrl(null);
     void restartTunnel();
+  });
+  // cloudflared can lose every edge connection without exiting: the hostname
+  // disappears from DNS and the published URL is dead while the process sits
+  // idle. Watch its readiness endpoint and recycle it when that happens.
+  stopTunnelWatch?.();
+  stopTunnelWatch = watchTunnelHealth({
+    metricsUrl: current.metricsUrl,
+    onUnhealthy: () => {
+      console.log('[bridge] tunnel lost its edge connection; restarting it');
+      app.setTunnelUrl(null);
+      try {
+        current.child.kill();
+      } catch {}
+    },
   });
 }
 
