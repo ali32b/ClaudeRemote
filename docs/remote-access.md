@@ -1,10 +1,15 @@
 # Remote access
 
-The bridge can expose itself through a **Cloudflare quick tunnel**: outbound
-only, no account, no server and no time limit. The public URL is random and
-changes on every restart, so the app also finds it through a **DuckDNS TXT
-record** and/or a private **ntfy.sh** topic — stable channels that hold the
-current URL and the bridge's LAN addresses, encrypted.
+The bridge can expose itself through a **tunnl.gg SSH tunnel**: free, no
+account, no VPN, no client to install — just the OpenSSH client that ships with
+Windows 10+. The public URL is random and changes when the tunnel reconnects,
+so the app also finds it through a **DuckDNS TXT record** and/or a private
+**ntfy.sh** topic — stable channels that hold the current URL and the bridge's
+LAN addresses, encrypted.
+
+A Cloudflare quick tunnel (through the Aether WARP sidecar on filtered networks)
+remains as the automatic fallback when tunnl.gg is unreachable, or can be
+selected with `--tunnel-provider cloudflare`.
 
 Pairing is one-time. Enter the pairing token in the app once; it then tries the
 last working LAN address, the LAN addresses in the sealed record, and the
@@ -17,19 +22,51 @@ sees ciphertext.
 ## Start
 
 ```bash
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel
 ```
 
-With stable discovery (enable one, or both — recommended):
+The default provider order is `tunnl` then `cloudflare`
+(`--tunnel-provider auto`). With stable discovery (enable one, or both —
+recommended):
 
 ```bash
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --ntfy
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --duckdns <name>
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --duckdns <name> --ntfy
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --ntfy
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --duckdns <name>
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --duckdns <name> --ntfy
 ```
 
-`--warp` starts the [Aether](https://github.com/CluvexStudio/Aether) sidecar, a
-small open-source WARP client, and routes the tunnel edge through it. The bridge
+### tunnl.gg SSH tunnel (default)
+
+The bridge runs, hidden:
+
+```bash
+ssh -n -T -o BatchMode=yes -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=<state>/tunnl/ssh-known_hosts -o ExitOnForwardFailure=yes \
+    -R 80:127.0.0.1:8787 proxy.tunnl.gg output=json
+```
+
+- **Free, no account**: anonymous tunnels get a random
+  `https://<words>-<hash>.tunnl.gg` URL. Limits: 5 GB/day, 2 h idle timeout,
+  24 h per connection. When the connection ends the bridge reconnects and
+  republishes the new URL through discovery.
+- **No VPN/proxy**: plain outbound SSH on port 22 (443 also works). Nothing
+  extra runs on the PC.
+- **Stable URL (optional)**: register an SSH public key in a free tunnl.gg
+  account and pass `--tunnel-identity <private-key>`. The bridge then connects
+  as `stable@proxy.tunnl.gg` and keeps the same URL across reconnects.
+- **Isolation**: the bridge uses its own known_hosts (with tunnl.gg's host key
+  pinned) and an empty ssh config, and never offers your personal SSH keys.
+- **Health**: the public URL is probed end to end every ~90 s; two failed
+  probes in a row recycle the tunnel, and a leftover `ssh.exe` from a killed
+  bridge is stopped on the next start.
+- Browser navigations to the URL show tunnl.gg's one-time warning page; the
+  app's requests (signed transport, SSE, uploads) pass straight through.
+
+### Cloudflare quick tunnel (fallback or explicit)
+
+`--tunnel-provider cloudflare` selects the quick tunnel directly; `--warp`
+starts the [Aether](https://github.com/CluvexStudio/Aether) sidecar, a small
+open-source WARP client, and routes the tunnel edge through it. The bridge
 looks for Aether at:
 
 1. the path passed with `--aether <path>`,
@@ -50,8 +87,10 @@ auth. Use either `--tunnel-proxy` or `--warp`, not both.
 On first connect the bridge prints:
 
 ```
-[bridge] remote URL: https://<random>.trycloudflare.com
+[bridge] remote URL: https://<random>.tunnl.gg
 ```
+
+(or `https://<random>.trycloudflare.com` when the Cloudflare provider is used).
 
 You never need to type that URL. Pair the app once with the pairing token
 (`~/.claude-remote/token`); it resolves the current URL through discovery from
@@ -114,8 +153,9 @@ How the record works:
   name. A forged or stale value simply fails authentication.
 - The app reads the record over DNS-over-HTTPS (`cloudflare-dns.com`, with
   `dns.google` as a fallback) and accepts the tunnel only if it is
-  `https://…trycloudflare.com`; LAN entries must be plain-HTTP private IPv4
-  origins. If several valid records exist, the newest `ts` wins.
+  `https://…trycloudflare.com` or `https://…tunnl.gg`; LAN entries must be
+  plain-HTTP private IPv4 origins. If several valid records exist, the newest
+  `ts` wins.
 - DuckDNS sees only an opaque blob; the account token never leaves the PC and
   neither the tunnel URL nor the LAN addresses are visible without the pairing
   token.
@@ -218,6 +258,10 @@ tunnels have no time limit.
 
 ## Limitations
 
+- The tunnl.gg URL changes when the free tunnel reconnects (2 h idle, 24 h max
+  connection, 5 GB/day); discovery hides that, and the bridge republishes
+  immediately. A free tunnl.gg account with a registered key gives a stable URL
+  (`--tunnel-identity`).
 - The quick-tunnel URL changes on every restart; discovery hides that, but the
   tunnel itself is Cloudflare's testing service, with no SLA.
 - DuckDNS discovery needs a free account; ntfy.sh discovery needs none but
@@ -230,8 +274,10 @@ tunnels have no time limit.
 - If the bridge is off for days, the app keeps retrying. When the bridge comes
   back it republishes the record (and refreshes ntfy before the old message
   expires), so no re-pairing is needed.
-- `cloudflared` and Aether are external binaries; neither is bundled.
-- Throughput and latency follow the WARP exit; text, chat and notifications are
-  fine, large file transfer is not a goal.
+- The OpenSSH client is required for the tunnl.gg tunnel (bundled with Windows
+  10+); `cloudflared` and Aether are external binaries for the fallback;
+  none is bundled.
+- Throughput and latency follow the tunnel provider; text, chat and
+  notifications are fine, large file transfer is not a goal.
 - If the public URL returns Cloudflare **530** right after startup, the tunnel
   is still registering; retry after a few seconds.

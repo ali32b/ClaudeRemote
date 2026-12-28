@@ -1,9 +1,8 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import tls from 'node:tls';
+import { requestViaProxy } from './http-proxy.mjs';
 
 /**
  * Stable discovery for the changing quick-tunnel URL.
@@ -150,127 +149,58 @@ export function readDuckDnsToken(stateDir) {
   }
 }
 
-function decodeChunked(body) {
-  let out = '';
-  let rest = body;
-  while (rest.length) {
-    const lineEnd = rest.indexOf('\r\n');
-    if (lineEnd === -1) break;
-    const size = Number.parseInt(rest.slice(0, lineEnd), 16);
-    if (!Number.isFinite(size) || size <= 0) break;
-    out += rest.slice(lineEnd + 2, lineEnd + 2 + size);
-    rest = rest.slice(lineEnd + 2 + size + 2);
-  }
-  return out;
-}
-
-async function requestThroughProxy(proxyUrl, targetUrl, {
-  method = 'GET',
-  headers = {},
-  body = null,
-} = {}) {
-  const proxy = new URL(proxyUrl);
-  const target = new URL(targetUrl);
-  const payload = body == null ? null : Buffer.from(String(body), 'utf8');
-  const port = Number(proxy.port || (proxy.protocol === 'https:' ? 443 : 80));
-
-  const socket = await new Promise((resolve, reject) => {
-    const s = net.connect({ host: proxy.hostname, port });
-    const timer = setTimeout(() => {
-      s.destroy();
-      reject(new Error('proxy connection timed out'));
-    }, REQUEST_TIMEOUT_MS);
-    s.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    s.once('connect', () => {
-      const hostPort = `${target.hostname}:${target.port || 443}`;
-      s.write(`CONNECT ${hostPort} HTTP/1.1\r\nHost: ${hostPort}\r\n\r\n`);
-      let buffer = Buffer.alloc(0);
-      const onData = (chunk) => {
-        buffer = Buffer.concat([buffer, chunk]);
-        const end = buffer.indexOf('\r\n\r\n');
-        if (end === -1) return;
-        s.off('data', onData);
-        clearTimeout(timer);
-        const status = Number(buffer.subarray(0, end).toString().split(' ')[1]);
-        if (status !== 200) {
-          s.destroy();
-          reject(new Error(`proxy CONNECT returned ${status}`));
-          return;
-        }
-        const rest = buffer.subarray(end + 4);
-        if (rest.length) s.unshift(rest);
-        resolve(s);
-      };
-      s.on('data', onData);
-    });
-  });
-
-  return new Promise((resolve, reject) => {
-    const secure = tls.connect({ socket, servername: target.hostname });
-    const timer = setTimeout(() => {
-      secure.destroy();
-      reject(new Error('DuckDNS request timed out'));
-    }, REQUEST_TIMEOUT_MS);
-    secure.once('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    secure.once('secureConnect', () => {
-      const lines = [
-        `${method} ${target.pathname}${target.search} HTTP/1.1`,
-        `Host: ${target.host}`,
-        'User-Agent: claude-remote-bridge',
-        'Connection: close',
-        ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`),
-      ];
-      if (payload) lines.push(`Content-Length: ${payload.length}`);
-      secure.write(`${lines.join('\r\n')}\r\n\r\n`);
-      if (payload) secure.write(payload);
-    });
-    let raw = '';
-    secure.on('data', (chunk) => {
-      raw += chunk.toString('latin1');
-    });
-    secure.once('close', () => {
-      clearTimeout(timer);
-      const end = raw.indexOf('\r\n\r\n');
-      if (end === -1) {
-        resolve({ status: 0, body: raw });
-        return;
-      }
-      const head = raw.slice(0, end);
-      const status = Number(head.split('\r\n')[0].split(' ')[1] || 0);
-      let body = raw.slice(end + 4);
-      if (/transfer-encoding:\s*chunked/i.test(head)) body = decodeChunked(body);
-      resolve({ status, body });
-    });
-  });
-}
-
 async function httpsRequest(targetUrl, {
   method = 'GET',
   headers = {},
   body = null,
 } = {}, proxyUrl = null) {
-  if (proxyUrl) return requestThroughProxy(proxyUrl, targetUrl, { method, headers, body });
+  const allHeaders = { 'user-agent': 'claude-remote-bridge', ...headers };
+  if (proxyUrl) {
+    return requestViaProxy(proxyUrl, targetUrl, {
+      method,
+      headers: allHeaders,
+      body,
+      timeoutMs: REQUEST_TIMEOUT_MS,
+    });
+  }
   const res = await fetch(targetUrl, {
     method,
-    headers: { 'user-agent': 'claude-remote-bridge', ...headers },
+    headers: allHeaders,
     body,
     signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
-  return { status: res.status, body: await res.text() };
-}
-
-async function httpsGet(targetUrl, proxyUrl) {
-  return httpsRequest(targetUrl, {}, proxyUrl);
+  return {
+    status: res.status,
+    headers: Object.fromEntries(res.headers),
+    body: await res.text(),
+  };
 }
 
 function isLoopback(hostname) {
   return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+}
+
+/**
+ * Send a request through `proxy` (a URL, or a function returning the current
+ * proxy URL so a restarted WARP sidecar is picked up), falling back to a
+ * direct request when the proxy cannot carry it. Discovery must keep working
+ * when a local VPN/proxy sidecar dies while the network itself is fine.
+ */
+export async function requestWithFallback(targetUrl, options = {}, {
+  proxy = null,
+  request = httpsRequest,
+  log = null,
+} = {}) {
+  const target = new URL(targetUrl);
+  const value = typeof proxy === 'function' ? proxy() : proxy;
+  const proxyUrl = value && !isLoopback(target.hostname) ? String(value) : null;
+  if (!proxyUrl) return request(targetUrl, options, null);
+  try {
+    return await request(targetUrl, options, proxyUrl);
+  } catch (err) {
+    log?.warn?.(`[bridge] proxy ${proxyUrl} failed (${err.message}); trying directly`);
+    return request(targetUrl, options, null);
+  }
 }
 
 function duckDnsApiBase() {
@@ -304,15 +234,11 @@ export async function publishRendezvous({
     rendezvousAad(host),
     rendezvousPayload({ tunnelUrl, lan }),
   );
-  const update = new URL('/update', apiBase);
-
-  // A loopback API is used by tests; do not send it through the WARP proxy.
-  const proxyUrl = proxy && !isLoopback(update.hostname) ? proxy : null;
-
   async function send(params) {
     const url = new URL('/update', apiBase);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-    const res = await httpsGet(url.toString(), proxyUrl);
+    // A loopback API is used by tests; requestWithFallback skips the proxy for it.
+    const res = await requestWithFallback(url.toString(), {}, { proxy, log });
     const body = res.body.trim();
     if (res.status !== 200 || body.toUpperCase() !== 'OK') {
       const detail = body ? body.slice(0, 60) : `HTTP ${res.status}`;
@@ -351,30 +277,40 @@ export function startRendezvousPublisher({
   let closed = false;
   let lastError = null;
   // The bridge may restart its tunnel on a new URL; later refreshes must
-  // publish that one, not the URL captured at startup.
+  // publish that one, not the URL captured at startup. Publishes are
+  // serialized and always send the newest URL, so a slow old publish can
+  // never overwrite the record after a newer one.
   let currentUrl = tunnelUrl;
+  let queue = Promise.resolve();
 
-  async function publish(url = currentUrl) {
-    if (closed) return false;
+  function publish(url = currentUrl) {
+    if (closed) return Promise.resolve(false);
     currentUrl = url;
-    try {
-      await publishRendezvous({
-        name,
-        pairingToken,
-        duckdnsToken,
-        tunnelUrl: url,
-        lan,
-        proxy,
-        apiBase,
-        log,
-      });
-      lastError = null;
-      return true;
-    } catch (err) {
-      lastError = err;
-      log.warn(`[bridge] DuckDNS publish failed: ${err.message}`);
-      return false;
-    }
+    const run = async () => {
+      if (closed) return false;
+      const target = currentUrl;
+      try {
+        await publishRendezvous({
+          name,
+          pairingToken,
+          duckdnsToken,
+          tunnelUrl: target,
+          lan,
+          proxy,
+          apiBase,
+          log,
+        });
+        lastError = null;
+        return true;
+      } catch (err) {
+        lastError = err;
+        log.warn(`[bridge] DuckDNS publish failed: ${err.message}`);
+        return false;
+      }
+    };
+    const next = queue.then(run, run);
+    queue = next.then(() => {}, () => {});
+    return next;
   }
 
   async function loop() {
@@ -424,15 +360,14 @@ export async function publishNtfy({
     rendezvousPayload({ tunnelUrl, lan }),
   );
   const target = new URL(`/${topic}`, apiBase);
-  const proxyUrl = proxy && !isLoopback(target.hostname) ? proxy : null;
-  const res = await httpsRequest(target.toString(), {
+  const res = await requestWithFallback(target.toString(), {
     method: 'POST',
     headers: {
       'content-type': 'text/plain; charset=utf-8',
       'cache': 'yes',
     },
     body: envelope,
-  }, proxyUrl);
+  }, { proxy, log });
   if (res.status !== 200) {
     const detail = res.body.trim().slice(0, 80) || `HTTP ${res.status}`;
     throw new Error(`ntfy rejected the update: ${detail}`);
@@ -455,19 +390,27 @@ export function startNtfyPublisher({
   let closed = false;
   let lastError = null;
   let currentUrl = tunnelUrl;
+  let queue = Promise.resolve();
 
-  async function publish(url = currentUrl) {
-    if (closed) return false;
+  function publish(url = currentUrl) {
+    if (closed) return Promise.resolve(false);
     currentUrl = url;
-    try {
-      await publishNtfy({ pairingToken, tunnelUrl: url, lan, proxy, apiBase, log });
-      lastError = null;
-      return true;
-    } catch (err) {
-      lastError = err;
-      log.warn(`[bridge] ntfy publish failed: ${err.message}`);
-      return false;
-    }
+    const run = async () => {
+      if (closed) return false;
+      const target = currentUrl;
+      try {
+        await publishNtfy({ pairingToken, tunnelUrl: target, lan, proxy, apiBase, log });
+        lastError = null;
+        return true;
+      } catch (err) {
+        lastError = err;
+        log.warn(`[bridge] ntfy publish failed: ${err.message}`);
+        return false;
+      }
+    };
+    const next = queue.then(run, run);
+    queue = next.then(() => {}, () => {});
+    return next;
   }
 
   async function loop() {

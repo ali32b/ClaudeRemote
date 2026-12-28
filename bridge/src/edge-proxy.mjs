@@ -1,5 +1,6 @@
 import http from 'node:http';
 import net from 'node:net';
+import tls from 'node:tls';
 
 /**
  * Cloudflare publishes the tunnel edge addresses as SRV records, which some
@@ -42,6 +43,68 @@ export function parseProxy(value) {
       ? 'Basic ' + Buffer.from(`${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`).toString('base64')
       : null,
   };
+}
+
+/** A TLS handshake with the edge on port 7844 (the exact path cloudflared uses). */
+function probeEdgeTls(ip, { port, servername, timeoutMs }) {
+  return new Promise((resolve) => {
+    const socket = tls.connect({
+      host: ip,
+      port,
+      servername,
+      // The edge presents its own certificate; only reachability matters here.
+      rejectUnauthorized: false,
+      timeout: timeoutMs,
+    });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { socket.destroy(); } catch {}
+      resolve(ok);
+    };
+    socket.once('secureConnect', () => finish(true));
+    socket.once('error', () => finish(false));
+    socket.once('timeout', () => finish(false));
+  });
+}
+
+/**
+ * True when Cloudflare's tunnel edge on TCP 7844 is directly reachable from
+ * this network (TLS completes). When it is, the WARP sidecar is unnecessary;
+ * when it is not (filtered networks such as Iran), the edge must go through
+ * Aether/WARP.
+ */
+export async function directEdgeReachable({
+  ips = EDGE_IPS.slice(0, 4),
+  port = 7844,
+  servername = 'h2.cftunnel.com',
+  timeoutMs = 3_000,
+  probe = probeEdgeTls,
+} = {}) {
+  if (!ips.length) return false;
+  return new Promise((resolve) => {
+    let settled = false;
+    let pending = ips.length;
+    for (const ip of ips) {
+      Promise.resolve()
+        .then(() => probe(ip, { port, servername, timeoutMs }))
+        .catch(() => false)
+        .then((ok) => {
+          if (settled) return;
+          if (ok) {
+            settled = true;
+            resolve(true);
+            return;
+          }
+          pending -= 1;
+          if (pending === 0) {
+            settled = true;
+            resolve(false);
+          }
+        });
+    }
+  });
 }
 
 /**

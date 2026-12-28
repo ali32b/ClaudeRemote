@@ -375,28 +375,32 @@ reads `bridge/run.args` like the scripts do and keeps its log in
 ## Remote access
 
 ```powershell
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel
 ```
 
-This starts a **Cloudflare quick tunnel** (free, no account, no time limit,
-outbound only) and reaches its edge through the open-source
-[Aether](https://github.com/CluvexStudio/Aether) WARP sidecar — the combination
-that works on networks where direct tunnel-edge connections are dropped, such
-as Iran. Any HTTP CONNECT proxy that can reach the edge can be used instead
-with `--tunnel-proxy`. The bridge prints a `https://<random>.trycloudflare.com`
-URL, but you never need to type it: pair once with the token and the app
-resolves the current URL itself.
+By default this starts a **tunnl.gg SSH tunnel** (free, no account, no VPN, no
+extra software — just Windows' built-in OpenSSH client). The bridge prints a
+`https://<random>.tunnl.gg` URL, but you never need to type it: pair once with
+the token and the app resolves the current URL itself. If tunnl.gg cannot be
+reached, the bridge falls back to a **Cloudflare quick tunnel** (optionally
+through the open-source [Aether](https://github.com/CluvexStudio/Aether) WARP
+sidecar with `--warp`, for networks where direct tunnel-edge connections are
+dropped). Force one provider with `--tunnel-provider tunnl|cloudflare`.
 
-Because that URL changes on every restart, the app uses discovery. There are
-two channels; enable one, or both (recommended):
+Because the free tunnl.gg URL changes when the tunnel reconnects (2 h idle /
+24 h max per connection, 5 GB/day), the app uses discovery. There are two
+channels; enable one, or both (recommended):
 
 ```powershell
 # no account; private topic derived from the pairing token
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --ntfy
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --ntfy
 
 # stable DuckDNS record; free account
-node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --warp --duckdns <name>
+node bridge/bin/claude-remote-bridge.mjs --lan --tunnel --duckdns <name>
 ```
+
+A free tunnl.gg account with a registered SSH key gives a stable URL:
+`--tunnel-identity <private-key>` connects as `stable@proxy.tunnl.gg`.
 
 For DuckDNS, create the subdomain at [duckdns.org](https://www.duckdns.org),
 set its IPv4 address to `192.0.2.1` (only TXT is used; this keeps a real address

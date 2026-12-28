@@ -29,7 +29,10 @@ export function parseArgs(argv) {
     else if (a === '--opencode-service') opts.opencodeServiceFile = next();
     else if (a === '--state-dir') opts.stateDir = next();
     else if (a === '--tunnel') opts.tunnel = true;
+    else if (a === '--tunnel-provider') opts.tunnelProvider = next();
+    else if (a === '--tunnel-identity') opts.tunnelIdentity = next();
     else if (a === '--tunnel-proxy') opts.tunnelProxy = next();
+    else if (a === '--outbound-proxy') opts.outboundProxy = next();
     else if (a === '--warp') opts.warp = true;
     else if (a === '--aether') opts.aether = next();
     else if (a === '--cloudflared') opts.cloudflared = next();
@@ -74,9 +77,18 @@ Usage: claude-remote-bridge [options]
                      this computer)
   --opencode-service <p>  OpenCode service.json (default ~/.config/opencode/service.json)
   --state-dir <p>    where the bridge keeps its token (default ~/.claude-remote)
-  --tunnel           start a Cloudflare quick tunnel and print its public URL
-  --tunnel-proxy <p> HTTP CONNECT proxy for the tunnel edge (host:port or URL)
-  --warp             start the Aether WARP sidecar and reach the edge through it
+  --tunnel           start a public tunnel and print its URL: tunnl.gg over SSH
+                     first (free, no account, no VPN), Cloudflare quick tunnel
+                     as the fallback
+  --tunnel-provider <auto|tunnl|cloudflare>  which tunnel service to use
+                     (default auto: tunnl.gg, then Cloudflare)
+  --tunnel-identity <p>  SSH key registered with a free tunnl.gg account for a
+                     stable URL (uses stable@proxy.tunnl.gg; optional)
+  --tunnel-proxy <p> HTTP CONNECT proxy for the Cloudflare tunnel edge (host:port or URL)
+  --outbound-proxy <p> HTTP CONNECT proxy for tunnel provisioning and discovery
+                     updates (DuckDNS/ntfy) when direct access fails
+  --warp             use the Aether WARP sidecar when the tunnel edge is not
+                     directly reachable (direct edge is tried first)
   --aether <p>       Aether executable (default: $AETHER_BIN, AliVPN's sidecar, PATH)
   --cloudflared <p>  cloudflared executable (default: $CLOUDFLARED, ~/bin, PATH)
   --duckdns <name>   publish the tunnel URL at <name>.duckdns.org (needs --tunnel)
@@ -143,7 +155,36 @@ export function loadConfig(argv = process.argv.slice(2)) {
   }
 
   const tunnel = Boolean(args.tunnel);
+  const tunnelProvider = String(args.tunnelProvider || process.env.TUNNEL_PROVIDER || 'auto').toLowerCase();
+  const TUNNEL_PROVIDERS = {
+    auto: ['tunnl', 'cloudflare'],
+    tunnl: ['tunnl'],
+    cloudflare: ['cloudflare'],
+  };
+  if (!Object.hasOwn(TUNNEL_PROVIDERS, tunnelProvider)) {
+    throw new Error(`invalid --tunnel-provider: ${tunnelProvider} (use auto, tunnl or cloudflare)`);
+  }
+  if (args.tunnelProvider && !tunnel) {
+    throw new Error('--tunnel-provider only applies together with --tunnel');
+  }
+  const tunnelProviders = TUNNEL_PROVIDERS[tunnelProvider];
+  let tunnelIdentity = args.tunnelIdentity || process.env.TUNNL_IDENTITY || null;
+  if (tunnelIdentity) {
+    if (!tunnel) throw new Error('--tunnel-identity only applies together with --tunnel');
+    tunnelIdentity = path.resolve(tunnelIdentity);
+    if (!fs.existsSync(tunnelIdentity)) {
+      throw new Error(`--tunnel-identity file not found: ${tunnelIdentity}`);
+    }
+  }
   const tunnelProxy = args.tunnelProxy || process.env.TUNNEL_PROXY || null;
+  const outboundProxy = args.outboundProxy || process.env.OUTBOUND_PROXY || null;
+  if (outboundProxy) {
+    try {
+      new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(outboundProxy) ? outboundProxy : `http://${outboundProxy}`);
+    } catch {
+      throw new Error(`invalid --outbound-proxy: ${outboundProxy}`);
+    }
+  }
   const warp = Boolean(args.warp || args.aether || process.env.CR_WARP === '1');
   if (!tunnel && (tunnelProxy || warp)) {
     throw new Error('--tunnel-proxy and --warp only apply together with --tunnel');
@@ -217,7 +258,11 @@ export function loadConfig(argv = process.argv.slice(2)) {
     tokenFile,
     tokenCreated,
     tunnel,
+    tunnelProvider,
+    tunnelProviders,
+    tunnelIdentity,
     tunnelProxy,
+    outboundProxy,
     warp,
     duckdns,
     duckdnsToken,

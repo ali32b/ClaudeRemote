@@ -1,9 +1,23 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import test from 'node:test';
-import { quickTunnelUrlFrom, tunnelReady, watchTunnelHealth } from '../src/tunnel.mjs';
+import {
+  parseQuickTunnelProvision,
+  provisionQuickTunnel,
+  provisionQuickTunnelWithFallback,
+  quickTunnelArgs,
+  quickTunnelUrlFrom,
+  tunnelReady,
+  waitForTunnelReady,
+  watchTunnelHealth,
+} from '../src/tunnel.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const PROVISION_OK = {
+  success: true,
+  result: { id: 'tun-1', name: 'qt-abc', hostname: 'silly-otter-notes.trycloudflare.com', account_tag: 'acct', secret: 'c2VjcmV0' },
+};
 
 test('finds the quick tunnel URL in the banner', () => {
   const text = [
@@ -98,6 +112,120 @@ test('watchTunnelHealth resets its timer whenever the tunnel is ready', async ()
   await sleep(200);
   assert.equal(calls, 1);
   stop();
+});
+
+test('parses a quick tunnel provisioning reply into a URL and token', () => {
+  const { url, token } = parseQuickTunnelProvision(200, {}, JSON.stringify(PROVISION_OK));
+  assert.equal(url, 'https://silly-otter-notes.trycloudflare.com');
+  assert.deepEqual(JSON.parse(Buffer.from(token, 'base64').toString('utf8')), {
+    a: 'acct',
+    t: 'tun-1',
+    s: 'c2VjcmV0',
+  });
+});
+
+test('provisioning errors carry the status and Retry-After', () => {
+  assert.throws(
+    () => parseQuickTunnelProvision(429, { 'retry-after': '120' }, ''),
+    (err) => err.status === 429 && err.retryAfterMs === 120_000,
+  );
+  assert.throws(() => parseQuickTunnelProvision(200, {}, 'not json'), /invalid JSON/);
+  assert.throws(
+    () => parseQuickTunnelProvision(200, {}, JSON.stringify({ success: true, result: { hostname: 'api.trycloudflare.com' } })),
+    /incomplete/,
+  );
+});
+
+test('token-mode cloudflared args keep global flags before run', () => {
+  const args = quickTunnelArgs({ port: 8787, edgeAddress: '127.0.0.1:5555', metricsPort: 6000, token: 'tok' });
+  assert.ok(args.indexOf('--protocol') < args.indexOf('run'));
+  assert.ok(args.includes('http2'));
+  assert.ok(args.indexOf('--edge') < args.indexOf('run'));
+  assert.ok(args.indexOf('--metrics') < args.indexOf('run'));
+  assert.equal(args[args.indexOf('--edge') + 1], '127.0.0.1:5555');
+  assert.equal(args[args.indexOf('--url') + 1], 'http://127.0.0.1:8787');
+  assert.equal(args[args.indexOf('--token') + 1], 'tok');
+  assert.ok(args.includes('run'));
+});
+
+test('provisioning tries each proxy then falls back to direct', async () => {
+  const calls = [];
+  const request = async (proxy, _url, options) => {
+    calls.push({ proxy, method: options.method });
+    if (proxy === 'http://bad') throw new Error('connect ECONNREFUSED');
+    if (proxy === 'http://limited') return { status: 429, headers: { 'retry-after': '300' }, body: '' };
+    return { status: 200, headers: {}, body: JSON.stringify(PROVISION_OK) };
+  };
+  const ok = await provisionQuickTunnelWithFallback({
+    proxies: ['http://bad', 'http://limited', 'http://good'],
+    request,
+    log: { warn() {} },
+  });
+  assert.equal(ok.url, 'https://silly-otter-notes.trycloudflare.com');
+  assert.deepEqual(calls.map((c) => c.proxy), ['http://bad', 'http://limited', 'http://good']);
+  assert.ok(calls.every((c) => c.method === 'POST'));
+
+  // All routes refused: the longest Retry-After wins so the caller backs off.
+  const failing = async (proxy) => {
+    if (proxy === 'http://limited') return { status: 429, headers: { 'retry-after': '300' }, body: '' };
+    throw new Error('down');
+  };
+  await assert.rejects(
+    provisionQuickTunnelWithFallback({ proxies: ['http://limited', 'http://dead'], request: failing, log: { warn() {} } }),
+    (err) => err.status === 429 && err.retryAfterMs === 300_000,
+  );
+  // Direct is tried last even when every proxy fails.
+  const directCalls = [];
+  await assert.rejects(
+    provisionQuickTunnelWithFallback({
+      proxies: ['http://dead'],
+      request: async (proxy) => {
+        directCalls.push(proxy);
+        throw new Error('no route');
+      },
+      log: { warn() {} },
+    }),
+    /no route/,
+  );
+  assert.deepEqual(directCalls, ['http://dead', null]);
+});
+
+test('provisionQuickTunnel sends a JSON POST and returns the parsed result', async () => {
+  let seen = null;
+  const result = await provisionQuickTunnel({
+    request: async (proxy, url, options) => {
+      seen = { proxy, url, options };
+      return { status: 200, headers: {}, body: JSON.stringify(PROVISION_OK) };
+    },
+  });
+  assert.equal(result.url, 'https://silly-otter-notes.trycloudflare.com');
+  assert.equal(seen.proxy, null);
+  assert.equal(seen.url, 'https://api.trycloudflare.com/tunnel');
+  assert.equal(seen.options.body, '{}');
+  assert.equal(seen.options.headers['content-type'], 'application/json');
+});
+
+test('waitForTunnelReady waits for a ready edge and gives up if the process dies', async () => {
+  let probes = 0;
+  const ready = await waitForTunnelReady('http://metrics', {
+    intervalMs: 5,
+    timeoutMs: 1_000,
+    probe: async () => ++probes >= 3,
+  });
+  assert.equal(ready, true);
+  assert.equal(probes, 3);
+
+  let alive = true;
+  const result = await waitForTunnelReady('http://metrics', {
+    intervalMs: 5,
+    timeoutMs: 1_000,
+    probe: async () => {
+      alive = false;
+      return false;
+    },
+    isAlive: () => alive,
+  });
+  assert.equal(result, false);
 });
 
 test('watchTunnelHealth can be stopped before it fires, and is inert without metrics', async () => {

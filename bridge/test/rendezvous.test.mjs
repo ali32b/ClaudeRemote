@@ -12,6 +12,7 @@ import {
   publishNtfy,
   publishRendezvous,
   rendezvousAad,
+  requestWithFallback,
   rendezvousPayload,
   sealRendezvous,
   startNtfyPublisher,
@@ -201,6 +202,41 @@ test('rejects an ntfy HTTP error', async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
+test('requestWithFallback retries directly when the proxy fails', async () => {
+  const seen = [];
+  const request = async (_url, _options, proxy) => {
+    seen.push(proxy);
+    if (proxy) throw new Error('connect ECONNREFUSED');
+    return { status: 200, body: 'ok' };
+  };
+  const res = await requestWithFallback('https://ntfy.sh/topic', {}, {
+    proxy: 'http://127.0.0.1:9',
+    request,
+    log: { warn() {} },
+  });
+  assert.equal(res.status, 200);
+  assert.deepEqual(seen, ['http://127.0.0.1:9', null]);
+});
+
+test('requestWithFallback resolves a proxy function on every request and skips it for loopback', async () => {
+  const seen = [];
+  const request = async (_url, _options, proxy) => {
+    seen.push(proxy);
+    return { status: 200, body: 'ok' };
+  };
+  let proxy = null;
+  await requestWithFallback('https://www.duckdns.org/update', {}, { proxy: () => proxy, request });
+  assert.deepEqual(seen, [null]);
+  proxy = 'http://127.0.0.1:3066';
+  await requestWithFallback('https://www.duckdns.org/update', {}, { proxy: () => proxy, request });
+  assert.deepEqual(seen, [null, 'http://127.0.0.1:3066']);
+  proxy = 'http://127.0.0.1:3067';
+  await requestWithFallback('https://www.duckdns.org/update', {}, { proxy: () => proxy, request });
+  assert.deepEqual(seen, [null, 'http://127.0.0.1:3066', 'http://127.0.0.1:3067']);
+  await requestWithFallback('http://127.0.0.1:1234/update', {}, { proxy: () => proxy, request });
+  assert.deepEqual(seen.at(-1), null);
+});
+
 test('startNtfyPublisher publishes on start and stops cleanly', async () => {
   let published = false;
   const server = http.createServer((req, res) => {
@@ -228,4 +264,40 @@ test('startNtfyPublisher publishes on start and stops cleanly', async () => {
   await new Promise((resolve) => server.close(resolve));
   assert.equal(published, true);
   assert.equal(controller.lastError, null);
+});
+
+test('startNtfyPublisher publishes the newest URL on a republish', async () => {
+  const bodies = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      bodies.push(body);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const controller = startNtfyPublisher({
+    pairingToken: TOKEN,
+    tunnelUrl: 'https://blue-lake.trycloudflare.com',
+    apiBase: `http://127.0.0.1:${port}`,
+    intervalMs: 60_000,
+    log: { log() {}, warn() {} },
+  });
+  try {
+    const deadline = Date.now() + 2_000;
+    while (bodies.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20));
+    await controller.publish('https://green-hill.trycloudflare.com');
+    const topic = deriveNtfyTopic(TOKEN);
+    const key = deriveRendezvousKey(TOKEN);
+    const urls = bodies.map((body) => JSON.parse(openRendezvous(key, ntfyAad(topic), body)).url);
+    assert.equal(urls.length, 2);
+    assert.equal(urls[0], 'https://blue-lake.trycloudflare.com');
+    assert.equal(urls[1], 'https://green-hill.trycloudflare.com');
+  } finally {
+    controller.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

@@ -13,7 +13,7 @@ import java.net.URLEncoder
  * pairing token, at a DuckDNS TXT record and/or a private ntfy.sh topic. DNS
  * and ntfy are only bulletin boards: a forged or stale record fails
  * authentication, and nothing is used unless it decrypts and carries a
- * Cloudflare tunnel host (`url`) or a private LAN address (`lan`).
+ * public tunnel host (`url`) or a private LAN address (`lan`).
  */
 object Discovery {
 
@@ -67,8 +67,16 @@ object Discovery {
     }
 
     /**
+     * True for a host the bridge can publish as its public tunnel: a Cloudflare
+     * quick tunnel or a tunnl.gg SSH tunnel.
+     */
+    private fun isTunnelHost(host: String): Boolean {
+        return host.endsWith(".trycloudflare.com") || host.endsWith(".tunnl.gg")
+    }
+
+    /**
      * True for an address the app will redeem a QR pairing ticket against: a
-     * plain-HTTP LAN bridge or a Cloudflare quick tunnel. A hand-crafted
+     * plain-HTTP LAN bridge or a public tunnel host. A hand-crafted
      * `clauderemote://` link cannot point the redemption at an arbitrary host.
      */
     fun isPairOrigin(url: String): Boolean {
@@ -77,7 +85,7 @@ object Discovery {
         val scheme = uri.scheme?.lowercase() ?: return false
         val host = uri.host?.lowercase() ?: return false
         if (scheme == "http" && isLanUrl(url)) return true
-        return scheme == "https" && host.endsWith(".trycloudflare.com")
+        return scheme == "https" && isTunnelHost(host)
     }
 
     suspend fun resolve(token: String, nameInput: String): Rendezvous = withContext(Dispatchers.IO) {
@@ -186,6 +194,6 @@ object Discovery {
         val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
         return uri.scheme.equals("https", ignoreCase = true) &&
             uri.userInfo == null &&
-            uri.host?.lowercase()?.endsWith(".trycloudflare.com") == true
+            uri.host?.lowercase()?.let { isTunnelHost(it) } == true
     }
 }
