@@ -47,7 +47,10 @@ internal object Net {
 
     /** Rendezvous lookups (DuckDNS DoH and ntfy.sh). */
     val discovery: OkHttpClient = base.newBuilder()
-        .connectTimeout(5, TimeUnit.SECONDS)
+        // ntfy.sh resolves to several addresses and one of them may drop
+        // packets on mobile carriers; OkHttp tries them in turn, so keep each
+        // failed attempt short instead of spending 5 s on a dead address.
+        .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .build()
 

@@ -17,8 +17,17 @@ import {
   sealRendezvous,
   startNtfyPublisher,
 } from '../src/rendezvous.mjs';
+import { findSystemCurl, requestUrl, requestWithCurl } from '../src/http-client.mjs';
 
 const TOKEN = 'a'.repeat(64);
+
+async function waitFor(predicate, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('timed out waiting for condition');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 test('normalizes DuckDNS names', () => {
   assert.equal(normalizeDuckDnsName('my-claude'), 'my-claude');
@@ -266,6 +275,127 @@ test('startNtfyPublisher publishes on start and stops cleanly', async () => {
   assert.equal(controller.lastError, null);
 });
 
+test('requestUrl follows redirects and sends request bodies', async () => {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen.push({
+        method: req.method,
+        url: req.url,
+        body,
+        length: req.headers['content-length'],
+      });
+      if (req.url === '/start') {
+        res.writeHead(307, { location: '/final' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('done');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const res = await requestUrl(`http://127.0.0.1:${port}/start`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'hello',
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.body, 'done');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.equal(seen.length, 2);
+  assert.equal(seen[1].method, 'POST');
+  assert.equal(seen[1].body, 'hello');
+  assert.equal(seen[1].length, '5');
+});
+
+test('startNtfyPublisher retries a failed republish on the retry schedule', async () => {
+  const bodies = [];
+  let fail = false;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      if (fail) {
+        res.writeHead(500, { 'content-type': 'text/plain' });
+        res.end('nope');
+        return;
+      }
+      bodies.push(body);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const controller = startNtfyPublisher({
+    pairingToken: TOKEN,
+    tunnelUrl: 'https://blue-lake.trycloudflare.com',
+    apiBase: `http://127.0.0.1:${port}`,
+    intervalMs: 60 * 60_000,
+    retryMs: 40,
+    maxRetryMs: 80,
+    attempts: 1,
+    log: { log() {}, warn() {} },
+  });
+  try {
+    await waitFor(() => bodies.length >= 1);
+    fail = true;
+    const ok = await controller.publish('https://green-hill.trycloudflare.com');
+    assert.equal(ok, false);
+    fail = false;
+    // The failed republish must retry in retryMs, not wait out the 1h interval.
+    await waitFor(() => bodies.length >= 2);
+    const topic = deriveNtfyTopic(TOKEN);
+    const key = deriveRendezvousKey(TOKEN);
+    const urls = bodies.map((body) => JSON.parse(openRendezvous(key, ntfyAad(topic), body)).url);
+    assert.deepEqual(urls, [
+      'https://blue-lake.trycloudflare.com',
+      'https://green-hill.trycloudflare.com',
+    ]);
+  } finally {
+    controller.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('startNtfyPublisher throttles repeated identical failure logs', async () => {
+  const server = http.createServer((req, res) => {
+    req.resume();
+    res.writeHead(500, { 'content-type': 'text/plain' });
+    res.end('nope');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const warnings = [];
+  const controller = startNtfyPublisher({
+    pairingToken: TOKEN,
+    tunnelUrl: 'https://blue-lake.trycloudflare.com',
+    apiBase: `http://127.0.0.1:${port}`,
+    intervalMs: 60_000,
+    retryMs: 15,
+    maxRetryMs: 15,
+    attempts: 1,
+    logThrottleMs: 60_000,
+    log: { log() {}, warn(line) { warnings.push(line); } },
+  });
+  try {
+    await waitFor(() => warnings.length >= 1);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /ntfy publish failed: ntfy rejected the update: nope/);
+  } finally {
+    controller.close();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 test('startNtfyPublisher publishes the newest URL on a republish', async () => {
   const bodies = [];
   const server = http.createServer((req, res) => {
@@ -300,4 +430,58 @@ test('startNtfyPublisher publishes the newest URL on a republish', async () => {
     controller.close();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+const systemCurl = findSystemCurl();
+
+test('requestWithCurl sends a body and parses status and headers', { skip: systemCurl ? false : 'curl.exe not available' }, async () => {
+  let seen = null;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      seen = { method: req.method, body, header: req.headers['x-test'] };
+      res.writeHead(201, { 'content-type': 'text/plain', 'x-reply': 'yes' });
+      res.end('created');
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const res = await requestWithCurl(systemCurl, `http://127.0.0.1:${port}/post`, {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain', 'x-test': '1' },
+      body: 'hello-curl',
+      timeoutMs: 5_000,
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.headers['x-reply'], 'yes');
+    assert.equal(res.body, 'created');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.deepEqual(seen, { method: 'POST', body: 'hello-curl', header: '1' });
+});
+
+test('requestUrl falls back to curl when the Node transport fails', { skip: systemCurl ? false : 'curl.exe not available' }, async () => {
+  let requests = 0;
+  const server = http.createServer((req, res) => {
+    requests += 1;
+    if (requests === 1) {
+      req.socket.destroy();
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' });
+    res.end('recovered');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    const res = await requestUrl(`http://127.0.0.1:${port}/x`, { timeoutMs: 5_000 });
+    assert.equal(res.status, 200);
+    assert.equal(res.body, 'recovered');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  assert.equal(requests, 2);
 });

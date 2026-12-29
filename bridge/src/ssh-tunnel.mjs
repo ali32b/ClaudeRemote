@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { requestUrl } from './http-client.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -155,15 +156,12 @@ export function parseTunnlOutput(text) {
  */
 export async function probePublicBridge(url, { timeoutMs = 10_000 } = {}) {
   try {
-    const res = await fetch(`${String(url).replace(/\/+$/, '')}/api/health`, {
+    const res = await requestUrl(`${String(url).replace(/\/+$/, '')}/api/health`, {
       headers: { 'user-agent': 'claude-remote-bridge' },
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
-    if (!res.ok) {
-      try { await res.arrayBuffer(); } catch {}
-      return false;
-    }
-    const data = await res.json();
+    if (res.status < 200 || res.status >= 300) return false;
+    const data = JSON.parse(res.body);
     return data?.ok === true && data?.service === 'claude-remote-bridge';
   } catch {
     return false;

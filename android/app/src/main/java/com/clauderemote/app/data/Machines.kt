@@ -19,6 +19,12 @@ data class Machine(
     val lanUrls: List<String>,
     /** The last address that answered: a LAN URL or the tunnel. */
     val origin: String?,
+    /**
+     * The newest tunnel URL seen in a rendezvous record, even while the phone
+     * was at home on the LAN. Away from home this is tried first, so a tunnel
+     * that has not changed needs no DNS or ntfy lookup to reconnect.
+     */
+    val tunnelUrl: String? = null,
 )
 
 object Machines {
@@ -59,6 +65,7 @@ object Machines {
                     put("token", machine.token)
                     put("duckName", machine.duckName)
                     put("origin", machine.origin ?: "")
+                    put("tunnel", machine.tunnelUrl ?: "")
                     put("lan", JSONArray(machine.lanUrls))
                 }
             )
@@ -117,6 +124,8 @@ object Machines {
                         duckName = o.optString("duckName"),
                         lanUrls = lanUrls,
                         origin = o.optString("origin").ifBlank { null },
+                        tunnelUrl = o.optString("tunnel").ifBlank { null }
+                            ?.takeIf { Discovery.isTunnelUrl(it) },
                     )
                 )
             }

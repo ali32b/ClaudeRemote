@@ -1,10 +1,18 @@
 package com.clauderemote.app.data
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONObject
+import java.io.IOException
 import java.net.URLEncoder
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
  * Finds the bridge through the encrypted rendezvous record.
@@ -101,6 +109,8 @@ object Discovery {
                     val rendezvous = parseRecord(transport, aad, record) ?: continue
                     if (isTunnelUrl(rendezvous.url)) found += rendezvous
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 lastError = e
             }
@@ -123,22 +133,47 @@ object Discovery {
             .url("$NTFY_BASE/$topic/raw?poll=1&since=all")
             .header("Accept", "text/plain")
             .build()
-        http.newCall(request).execute().use { response ->
+        val body = http.newCall(request).await { response ->
             if (!response.isSuccessful) error("ntfy lookup failed (HTTP ${response.code})")
-            var best: Rendezvous? = null
             response.body?.string().orEmpty()
-                .lineSequence()
-                .map { it.trim() }
-                .filter { it.startsWith("v1.") }
-                .forEach { line ->
-                    val rendezvous = parseRecord(transport, aad, line) ?: return@forEach
-                    if (!isTunnelUrl(rendezvous.url)) return@forEach
-                    if (best == null || rendezvous.ts > best!!.ts) best = rendezvous
-                }
-            best?.let { return@withContext it }
         }
+        var best: Rendezvous? = null
+        body.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("v1.") }
+            .forEach { line ->
+                val rendezvous = parseRecord(transport, aad, line) ?: return@forEach
+                if (!isTunnelUrl(rendezvous.url)) return@forEach
+                if (best == null || rendezvous.ts > best!!.ts) best = rendezvous
+            }
+        best?.let { return@withContext it }
         throw IllegalStateException("No current tunnel URL is published on ntfy.sh")
     }
+
+    /**
+     * Runs an OkHttp call without blocking a thread and cancels the call when
+     * the coroutine is cancelled. A filtered resolver (blocked DoH host) is
+     * then dropped the moment the other discovery channel answers, instead of
+     * holding the lookup until its connect timeout.
+     */
+    private suspend fun <T> Call.await(block: (Response) -> T): T =
+        suspendCancellableCoroutine { cont ->
+            cont.invokeOnCancellation { runCatching { cancel() } }
+            enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    val result = runCatching { response.use(block) }
+                    if (!cont.isActive) return
+                    result.fold(
+                        onSuccess = { cont.resume(it) },
+                        onFailure = { cont.resumeWithException(it) },
+                    )
+                }
+            })
+        }
 
     private fun parseRecord(transport: Transport, aad: String, record: String): Rendezvous? {
         val text = runCatching { transport.openRendezvous(aad, record) }.getOrNull()
@@ -162,24 +197,25 @@ object Discovery {
         }.getOrNull()
     }
 
-    private fun txtRecords(resolver: String, host: String): List<String> {
+    private suspend fun txtRecords(resolver: String, host: String): List<String> {
         val url = "$resolver?name=${URLEncoder.encode(host, "UTF-8")}&type=TXT"
         val request = Request.Builder()
             .url(url)
             .header("Accept", "application/dns-json")
             .build()
-        http.newCall(request).execute().use { response ->
+        val body = http.newCall(request).await { response ->
             if (!response.isSuccessful) error("DNS lookup failed (HTTP ${response.code})")
-            val json = JSONObject(response.body?.string().orEmpty())
-            val answers = json.optJSONArray("Answer") ?: return emptyList()
-            val records = ArrayList<String>()
-            for (i in 0 until answers.length()) {
-                val answer = answers.optJSONObject(i) ?: continue
-                if (answer.optInt("type", -1) != 16) continue
-                records += unquote(answer.optString("data"))
-            }
-            return records
+            response.body?.string().orEmpty()
         }
+        val json = JSONObject(body)
+        val answers = json.optJSONArray("Answer") ?: return emptyList()
+        val records = ArrayList<String>()
+        for (i in 0 until answers.length()) {
+            val answer = answers.optJSONObject(i) ?: continue
+            if (answer.optInt("type", -1) != 16) continue
+            records += unquote(answer.optString("data"))
+        }
+        return records
     }
 
     /** DoH may return `"part1" "part2"`; join the quoted parts. */
@@ -190,7 +226,7 @@ object Discovery {
             .joinToString("")
     }
 
-    private fun isTunnelUrl(url: String): Boolean {
+    fun isTunnelUrl(url: String): Boolean {
         val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
         return uri.scheme.equals("https", ignoreCase = true) &&
             uri.userInfo == null &&

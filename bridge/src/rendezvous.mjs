@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { requestViaProxy } from './http-proxy.mjs';
+import { requestUrl } from './http-client.mjs';
 
 /**
  * Stable discovery for the changing quick-tunnel URL.
@@ -25,7 +26,7 @@ const DUCKDNS_SUFFIX = '.duckdns.org';
 const DEFAULT_API = 'https://www.duckdns.org';
 const DEFAULT_NTFY_API = 'https://ntfy.sh';
 const TOKEN_FILE = 'duckdns-token';
-const REQUEST_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 // Only the TXT record is used. Without an explicit `ip`, DuckDNS would publish
 // the update request's source address in the A record; this RFC 5737 address
@@ -163,16 +164,50 @@ async function httpsRequest(targetUrl, {
       timeoutMs: REQUEST_TIMEOUT_MS,
     });
   }
-  const res = await fetch(targetUrl, {
+  return requestUrl(targetUrl, {
     method,
     headers: allHeaders,
     body,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    timeoutMs: REQUEST_TIMEOUT_MS,
   });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+/**
+ * Log a repeated publish failure once, then only when the message changes or
+ * the throttle window passes. A blocked discovery channel (DuckDNS is DNS
+ * filtered on some carriers) would otherwise write a line every minute and
+ * bury the rest of the bridge log.
+ */
+function failureReporter({ log, prefix, throttleMs }) {
+  let lastMessage = null;
+  let lastAt = 0;
+  let suppressed = 0;
   return {
-    status: res.status,
-    headers: Object.fromEntries(res.headers),
-    body: await res.text(),
+    report(err) {
+      const message = err?.message || String(err);
+      const now = Date.now();
+      if (message === lastMessage && now - lastAt < throttleMs) {
+        suppressed += 1;
+        return;
+      }
+      const note = suppressed > 0 ? ` (${suppressed} similar failures since)` : '';
+      log?.warn?.(`${prefix}${message}${note}`);
+      lastMessage = message;
+      lastAt = now;
+      suppressed = 0;
+    },
+    reset() {
+      lastMessage = null;
+      lastAt = 0;
+      suppressed = 0;
+    },
   };
 }
 
@@ -257,8 +292,9 @@ export async function publishRendezvous({
 }
 
 /**
- * Publish now, then every `intervalMs`; failed publishes retry after a minute.
- * Returns a controller so the bridge can stop the loop on shutdown.
+ * Publish now, then every `intervalMs`; a failed publish (including one
+ * triggered by a new tunnel URL) retries soon with exponential backoff. Returns
+ * a controller so the bridge can stop the loop on shutdown.
  */
 export function startRendezvousPublisher({
   name,
@@ -269,13 +305,23 @@ export function startRendezvousPublisher({
   proxy = null,
   apiBase = duckDnsApiBase(),
   intervalMs = 6 * 60 * 60_000,
-  retryMs = 60_000,
+  retryMs = 30_000,
+  maxRetryMs = 10 * 60_000,
+  attempts = 2,
+  attemptDelayMs = 1_500,
+  logThrottleMs = 5 * 60_000,
   log = console,
 }) {
   const host = duckDnsHost(name);
+  const failures = failureReporter({
+    log,
+    prefix: '[bridge] DuckDNS publish failed: ',
+    throttleMs: logThrottleMs,
+  });
   let timer = null;
   let closed = false;
   let lastError = null;
+  let retryDelay = retryMs;
   // The bridge may restart its tunnel on a new URL; later refreshes must
   // publish that one, not the URL captured at startup. Publishes are
   // serialized and always send the newest URL, so a slow old publish can
@@ -283,46 +329,70 @@ export function startRendezvousPublisher({
   let currentUrl = tunnelUrl;
   let queue = Promise.resolve();
 
+  function schedule(delay) {
+    if (closed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void publish();
+    }, delay);
+    timer.unref?.();
+  }
+
   function publish(url = currentUrl) {
     if (closed) return Promise.resolve(false);
     currentUrl = url;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     const run = async () => {
       if (closed) return false;
       const target = currentUrl;
-      try {
-        await publishRendezvous({
-          name,
-          pairingToken,
-          duckdnsToken,
-          tunnelUrl: target,
-          lan,
-          proxy,
-          apiBase,
-          log,
-        });
-        lastError = null;
-        return true;
-      } catch (err) {
-        lastError = err;
-        log.warn(`[bridge] DuckDNS publish failed: ${err.message}`);
-        return false;
+      let error = null;
+      for (let attempt = 1; attempt <= attempts && !closed; attempt += 1) {
+        try {
+          await publishRendezvous({
+            name,
+            pairingToken,
+            duckdnsToken,
+            tunnelUrl: target,
+            lan,
+            proxy,
+            apiBase,
+            log,
+          });
+          if (closed) return true;
+          lastError = null;
+          failures.reset();
+          retryDelay = retryMs;
+          schedule(intervalMs);
+          return true;
+        } catch (err) {
+          error = err;
+          // A newer URL is already queued; let it go out instead of retrying
+          // this one.
+          if (attempt < attempts && currentUrl === target && !closed) {
+            await sleep(attemptDelayMs * attempt);
+          }
+        }
       }
+      if (closed) return false;
+      lastError = error;
+      failures.report(error);
+      if (currentUrl === target) {
+        schedule(retryDelay);
+        retryDelay = Math.min(maxRetryMs, retryDelay * 2);
+      }
+      return false;
     };
     const next = queue.then(run, run);
     queue = next.then(() => {}, () => {});
     return next;
   }
 
-  async function loop() {
-    if (closed) return;
-    const ok = await publish();
-    if (closed) return;
-    timer = setTimeout(loop, ok ? intervalMs : retryMs);
-    timer.unref?.();
-  }
-
   log.log(`[bridge] stable discovery name: ${host}`);
-  loop();
+  void publish();
 
   return {
     host,
@@ -383,46 +453,78 @@ export function startNtfyPublisher({
   proxy = null,
   apiBase = ntfyApiBase(),
   intervalMs = 6 * 60 * 60_000,
-  retryMs = 60_000,
+  retryMs = 15_000,
+  maxRetryMs = 2 * 60_000,
+  attempts = 2,
+  attemptDelayMs = 1_500,
+  logThrottleMs = 5 * 60_000,
   log = console,
 }) {
+  const failures = failureReporter({
+    log,
+    prefix: '[bridge] ntfy publish failed: ',
+    throttleMs: logThrottleMs,
+  });
   let timer = null;
   let closed = false;
   let lastError = null;
+  let retryDelay = retryMs;
   let currentUrl = tunnelUrl;
   let queue = Promise.resolve();
+
+  function schedule(delay) {
+    if (closed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void publish();
+    }, delay);
+    timer.unref?.();
+  }
 
   function publish(url = currentUrl) {
     if (closed) return Promise.resolve(false);
     currentUrl = url;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     const run = async () => {
       if (closed) return false;
       const target = currentUrl;
-      try {
-        await publishNtfy({ pairingToken, tunnelUrl: target, lan, proxy, apiBase, log });
-        lastError = null;
-        return true;
-      } catch (err) {
-        lastError = err;
-        log.warn(`[bridge] ntfy publish failed: ${err.message}`);
-        return false;
+      let error = null;
+      for (let attempt = 1; attempt <= attempts && !closed; attempt += 1) {
+        try {
+          await publishNtfy({ pairingToken, tunnelUrl: target, lan, proxy, apiBase, log });
+          if (closed) return true;
+          lastError = null;
+          failures.reset();
+          retryDelay = retryMs;
+          schedule(intervalMs);
+          return true;
+        } catch (err) {
+          error = err;
+          if (attempt < attempts && currentUrl === target && !closed) {
+            await sleep(attemptDelayMs * attempt);
+          }
+        }
       }
+      if (closed) return false;
+      lastError = error;
+      failures.report(error);
+      if (currentUrl === target) {
+        schedule(retryDelay);
+        retryDelay = Math.min(maxRetryMs, retryDelay * 2);
+      }
+      return false;
     };
     const next = queue.then(run, run);
     queue = next.then(() => {}, () => {});
     return next;
   }
 
-  async function loop() {
-    if (closed) return;
-    const ok = await publish();
-    if (closed) return;
-    timer = setTimeout(loop, ok ? intervalMs : retryMs);
-    timer.unref?.();
-  }
-
   log.log('[bridge] ntfy.sh discovery enabled (no account needed)');
-  loop();
+  void publish();
 
   return {
     publish,

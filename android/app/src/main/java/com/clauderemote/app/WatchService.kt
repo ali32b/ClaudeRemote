@@ -111,6 +111,7 @@ class WatchService : Service() {
                     token,
                     prefs.getString("duckName", "").orEmpty(),
                     BridgeFinder.loadLan(this),
+                    BridgeFinder.loadTunnels(this),
                 )
                 if (client == null) {
                     delay(retryMs)

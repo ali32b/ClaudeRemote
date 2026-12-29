@@ -264,6 +264,15 @@ arrives promptly, and failed lookups double their delay up to a minute instead
 of hammering discovery. Every part of the app shares one HTTP connection pool,
 so a poll reuses a warm connection rather than handshaking again.
 
+While a screen is open, the app keeps one server-sent event stream alive and
+the bridge pushes session and transcript changes on it; the poll loops shrink
+to a liveness check (30 seconds for the list, 60 seconds for the open chat) and
+the transcript is fetched only when the stream says it changed. Leaving the app
+cancels the stream and both loops at once, so a phone in a pocket never keeps
+the radio awake for a screen nobody is looking at. Requests are grouped — one
+stream connection instead of a burst of polls — because on cellular each wakeup
+starts a radio tail that outlasts the request itself.
+
 ### Instant push (optional)
 
 With a free Firebase project the bridge pushes one sealed "finished" message

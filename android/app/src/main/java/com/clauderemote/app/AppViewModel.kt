@@ -39,6 +39,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
@@ -678,6 +679,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         // A fresh loop may be chasing a different machine; let it sweep once
         // right away instead of inheriting the previous loop's cooldown.
         lastScanAt = 0
+        lastResolveAt = 0
         retryBackoff = RETRY_MS
         connectionJob = viewModelScope.launch {
             while (isActive && _connect.value.paired && !_connected.value) {
@@ -728,30 +730,47 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
 
+        // The last tunnel URLs this machine was seen at are one cheap probe
+        // each. When the tunnel has not changed, the phone reconnects on
+        // mobile data without waiting for DuckDNS or ntfy.sh - even if both
+        // are slow or filtered. A rejection here only means the old URL was
+        // recycled, so it falls through to the rendezvous instead of stopping
+        // the loop.
+        val machine = activeMachine()
+        val cachedTunnels = listOfNotNull(machine?.tunnelUrl, machine?.origin)
+            .filter { Discovery.isTunnelUrl(it) }
+            .distinct()
+        for (url in cachedTunnels) {
+            if (tryCandidate(token, url) == Candidate.Connected) return Attempt.Connected
+        }
+
         val now = System.currentTimeMillis()
         if (now - lastResolveAt < RESOLVE_MIN_INTERVAL_MS) {
             return if (rejected) Attempt.Unauthorized else Attempt.Unreachable
         }
         lastResolveAt = now
 
-        val rendezvous = resolveChannels(token, state.duckName)
-        val lan = rendezvous.flatMap { it.lan }.filter { Discovery.isLanUrl(it) }.distinct()
-        knownLan.addAll(lan)
-        if (onWifi) {
-            for (url in lan) {
-                when (val result = tryCandidate(token, url)) {
-                    Candidate.Connected -> return Attempt.Connected
+        val connected = tryChannels(token, state.duckName) { record ->
+            rememberTunnel(record)
+            val lan = record.lan.filter { Discovery.isLanUrl(it) }.distinct()
+            knownLan.addAll(lan)
+            if (onWifi) {
+                for (url in lan) {
+                    when (val result = tryCandidate(token, url)) {
+                        Candidate.Connected -> return@tryChannels true
+                        is Candidate.Failed -> rejected = rejected || result.unauthorized
+                    }
+                }
+            }
+            if (record.url.isNotBlank() && record.url !in cachedTunnels) {
+                when (val result = tryCandidate(token, record.url)) {
+                    Candidate.Connected -> return@tryChannels true
                     is Candidate.Failed -> rejected = rejected || result.unauthorized
                 }
             }
+            false
         }
-        for (record in rendezvous) {
-            if (record.url.isBlank()) continue
-            when (val result = tryCandidate(token, record.url)) {
-                Candidate.Connected -> return Attempt.Connected
-                is Candidate.Failed -> rejected = rejected || result.unauthorized
-            }
-        }
+        if (connected) return Attempt.Connected
         // Some ISPs sinkhole public DNS and filter ntfy, which blinds the
         // rendezvous; DHCP can also move the computer at any time. On Wi-Fi,
         // sweep this /24 for the bridge port as a last resort. Only the
@@ -798,22 +817,58 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Queries both stable channels in parallel; either one is enough. Running
-     * them together means a stale or slow DuckDNS answer cannot delay the
-     * ntfy record that already holds the new URL.
+     * Queries both stable channels in parallel and hands each authenticated
+     * record to [onRecord] the moment it arrives; either channel is enough.
+     * A filtered DuckDNS lookup (blocked on some carriers) is cancelled as
+     * soon as the ntfy record connects, so it never delays a working record,
+     * and a failed first record still waits for the other channel.
      */
-    private suspend fun resolveChannels(
+    private suspend fun tryChannels(
         token: String,
         duckName: String,
-    ): List<Discovery.Rendezvous> = coroutineScope {
+        onRecord: suspend (Discovery.Rendezvous) -> Boolean,
+    ): Boolean = coroutineScope {
         val name = Discovery.normalizeName(duckName)
-        val duckdns = async {
-            name?.let { runCatching { Discovery.resolve(token, it) }.getOrNull() }
+        val records = Channel<Discovery.Rendezvous>(Channel.UNLIMITED)
+        val jobs = buildList {
+            if (name != null) add(launch {
+                val record = try {
+                    Discovery.resolve(token, name)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (record != null) records.trySend(record)
+            })
+            add(launch {
+                val record = try {
+                    Discovery.resolveNtfy(token)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+                if (record != null) records.trySend(record)
+            })
         }
-        val ntfy = async {
-            runCatching { Discovery.resolveNtfy(token) }.getOrNull()
+        val closer = launch {
+            jobs.joinAll()
+            records.close()
         }
-        listOfNotNull(duckdns.await(), ntfy.await()).distinctBy { it.url }
+        var connected = false
+        try {
+            for (record in records) {
+                if (onRecord(record)) {
+                    connected = true
+                    break
+                }
+            }
+        } finally {
+            jobs.forEach { it.cancel() }
+            closer.cancel()
+        }
+        connected
     }
 
     private suspend fun tryCandidate(token: String, url: String): Candidate {
@@ -878,8 +933,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Records where the active machine answered last, for the switcher. */
     private fun rememberOrigin(url: String) {
         val machine = activeMachine() ?: return
-        if (machine.origin == url) return
-        updateMachine(machine.copy(origin = url), activate = false)
+        val tunnel = if (Discovery.isTunnelUrl(url)) url else machine.tunnelUrl
+        if (machine.origin == url && machine.tunnelUrl == tunnel) return
+        updateMachine(machine.copy(origin = url, tunnelUrl = tunnel), activate = false)
+    }
+
+    /**
+     * The newest authenticated tunnel URL from the rendezvous records is worth
+     * remembering even when the connection itself came over the LAN: leaving
+     * home later then starts with a direct tunnel probe instead of a lookup.
+     */
+    private fun rememberTunnel(record: Discovery.Rendezvous) {
+        if (!Discovery.isTunnelUrl(record.url)) return
+        val machine = activeMachine() ?: return
+        if (machine.tunnelUrl == record.url) return
+        updateMachine(machine.copy(tunnelUrl = record.url), activate = false)
     }
 
     /**
@@ -1993,7 +2061,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val RETRY_MS = 12_000L
         const val RETRY_BACKOFF_MAX_MS = 120_000L
-        const val RESOLVE_MIN_INTERVAL_MS = 60_000L
+        const val RESOLVE_MIN_INTERVAL_MS = 20_000L
         // A fallback /24 sweep is radio work; once a minute is plenty, and
         // the reconnect backoff stretches that further while the bridge is gone.
         const val SCAN_INTERVAL_MS = 60_000L

@@ -185,7 +185,16 @@ ntfy.sh needs **no account and no setup**. The bridge derives a private topic
 from the pairing token (12 bytes of HKDF output, `rdv-topic-v1`), publishes the
 same sealed `{v, ts, url, lan}` record there, and refreshes it every 6 hours.
 The free public server keeps messages for about 12 hours, so a running bridge
-always leaves one readable message; failed publishes retry after a minute.
+always leaves one readable message. A failed publish is retried right away and
+then with exponential backoff (15 s up to 2 min for ntfy.sh, 30 s up to 10 min
+for DuckDNS), and repeated identical failures are logged at most every few
+minutes instead of flooding the bridge log.
+
+Direct rendezvous requests try `ntfy.sh`'s addresses in parallel (happy
+eyeballs) so one black-holed address does not burn the timeout. On some mobile
+carriers the DPI drops Node's OpenSSL handshake to ntfy.sh while the Windows
+TLS stack gets through; the bridge then falls back to the `curl.exe` bundled
+with Windows 10/11 (Schannel) — still a direct request, no VPN or proxy.
 
 - Nothing to choose in the app: both ntfy.sh and DuckDNS are read
   automatically, and either record is enough. Using both is recommended.
